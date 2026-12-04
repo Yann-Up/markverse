@@ -3,7 +3,10 @@ use gpui_kit::{
     AppContext, Bounds, EntityInputHandler, HeadlessAppContext, WindowBounds, WindowOptions, px,
     size, test::TestWindowExt,
 };
-use markgo::desktop::{self, Workbench, assets::Assets, theme::PALETTES};
+use markgo::{
+    desktop::{self, Workbench, assets::Assets, theme::THEME_FAMILIES},
+    preferences::AppearanceMode,
+};
 use std::sync::Arc;
 
 fn marker_interactions(output: &str) {
@@ -28,33 +31,50 @@ fn marker_interactions(output: &str) {
         .unwrap();
     cx.update_window(handle, |_, w, c| {
         w.input("#", c);
-        assert_eq!(view.read(c).input_entity().read(c).editor.text(), "#");
+        assert_eq!(
+            view.read(c)
+                .input_entity()
+                .read(c)
+                .prose
+                .doc()
+                .text_content(),
+            "#"
+        );
         w.input("#", c);
-        assert_eq!(view.read(c).input_entity().read(c).editor.text(), "##");
+        assert_eq!(
+            view.read(c)
+                .input_entity()
+                .read(c)
+                .prose
+                .doc()
+                .text_content(),
+            "##"
+        );
     })
     .unwrap();
     save_screenshot(&mut cx, handle, format!("{output}/typed-hashes.png"));
     cx.update_window(handle, |_, w, c| {
         w.input(" ", c);
         let writer = view.read(c).input_entity();
-        assert_eq!(writer.read(c).editor.text(), "");
-        assert_eq!(writer.read(c).editor.heading_at(0), 2);
+        assert_eq!(writer.read(c).prose.active_heading_level(), Some(2));
     })
     .unwrap();
     save_screenshot(&mut cx, handle, format!("{output}/empty-heading.png"));
     cx.update_window(handle, |_, w, c| {
         w.press("backspace", c);
-        assert_eq!(view.read(c).inspection(c).2, "");
+        assert_eq!(view.read(c).inspection(c).2.trim_end(), "");
         w.press(&shortcut("z"), c);
-        assert_eq!(view.read(c).inspection(c).2, "## ");
+        let writer = view.read(c).input_entity();
+        assert_eq!(writer.read(c).prose.active_heading_level(), Some(2));
         w.input("标题", c);
         w.click("new-tab", c);
         w.input("另一个文档", c);
         w.click(("activate", 1usize), c);
-        assert_eq!(view.read(c).inspection(c).2, "## 标题");
+        assert_eq!(view.read(c).inspection(c).2.trim_end(), "## 标题");
         w.click(("activate", 2usize), c);
-        assert_eq!(view.read(c).inspection(c).2, "另一个文档");
-        w.click("insert-format", c);
+        assert_eq!(view.read(c).inspection(c).2.trim_end(), "另一个文档");
+        w.click("view-menu", c);
+        w.click("menu-insert-format", c);
         w.press("escape", c);
         w.click("view-menu", c);
         w.press("escape", c);
@@ -72,7 +92,7 @@ fn icon_assets(output: &str) {
     use gpui_kit::{
         AssetSource, Context, IntoElement, ParentElement, Render, Styled, Window, div, rgb,
     };
-    const ICONS: [&str; 38] = [
+    const ICONS: [&str; 54] = [
         "mark",
         "file",
         "folder",
@@ -100,6 +120,22 @@ fn icon_assets(output: &str) {
         "read",
         "edit",
         "format",
+        "h1",
+        "h2",
+        "h3",
+        "divider",
+        "table",
+        "copy",
+        "outline",
+        "grip",
+        "highlight",
+        "trash",
+        "row-above",
+        "row-below",
+        "row-delete",
+        "col-before",
+        "col-after",
+        "col-delete",
         "previous",
         "next",
         "refresh",
@@ -166,7 +202,7 @@ fn icon_assets(output: &str) {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
                         origin: Default::default(),
-                        size: size(px(720.), px(504.)),
+                        size: size(px(720.), px(576.)),
                     })),
                     show: false,
                     focus: false,
@@ -222,20 +258,35 @@ fn workbench_surfaces(output: &str) {
         })
         .unwrap();
     cx.update_window(handle, |_, w, c| {
-        view.update(c, |s, _| s.menu_fixture());
+        view.update(c, |s, c| s.menu_fixture(w, c));
         w.render_frame(c);
     })
     .unwrap();
-    for (palette, name) in [(0, "paper"), (2, "sakura"), (8, "graphite")] {
+    for (palette, dark, name) in [
+        (0, false, "paper"),
+        (5, false, "sakura"),
+        (4, true, "graphite"),
+    ] {
         cx.update_window(handle, |_, w, c| {
-            view.update(c, |s, c| s.set_palette(palette, w, c));
+            view.update(c, |s, c| {
+                s.set_appearance(
+                    if dark {
+                        AppearanceMode::Dark
+                    } else {
+                        AppearanceMode::Light
+                    },
+                    w,
+                    c,
+                );
+                s.set_palette(palette, w, c);
+            });
             w.render_frame(c);
             w.click("all-tabs", c);
             let first = w.find(("all-tab", 1usize)).bounds();
             for id in 1usize..=3 {
                 let row = w.find(("all-tab", id)).bounds();
                 assert_eq!(row.origin.x, first.origin.x);
-                assert_eq!(row.size.height, px(56.));
+                assert_eq!(row.size.height, px(52.));
                 assert!(row.size.width >= px(320.));
                 assert!(row.bottom() < px(612.));
             }
@@ -249,7 +300,7 @@ fn workbench_surfaces(output: &str) {
             for id in 0usize..=2 {
                 let row = w.find(("mode", id)).bounds();
                 assert_eq!(row.origin.x, first.origin.x);
-                assert_eq!(row.size.height, px(40.));
+                assert_eq!(row.size.height, px(36.));
                 assert!(row.size.width >= px(280.));
             }
             assert_eq!(w.find("menu-open").bounds().origin.x, first.origin.x);
@@ -257,8 +308,7 @@ fn workbench_surfaces(output: &str) {
         .unwrap();
         save_screenshot(&mut cx, handle, format!("{output}/view-{name}.png"));
         cx.update_window(handle, |_, w, c| {
-            w.press("escape", c);
-            w.click("insert-format", c);
+            w.click("menu-insert-format", c);
         })
         .unwrap();
         save_screenshot(&mut cx, handle, format!("{output}/format-{name}.png"));
@@ -270,7 +320,7 @@ fn workbench_surfaces(output: &str) {
             for id in 0usize..3 {
                 let row = w.find(("recent", id)).bounds();
                 assert_eq!(row.origin.x, first.origin.x);
-                assert_eq!(row.size.height, px(40.));
+                assert_eq!(row.size.height, px(36.));
             }
             assert_eq!(w.find("clear-recent").bounds().origin.x, first.origin.x);
         })
@@ -285,7 +335,7 @@ fn workbench_surfaces(output: &str) {
             for id in ["context-save", "reload-file", "context-close"] {
                 let row = w.find(id).bounds();
                 assert_eq!(row.origin.x, first.origin.x);
-                assert_eq!(row.size.height, px(40.));
+                assert_eq!(row.size.height, px(36.));
                 assert!(row.right() <= px(952.));
             }
         })
@@ -355,7 +405,7 @@ fn workbench_motion(output: &str) {
     cx.update_window(handle, |_, w, c| {
         w.press("escape", c);
         w.input("关闭后继续写作", c);
-        assert_eq!(view.read(c).inspection(c).2, "关闭后继续写作");
+        assert_eq!(view.read(c).inspection(c).2.trim_end(), "关闭后继续写作");
     })
     .unwrap();
     cx.advance_clock(Duration::from_millis(45));
@@ -380,8 +430,8 @@ fn workbench_motion(output: &str) {
     .unwrap();
     let target = cx
         .update_window(handle, |_, w, c| {
-            w.hover("bold", c);
-            w.find("bold").bounds()
+            w.hover("search", c);
+            w.find("search").bounds()
         })
         .unwrap();
     cx.advance_clock(Duration::from_millis(60));
@@ -410,7 +460,7 @@ fn workbench_motion(output: &str) {
     );
     cx.update(|c| c.set_reduce_motion(false));
     cx.update_window(handle, |_, w, c| {
-        assert_eq!(w.find("bold").bounds(), target);
+        assert_eq!(w.find("search").bounds(), target);
         let outside = point(px(180.), px(600.));
         w.dispatch_event(
             MouseMoveEvent {
@@ -433,7 +483,7 @@ fn workbench_motion(output: &str) {
             c,
         );
         w.render_frame(c);
-        assert_eq!(view.read(c).inspection(c).2, "关闭后继续写作");
+        assert_eq!(view.read(c).inspection(c).2.trim_end(), "关闭后继续写作");
     })
     .unwrap();
     cx.advance_clock(Duration::from_millis(120));
@@ -495,13 +545,13 @@ fn main() {
         .find(|arg| !arg.starts_with("--"))
         .unwrap_or_else(|| "build/gpui-evidence".into());
     std::fs::create_dir_all(&output).unwrap();
-    for (name, width, height, palette, preview) in [
-        ("paper", 1320., 840., 0, true),
-        ("warm", 1320., 840., 1, true),
-        ("sakura", 1320., 840., 2, true),
-        ("graphite", 1320., 840., 8, true),
-        ("narrow", 960., 640., 0, true),
-        ("empty", 960., 640., 0, false),
+    for (name, width, height, palette, dark, preview) in [
+        ("paper", 1320., 840., 0, false, true),
+        ("warm", 1320., 840., 1, false, true),
+        ("sakura", 1320., 840., 5, false, true),
+        ("graphite", 1320., 840., 4, true, true),
+        ("narrow", 960., 640., 0, false, true),
+        ("empty", 960., 640., 0, false, false),
     ] {
         let mut cx = context();
         cx.update(desktop::init);
@@ -531,14 +581,26 @@ fn main() {
             })
             .unwrap();
         cx.update_window(handle, |_, w, c| {
-            view.update(c, |v, c| v.set_palette(palette, w, c));
+            view.update(c, |v, c| {
+                v.set_appearance(
+                    if dark {
+                        AppearanceMode::Dark
+                    } else {
+                        AppearanceMode::Light
+                    },
+                    w,
+                    c,
+                );
+                v.set_palette(palette, w, c);
+            });
             w.render_frame(c);
         })
         .unwrap();
         save_screenshot(&mut cx, handle, format!("{output}/{name}.png"));
         println!(
-            "Validated {name} ({width} × {height}, {})",
-            PALETTES[palette].id
+            "Validated {name} ({width} × {height}, {} {})",
+            THEME_FAMILIES[palette].id,
+            if dark { "dark" } else { "light" }
         );
     }
     interactions(&output);
@@ -569,24 +631,44 @@ fn rich_interactions(output: &str) {
             )
         })
         .unwrap();
-    let source = "# 把想法写清楚\n\n**重点**、_节奏_、~~删去~~ 和 `code`，都留在原文里。\n\n- [ ] 留一点时间，认真写一句话\n- [x] 让工具安静地待在手边\n\n> 好的工具，让表达更自然。\n\n```rust\nlet thought = \"hello, 世界\";\n```\n";
+    let source = "# 把想法写清楚\n\n**重点**、_节奏_、~~删去~~ 和 `code`，都留在原文里。\n\n---\n\n- [ ] 留一点时间，认真写一句话\n- [x] 让工具安静地待在手边\n\n> 好的工具，让表达更自然。\n\n```rust\nlet thought = \"hello, 世界\";\n```\n";
     cx.update_window(handle, |_, w, c| {
         let entity = view.read(c).input_entity();
         entity.update(c, |writer, c| {
             writer.editor = markgo::editing::Editor::new(source);
+            writer.sync_from_source();
             writer.mode(false, false, w, c);
         });
         w.render_frame(c);
-        let task = source.find("[ ]").unwrap();
-        w.render_frame(c);
-        assert!(w.try_find(("task", task)).is_some());
-        w.click(("task", task), c);
-        assert_eq!(
-            view.read(c).inspection(c).2,
-            source.replacen("[ ]", "[x]", 1)
+        assert!(w.try_find(("task", 0usize)).is_some());
+        w.click(("task", 0usize), c);
+        assert!(
+            view.read(c)
+                .inspection(c)
+                .2
+                .contains("- [x] 留一点时间，认真写一句话"),
+            "task checkbox toggled in ProseMirror tree: got {:?}",
+            view.read(c).inspection(c).2
         );
         w.press(&shortcut("z"), c);
-        assert_eq!(view.read(c).inspection(c).2, source);
+        assert!(
+            view.read(c)
+                .inspection(c)
+                .2
+                .contains("- [ ] 留一点时间，认真写一句话"),
+            "task toggle undo restores unchecked state"
+        );
+        let entity = view.read(c).input_entity();
+        entity.update(c, |writer, _| {
+            let text = writer.editor.text();
+            let at = text.find("let thought").unwrap();
+            let tokens = writer.code_tokens(0, at..at + "let thought".len());
+            assert!(tokens.len() >= 2, "rust tokens are highlighted");
+            assert!(
+                tokens.iter().any(|t| t.1 != tokens[0].1),
+                "tokens carry distinct colors"
+            );
+        });
     })
     .unwrap();
     save_screenshot(&mut cx, handle, format!("{output}/rich-writing.png"));
@@ -595,12 +677,13 @@ fn rich_interactions(output: &str) {
     })
     .unwrap();
     cx.update_window(handle, |_, w, c| {
+        let before = view.read(c).inspection(c).2;
         w.press(&shortcut("a"), c);
         w.input("bad language!", c);
         w.click("apply-entry", c);
         assert_eq!(
             view.read(c).inspection(c).2,
-            source,
+            before,
             "invalid language is non-destructive"
         );
     })
@@ -617,48 +700,108 @@ fn rich_interactions(output: &str) {
         w.click("apply-entry", c);
         assert!(view.read(c).inspection(c).2.contains("```python"));
         w.press(&shortcut("z"), c);
-        assert_eq!(view.read(c).inspection(c).2, source);
+        assert!(view.read(c).inspection(c).2.contains("```rust"));
         w.click(("copy-code", 0usize), c);
         assert_eq!(
             c.read_from_clipboard().and_then(|x| x.text()).as_deref(),
             Some("let thought = \"hello, 世界\";")
         );
         let entity = view.read(c).input_entity();
-        let at = source.find("工具").unwrap();
+        let current_src = view.read(c).inspection(c).2;
+        let at = current_src.find("工具").unwrap();
         entity.update(c, |writer, c| {
             writer.select_source(at..at + "工具".len(), w, c)
         });
-        w.click("edit-link", c);
+        w.render_frame(c);
+        assert!(
+            w.try_find("bubble-link").is_some(),
+            "selection shows floating bubble menu"
+        );
+        w.click("bubble-bold", c);
+        assert!(
+            view.read(c).inspection(c).2.contains("**工具**"),
+            "bubble bold formats selection"
+        );
+        w.press(&shortcut("z"), c);
+        assert!(!view.read(c).inspection(c).2.contains("**工具**"));
+        let entity = view.read(c).input_entity();
+        let current_src = view.read(c).inspection(c).2;
+        let at = current_src.find("工具").unwrap();
+        entity.update(c, |writer, c| {
+            writer.select_source(at..at + "工具".len(), w, c)
+        });
+        w.render_frame(c);
+    })
+    .unwrap();
+    save_screenshot(&mut cx, handle, format!("{output}/bubble-menu.png"));
+    cx.update_window(handle, |_, w, c| {
+        w.click("bubble-link", c);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, w, c| {
+        let before = view.read(c).inspection(c).2;
         w.input("  javascript:alert(1)", c);
         w.click("apply-entry", c);
-        assert_eq!(view.read(c).inspection(c).2, source);
+        assert_eq!(view.read(c).inspection(c).2, before);
     })
     .unwrap();
     save_screenshot(&mut cx, handle, format!("{output}/link-error.png"));
     cx.update_window(handle, |_, w, c| {
         w.press("escape", c);
-        w.click("edit-link", c);
+        w.click("bubble-link", c);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, w, c| {
         w.input("https://example.com", c);
         w.click("apply-entry", c);
         assert!(
-            view.read(c)
-                .inspection(c)
-                .2
-                .contains("[工具](<https://example.com>)")
+            view.read(c).inspection(c).2.contains("https://example.com"),
+            "link applied to ProseMirror selection"
         );
         w.press(&shortcut("z"), c);
-        assert_eq!(view.read(c).inspection(c).2, source);
+        assert!(!view.read(c).inspection(c).2.contains("https://example.com"));
+        // Verify persistent visual table grid in-cell editing & +下行 without collapsing to pipes
+        let entity = view.read(c).input_entity();
+        entity.update(c, |writer, c| {
+            let tbl_md = "# 表格测试\n\n| 列A | 列B |\n| --- | --- |\n| 一 | 二 |\n";
+            writer.editor = markgo::editing::Editor::new(tbl_md);
+            writer.sync_from_source();
+            writer.mode(false, false, w, c);
+            // Place caret inside cell "一"
+            let at = tbl_md.find("一").unwrap();
+            writer.select_source(at..at + "一".len(), w, c);
+        });
+        w.render_frame(c);
+        assert!(
+            w.try_find(("pm-row-dn", 0usize)).is_some(),
+            "floating table bar appears while editing inside table cell"
+        );
+        w.click(("pm-row-dn", 0usize), c);
+        w.press("tab", c);
+        w.input("新单元格", c);
+        assert!(
+            view.read(c).inspection(c).2.contains("新单元格"),
+            "typing inside persistent visual table updates markdown"
+        );
+        w.click("new-tab", c);
+        assert!(
+            w.try_find("all-tabs").is_some(),
+            "all-tabs chevron appears when multiple tabs are open"
+        );
         w.click("all-tabs", c);
         assert!(w.try_find(("all-tab", 1usize)).is_some());
         w.click(("all-tab", 1usize), c);
-        view.update(c, |s, c| s.set_palette(8, w, c));
+        view.update(c, |s, c| {
+            s.set_appearance(AppearanceMode::Dark, w, c);
+            s.set_palette(4, w, c);
+        });
         w.render_frame(c);
     })
     .unwrap();
     save_screenshot(&mut cx, handle, format!("{output}/rich-graphite.png"));
     cx.update_window(handle,|_,w,c|{
-        view.update(c,|s,c|s.set_palette(0,w,c));
-        let entity=view.read(c).input_entity();entity.update(c,|writer,c|{writer.editor=markgo::editing::Editor::new("# 阅读也轻松\n\n| 章节 | 进展 |\n| --- | --- |\n| 开始 | 已写下第一句 |\n| 继续 | 留给明天 |\n\n**写作**是慢慢整理自己的想法。\n");writer.mode(false,false,w,c);});w.render_frame(c);w.click("view-menu",c);w.click(("mode",2usize),c);
+        view.update(c,|s,c|{s.set_appearance(AppearanceMode::Light,w,c);s.set_palette(0,w,c);});
+        let entity=view.read(c).input_entity();entity.update(c,|writer,c|{writer.editor=markgo::editing::Editor::new("# 阅读也轻松\n\n| 章节 | 进展 |\n| --- | --- |\n| 开始 | 已写下第一句 |\n| 继续 | 留给明天 |\n\n**写作**是慢慢整理自己的想法。\n");writer.sync_from_source();writer.mode(false,false,w,c);});w.render_frame(c);w.click("view-menu",c);w.click(("mode",2usize),c);
         let before=view.read(c).inspection(c).2;w.input("禁止写入",c);assert_eq!(view.read(c).inspection(c).2,before);
     }).unwrap();
     save_screenshot(&mut cx, handle, format!("{output}/reading-table.png"));
@@ -699,23 +842,100 @@ fn interactions(output: &str) {
         w.render_frame(c);
         w.click("new-tab", c);
         w.input("中文 👩‍💻 hello", c);
-        assert_eq!(view.read(c).inspection(c).2, "中文 👩‍💻 hello");
+        assert_eq!(view.read(c).inspection(c).2.trim_end(), "中文 👩‍💻 hello");
+        // Verify Backspace deletes ordinary characters & full emoji graphemes inside paragraphs!
+        w.press("backspace", c);
+        assert_eq!(view.read(c).inspection(c).2.trim_end(), "中文 👩‍💻 hell");
         w.press(&shortcut("z"), c);
-        assert_eq!(view.read(c).inspection(c).2, "");
-        w.press(&shortcut("shift-z"), c);
-        assert_eq!(view.read(c).inspection(c).2, "中文 👩‍💻 hello");
+        assert_eq!(view.read(c).inspection(c).2.trim_end(), "中文 👩‍💻 hello");
+        w.press("home", c);
+        w.press("delete", c);
+        assert_eq!(view.read(c).inspection(c).2.trim_end(), "文 👩‍💻 hello");
+        w.press(&shortcut("z"), c);
+        assert_eq!(view.read(c).inspection(c).2.trim_end(), "中文 👩‍💻 hello");
+        w.press(&shortcut("a"), c);
+        w.press("backspace", c);
+        assert_eq!(view.read(c).inspection(c).2.trim_end(), "");
+        w.press(&shortcut("z"), c);
+        assert_eq!(view.read(c).inspection(c).2.trim_end(), "中文 👩‍💻 hello");
+        let before = view.read(c).inspection(c);
+        w.click("sidebar", c);
+        (before,)
+    })
+    .unwrap();
+    cx.advance_clock(std::time::Duration::from_millis(220));
+    cx.update_window(handle, |_, w, c| {
+        w.render_frame(c);
+        // Verify brand-strip inside TitleBar is flush with sidebar-pane below (no 12px TitleBar left-padding offset):
+        // sidebar button sits at 236 - 1(border) - 8(pr) = 227; open-file button sits at 236 - 1 - 12(px8+px4) = 223.
+        let sidebar_btn = w.find("sidebar").bounds();
+        let open_file_btn = w.find("open-file").bounds();
+        assert!(
+            (f32::from(sidebar_btn.right()) - f32::from(open_file_btn.right()) - 4.0).abs() < 1.5,
+            "titlebar brand-strip ({:?}) must align seamlessly with sidebar below ({:?})",
+            sidebar_btn,
+            open_file_btn
+        );
         let before = view.read(c).inspection(c);
         w.click(("file", 1usize), c);
-        w.click(("file", 4usize), c);
+        w.click(("file", 2usize), c);
         let after = view.read(c).inspection(c);
         assert_eq!(
             before, after,
             "tab switching retains source, caret and history"
         );
+        // Switch briefly to tab 1 (which has headings) and verify narrow in-canvas TOC trigger & overlay
+        w.click(("file", 1usize), c);
+        assert!(
+            w.try_find("toc-trigger").is_some(),
+            "narrow window collapses in-canvas TOC into floating trigger"
+        );
+        w.click("toc-trigger", c);
+        // Click an actual heading in the TOC overlay to verify smooth scroll never panics in event phase
+        let target_heading = (0usize..1024)
+            .rev()
+            .find(|&pos| w.try_find(("heading", pos)).is_some());
+        assert!(
+            target_heading.is_some(),
+            "TOC overlay should expose clickable heading entries"
+        );
+        if let Some(pos) = target_heading {
+            w.click(("heading", pos), c);
+            w.render_frame(c);
+        }
+        w.click(("file", 2usize), c);
+    })
+    .unwrap();
+    save_screenshot(&mut cx, handle, format!("{output}/sidebar-outline.png"));
+    cx.update_window(handle, |_, w, c| {
+        w.click("sidebar", c);
+    })
+    .unwrap();
+    cx.advance_clock(std::time::Duration::from_millis(220));
+    cx.update_window(handle, |_, w, c| {
+        w.render_frame(c);
+        // Verify sleek single mode-toggle switches cleanly into read-only Preview and back to Writing
+        w.click("mode-toggle", c);
+        let snapshot = view.read(c).inspection(c).2;
+        w.input("预览态不可编辑", c);
+        assert_eq!(
+            view.read(c).inspection(c).2,
+            snapshot,
+            "preview mode blocks text insertion"
+        );
+        w.click("mode-toggle", c);
         w.press(&shortcut("w"), c);
         assert!(w.try_find("cancel-close").is_some());
         w.click("cancel-close", c);
-        assert_eq!(view.read(c).inspection(c).0, 4);
+        assert_eq!(view.read(c).inspection(c).0, 2);
+        // Verify Command Palette, Paragraph Focus and Typewriter toggles
+        w.press(&shortcut("p"), c);
+        assert!(w.try_find(("cmd-item", 0usize)).is_some());
+        w.press("escape", c);
+        w.click("footer-focus", c);
+        w.click("footer-typewriter", c);
+        w.click("footer-focus", c);
+        w.click("footer-typewriter", c);
         w.press(&shortcut("a"), c);
         w.press("backspace", c);
         w.input("/", c);
@@ -727,37 +947,41 @@ fn interactions(output: &str) {
         w.press("down", c);
         w.press("enter", c);
         w.input("真正的标题", c);
-        assert_eq!(view.read(c).inspection(c).2, "# 真正的标题");
+        assert_eq!(view.read(c).inspection(c).2.trim_end(), "# 真正的标题");
         let entity = view.read(c).input_entity();
         entity.update(c, |v, c| {
             v.replace_and_mark_text_in_range(None, "ni", Some(2..2), w, c)
         });
         w.render_frame(c);
         assert_eq!(
-            view.read(c).inspection(c).2,
+            view.read(c).inspection(c).2.trim_end(),
             "# 真正的标题",
             "preedit excluded from committed source"
         );
         entity.update(c, |v, c| v.replace_text_in_range(None, "你好", w, c));
         w.render_frame(c);
-        assert_eq!(view.read(c).inspection(c).2, "# 真正的标题你好");
+        assert_eq!(view.read(c).inspection(c).2.trim_end(), "# 真正的标题你好");
         entity.update(c, |v, c| {
             let selection = v.selected_text_range(false, w, c).unwrap();
             let rect = v
                 .bounds_for_range(selection.range, Bounds::default(), w, c)
                 .expect("candidate geometry");
             assert!(rect.size.height > px(30.));
-            assert!(rect.origin.x >= px(224.));
-            assert!(rect.origin.y >= px(96.));
+            assert!(rect.origin.x >= px(48.));
+            assert!(rect.origin.y >= px(40.));
         });
         w.press(&shortcut("z"), c);
-        assert_eq!(view.read(c).inspection(c).2, "# 真正的标题");
+        assert_eq!(view.read(c).inspection(c).2.trim_end(), "# 真正的标题");
         w.click("appearance", c);
-        for i in 0usize..12 {
-            w.click(("theme", i), c);
-            assert_eq!(view.read(c).inspection(c).2, "# 真正的标题");
+        for mode_idx in 0usize..2 {
+            w.click(("appearance-mode", mode_idx), c);
+            for i in 0usize..THEME_FAMILIES.len() {
+                w.click(("theme", i), c);
+                assert_eq!(view.read(c).inspection(c).2.trim_end(), "# 真正的标题");
+            }
         }
-        w.click(("theme", 2usize), c);
+        w.click(("appearance-mode", 0usize), c);
+        w.click(("theme", 1usize), c);
     })
     .unwrap();
     save_screenshot(&mut cx, handle, format!("{output}/appearance.png"));

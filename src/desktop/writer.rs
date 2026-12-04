@@ -1,21 +1,22 @@
 use super::assets::icon;
+use super::controls::IconButton;
 use super::theme::Palette;
-use super::views::RowLabel;
 use crate::markdown::Block;
 use crate::{
     document::{Selection, utf16_to_byte},
     editing::Editor,
 };
 use gpui_kit::{
+    base::motion::{Presence, Transition},
     component::{
         ActiveTheme, Sizable,
         button::{Button, ButtonVariants},
-        text::{RangeHighlight, TextView, TextViewState, TextViewStyle},
+        scroll::ScrollableElement,
     },
     prelude::*,
     *,
 };
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
 
 actions!(
     markgo_writer,
@@ -37,6 +38,12 @@ actions!(
         SelectAll,
         Backspace,
         Delete,
+        WordLeft,
+        WordRight,
+        SelectWordLeft,
+        SelectWordRight,
+        DeleteWordBackward,
+        DeleteWordForward,
         Enter,
         Tab,
         Escape,
@@ -74,6 +81,18 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("shift-end", SelectEnd, Some("MarkGoWriter")),
         KeyBinding::new("backspace", Backspace, Some("MarkGoWriter")),
         KeyBinding::new("delete", Delete, Some("MarkGoWriter")),
+        KeyBinding::new("ctrl-left", WordLeft, Some("MarkGoWriter")),
+        KeyBinding::new("ctrl-right", WordRight, Some("MarkGoWriter")),
+        KeyBinding::new("alt-left", WordLeft, Some("MarkGoWriter")),
+        KeyBinding::new("alt-right", WordRight, Some("MarkGoWriter")),
+        KeyBinding::new("ctrl-shift-left", SelectWordLeft, Some("MarkGoWriter")),
+        KeyBinding::new("ctrl-shift-right", SelectWordRight, Some("MarkGoWriter")),
+        KeyBinding::new("alt-shift-left", SelectWordLeft, Some("MarkGoWriter")),
+        KeyBinding::new("alt-shift-right", SelectWordRight, Some("MarkGoWriter")),
+        KeyBinding::new("ctrl-backspace", DeleteWordBackward, Some("MarkGoWriter")),
+        KeyBinding::new("ctrl-delete", DeleteWordForward, Some("MarkGoWriter")),
+        KeyBinding::new("alt-backspace", DeleteWordBackward, Some("MarkGoWriter")),
+        KeyBinding::new("alt-delete", DeleteWordForward, Some("MarkGoWriter")),
         KeyBinding::new("enter", Enter, Some("MarkGoWriter")),
         KeyBinding::new("tab", Tab, Some("MarkGoWriter")),
         KeyBinding::new("shift-tab", Outdent, Some("MarkGoWriter")),
@@ -167,30 +186,59 @@ pub fn bind(cx: &mut App) {
 pub enum Changed {
     Text,
     Code(usize),
+    Link,
+    ContextMenu(Point<Pixels>),
 }
 impl EventEmitter<Changed> for Writer {}
 
+#[derive(Clone, Copy)]
+pub(super) struct ScrollAnim {
+    pub(super) start_y: f32,
+    pub(super) target_y: f32,
+    pub(super) started_at: std::time::Instant,
+    pub(super) duration: std::time::Duration,
+}
+
 pub struct Writer {
     pub editor: Editor,
+    pub prose: crate::prose_engine::ProseEngine,
     pub palette: Palette,
     pub prose_size: f32,
+    pub line_height_ratio: f32,
+    pub code_size: f32,
     pub column: f32,
     pub read_only: bool,
     pub serif: bool,
+    pub prose_font: crate::preferences::ProseFont,
+    pub prose_font_family: String,
+    pub code_font_family: String,
+    pub reading_ribbon: bool,
+    pub auto_pairs: bool,
+    pub tab_size: u8,
+    pub paragraph_focus: bool,
+    pub typewriter: bool,
     pub base_dir: Option<std::path::PathBuf>,
-    reader: Entity<TextViewState>,
     focus: FocusHandle,
     pub(super) scroll: ScrollHandle,
     layout: Vec<Row>,
+    pub(super) prose_layout: Rc<RefCell<super::prose_view::ProseLayout>>,
+    pub(super) hovered_block: Option<usize>,
+    pub(super) block_drag: Option<super::prose_view::BlockDrag>,
+    pub(super) prose_overlay_dirty: bool,
     bounds: Bounds<Pixels>,
-    dragging: bool,
-    reveal: bool,
-    slash: Option<usize>,
+    pub(super) dragging: bool,
+    pub(super) reveal: bool,
+    pub(super) jump_to_top: bool,
+    pub(super) scroll_anim: Option<ScrollAnim>,
+    pub(super) heading_flash: Option<(usize, std::time::Instant)>,
+    preferred_x: Option<Pixels>,
+    pub(super) slash: Option<usize>,
     slash_scroll: ScrollHandle,
     slash_resume: bool,
-    blink_on: bool,
+    pub(super) blink_on: bool,
     last_typing: Option<(std::time::Instant, u64, usize)>,
-    copied_code: Option<(usize, std::time::Instant)>,
+    pub(super) copied_code: Option<(usize, std::time::Instant)>,
+    pub(super) highlights: crate::desktop::highlight::Highlights,
     _blink: Task<()>,
 }
 
@@ -201,27 +249,177 @@ struct Row {
     origin: Point<Pixels>,
     height: Pixels,
     line_height: Pixels,
+    font_size: Pixels,
     block: Block,
     marker: Option<Rc<WrappedLine>>,
-    gutter: Pixels,
     width: Pixels,
+    thematic_break: bool,
+    table_index: Option<usize>,
+    image_index: Option<usize>,
 }
 
-pub const BLOCKS: [(&str, &str, &str, &str); 9] = [
-    ("paragraph", "普通段落 Paragraph", "", ""),
-    ("format", "一级标题 Heading 1", "# ", ""),
-    ("format", "二级标题 Heading 2", "## ", ""),
-    ("format", "三级标题 Heading 3", "### ", ""),
-    ("list", "无序列表 Bullet list", "- ", ""),
-    ("numbered-list", "有序列表 Numbered list", "1. ", ""),
-    ("quote", "引用 Quote", "> ", ""),
-    ("code", "代码块 Code block", "```\n", "\n```"),
-    ("task-list", "任务列表 待办 Task list", "- [ ] ", ""),
+pub struct BlockEntry {
+    pub group: &'static str,
+    pub icon: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub keywords: &'static str,
+    pub hint: &'static str,
+    pub prefix: &'static str,
+    pub suffix: &'static str,
+}
+
+pub const BLOCKS: [BlockEntry; 11] = [
+    BlockEntry {
+        group: "基础块",
+        icon: "paragraph",
+        title: "普通段落",
+        description: "开始书写普通正文",
+        keywords: "普通段落 paragraph p text",
+        hint: if cfg!(target_os = "macos") {
+            "⌘0"
+        } else {
+            "Ctrl+0"
+        },
+        prefix: "",
+        suffix: "",
+    },
+    BlockEntry {
+        group: "基础块",
+        icon: "h1",
+        title: "标题 1",
+        description: "文档主标题或大章节",
+        keywords: "一级标题 标题1 heading 1 h1 title",
+        hint: if cfg!(target_os = "macos") {
+            "⌘1"
+        } else {
+            "Ctrl+1"
+        },
+        prefix: "# ",
+        suffix: "",
+    },
+    BlockEntry {
+        group: "基础块",
+        icon: "h2",
+        title: "标题 2",
+        description: "小节标题，自动收录大纲",
+        keywords: "二级标题 标题2 heading 2 h2",
+        hint: if cfg!(target_os = "macos") {
+            "⌘2"
+        } else {
+            "Ctrl+2"
+        },
+        prefix: "## ",
+        suffix: "",
+    },
+    BlockEntry {
+        group: "基础块",
+        icon: "h3",
+        title: "标题 3",
+        description: "次级段落小标题",
+        keywords: "三级标题 标题3 heading 3 h3",
+        hint: if cfg!(target_os = "macos") {
+            "⌘3"
+        } else {
+            "Ctrl+3"
+        },
+        prefix: "### ",
+        suffix: "",
+    },
+    BlockEntry {
+        group: "列表",
+        icon: "list",
+        title: "无序列表",
+        description: "要点符号列表，支持嵌套",
+        keywords: "无序列表 bullet list ul",
+        hint: "-",
+        prefix: "- ",
+        suffix: "",
+    },
+    BlockEntry {
+        group: "列表",
+        icon: "numbered-list",
+        title: "有序列表",
+        description: "自动递增编号的步骤列表",
+        keywords: "有序列表 numbered list ol",
+        hint: "1.",
+        prefix: "1. ",
+        suffix: "",
+    },
+    BlockEntry {
+        group: "基础块",
+        icon: "quote",
+        title: "引用块",
+        description: "引用摘录，支持 [!TIP] 提示卡片",
+        keywords: "引用 quote blockquote callout tip note",
+        hint: ">",
+        prefix: "> ",
+        suffix: "",
+    },
+    BlockEntry {
+        group: "插入",
+        icon: "code",
+        title: "代码块",
+        description: "带行号与语法高亮的代码卡片",
+        keywords: "代码块 code block fence",
+        hint: "```",
+        prefix: "```\n",
+        suffix: "\n```",
+    },
+    BlockEntry {
+        group: "列表",
+        icon: "task-list",
+        title: "任务列表",
+        description: "可点击勾选的待办清单",
+        keywords: "任务列表 待办 task list todo check",
+        hint: "[]",
+        prefix: "- [ ] ",
+        suffix: "",
+    },
+    BlockEntry {
+        group: "插入",
+        icon: "divider",
+        title: "水平分割线",
+        description: "在章节之间插入极细水平线",
+        keywords: "分割线 水平分割线 divider hr rule line",
+        hint: "---",
+        prefix: "---",
+        suffix: "",
+    },
+    BlockEntry {
+        group: "插入",
+        icon: "table",
+        title: "表格",
+        description: "可原地编辑的多列结构化表格",
+        keywords: "表格 table grid",
+        hint: "| |",
+        prefix: "| 列 1 | 列 2 |\n| --- | --- |\n| ",
+        suffix: " |  |",
+    },
+];
+
+/// Display order for the grouped `/` Slash Menu (Style -> Lists -> Insert),
+/// matching Notion & NSH Block editor while preserving `BLOCKS` indices.
+const SLASH_ORDER: [usize; 11] = [0, 1, 2, 3, 6, 4, 5, 8, 7, 10, 9];
+
+/// Table operations, offered by the format menu while the caret is in a
+/// table. Indices passed to `block` start at `BLOCKS.len()`.
+pub const TABLE_OPS: [(&str, &str); 9] = [
+    ("plus", "表格：下方插入行"),
+    ("plus", "表格：上方插入行"),
+    ("minus", "表格：删除当前行"),
+    ("plus", "表格：右侧插入列"),
+    ("plus", "表格：左侧插入列"),
+    ("minus", "表格：删除当前列"),
+    ("list", "表格：本列左对齐"),
+    ("list", "表格：本列居中"),
+    ("list", "表格：本列右对齐"),
 ];
 
 impl Writer {
     pub fn new(source: impl Into<String>, palette: Palette, cx: &mut Context<Self>) -> Self {
-        let reader = cx.new(|c| TextViewState::markdown("", c));
+        let initial = source.into();
+        let prose = crate::prose_engine::ProseEngine::from_markdown(&initial);
         let blink = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -229,8 +427,10 @@ impl Writer {
                     .await;
                 if this
                     .update(cx, |this, cx| {
-                        this.blink_on = !this.blink_on;
-                        cx.notify();
+                        if !this.read_only {
+                            this.blink_on = !this.blink_on;
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {
@@ -239,42 +439,188 @@ impl Writer {
             }
         });
         Self {
-            editor: Editor::new(source),
+            editor: Editor::new(initial),
+            prose,
             palette,
-            prose_size: 18.,
+            prose_size: 16.,
+            line_height_ratio: 1.68,
+            code_size: 14.,
             column: 720.,
             read_only: false,
             serif: false,
+            prose_font: crate::preferences::ProseFont::System,
+            prose_font_family: String::new(),
+            code_font_family: String::new(),
+            reading_ribbon: true,
+            auto_pairs: true,
+            tab_size: 2,
+            paragraph_focus: false,
+            typewriter: false,
             base_dir: None,
-            reader,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             layout: vec![],
+            prose_layout: Rc::new(RefCell::new(super::prose_view::ProseLayout::default())),
+            hovered_block: None,
+            block_drag: None,
+            prose_overlay_dirty: false,
             bounds: Bounds::default(),
             dragging: false,
             reveal: false,
+            jump_to_top: false,
+            scroll_anim: None,
+            heading_flash: None,
+            preferred_x: None,
             slash: None,
             slash_scroll: ScrollHandle::new(),
             slash_resume: false,
             blink_on: true,
             last_typing: None,
             copied_code: None,
+            highlights: Default::default(),
             _blink: blink,
         }
+    }
+    pub fn is_prose_mode(&self) -> bool {
+        !self.read_only && !self.editor.source_mode()
+    }
+    /// True for both Visual Writing AND Preview (Reader) modes, which share
+    /// one unified `prose_view` rendering engine for zero-jump mode switching.
+    pub fn uses_prose_canvas(&self) -> bool {
+        !self.editor.source_mode()
+    }
+    pub(super) fn focus_handle_clone(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+    pub fn sync_from_source(&mut self) {
+        self.prose.set_markdown(self.editor.document.source());
+        self.prose_overlay_dirty = true;
+    }
+    fn sync_prose_to_editor(&mut self) {
+        let md = self.prose.to_markdown();
+        if md != self.editor.document.source() {
+            self.editor.cancel_composition();
+            let len = self.editor.document.source().len();
+            let _ = self.editor.document.replace(0..len, &md);
+        }
+    }
+    pub(super) fn after_prose_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_prose_to_editor();
+        if !self.prose.selection().empty() || self.slash.is_some() {
+            self.prose_overlay_dirty = true;
+        }
+        self.changed(window, cx);
+    }
+    pub(super) fn prose_cmd(
+        &mut self,
+        name: &str,
+        args: serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.read_only && self.prose.run_command(name, args) {
+            self.after_prose_edit(window, cx);
+        }
+        self.focus(window, cx);
     }
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         window.focus(&self.focus, cx);
     }
     pub fn cancel_composition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor.cancel_composition();
+        self.prose.cancel_preedit();
         self.slash = None;
         self.slash_resume = false;
         self.changed(window, cx);
     }
+    pub(super) fn active_prose_pos(&self) -> usize {
+        if self.scroll_anim.is_some() {
+            return self.prose.selection().head();
+        }
+        if self.read_only && self.uses_prose_canvas() {
+            let scrolled = f32::from(-self.scroll.offset().y);
+            if scrolled > 2.0 {
+                let viewport_top = self.scroll.bounds().top() + px(96.);
+                let layout = self.prose_layout.borrow();
+                if let Some(block) = layout
+                    .blocks
+                    .iter()
+                    .rev()
+                    .find(|b| b.bounds.top() <= viewport_top)
+                {
+                    return block.content_start;
+                }
+            }
+        }
+        self.prose.selection().head()
+    }
+    pub(super) fn start_smooth_scroll(&mut self, target_y: f32, cx: &mut Context<Self>) {
+        let max_y = f32::from(self.scroll.max_offset().y).abs();
+        let target_y = target_y.clamp(0.0, max_y);
+        let start_y = f32::from(-self.scroll.offset().y).clamp(0.0, max_y);
+        let dist = (target_y - start_y).abs();
+        if cx.reduce_motion() || dist < 1.5 {
+            self.scroll_anim = None;
+            self.scroll.set_offset(point(px(0.), px(-target_y)));
+            cx.notify();
+            return;
+        }
+        let ms = (200.0 + (dist / 800.0).sqrt() * 160.0).clamp(200.0, 380.0);
+        self.scroll_anim = Some(ScrollAnim {
+            start_y,
+            target_y,
+            started_at: cx.background_executor().now(),
+            duration: std::time::Duration::from_secs_f32(ms / 1000.0),
+        });
+        cx.notify();
+    }
+    pub(super) fn jump_to_heading(
+        &mut self,
+        pos: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.uses_prose_canvas() {
+            self.prose.set_text_selection(pos, pos);
+            if !cx.reduce_motion() {
+                self.heading_flash = Some((pos, cx.background_executor().now()));
+            }
+            let caret = self.prose_layout.borrow().caret_bounds(pos);
+            if let Some(caret) = caret {
+                let viewport = self.scroll.bounds();
+                let current_offset = self.scroll.offset();
+                let caret_content_y = f32::from(caret.top() - viewport.top() - current_offset.y);
+                let target_y = (caret_content_y - 36.0).max(0.0);
+                self.jump_to_top = false;
+                self.reveal = false;
+                self.start_smooth_scroll(target_y, cx);
+            } else {
+                self.jump_to_top = true;
+                self.reveal = true;
+                cx.notify();
+            }
+        } else {
+            self.select_source(pos..pos, window, cx);
+            let row_origin_y = self
+                .layout
+                .iter()
+                .find(|r| r.range.start <= pos && pos <= r.range.end)
+                .map(|r| r.origin.y);
+            if let Some(origin_y) = row_origin_y {
+                let viewport = self.scroll.bounds();
+                let current_offset = self.scroll.offset();
+                let row_content_y = f32::from(origin_y - viewport.top() - current_offset.y);
+                let target_y = (row_content_y - 36.0).max(0.0);
+                self.reveal = false;
+                self.start_smooth_scroll(target_y, cx);
+            }
+        }
+    }
     pub(super) fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.blink_on = true;
         self.reveal = true;
-        if self.editor.marked_range().is_some() {
+        self.preferred_x = None;
+        if self.editor.marked_range().is_some() || self.prose.preedit().is_some() {
             self.slash = None;
         }
         if self.slash.is_some() && self.slash_query().is_none() {
@@ -291,42 +637,224 @@ impl Writer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let was_source = self.editor.source_mode();
+        if !was_source && source {
+            self.prose.cancel_preedit();
+            self.sync_prose_to_editor();
+        }
         self.editor.set_source_mode(source);
         self.read_only = read_only;
-        if read_only {
-            let source = self.editor.document.source().to_owned();
-            self.reader
-                .update(cx, |reader, c| reader.set_text(&source, c));
+        if !source && was_source {
+            self.sync_from_source();
         }
         self.slash = None;
+        self.block_drag = None;
+        self.hovered_block = None;
+        self.prose_overlay_dirty = true;
         self.changed(window, cx);
         self.focus(window, cx);
     }
     pub fn format(&mut self, marker: &str, window: &mut Window, cx: &mut Context<Self>) {
         if !self.read_only {
-            self.editor.format_inline(marker);
-            self.changed(window, cx);
+            if self.is_prose_mode() {
+                let cmd = match marker {
+                    "**" => "toggleBold",
+                    "*" | "_" => "toggleItalic",
+                    "~~" => "toggleStrike",
+                    "`" => "toggleCode",
+                    "==" => "toggleHighlight",
+                    _ => "",
+                };
+                if !cmd.is_empty() && self.prose.run_command(cmd, serde_json::Value::Null) {
+                    self.after_prose_edit(window, cx);
+                }
+            } else {
+                self.editor.format_inline(marker);
+                self.changed(window, cx);
+            }
         }
         self.focus(window, cx);
     }
     pub fn block(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if !self.read_only {
-            let block = BLOCKS[index];
-            self.editor.block(block.2, block.3);
-            self.slash = None;
-            self.changed(window, cx);
+            if self.is_prose_mode() {
+                if self.slash.is_some() {
+                    self.prose.delete_slash_prefix();
+                    if matches!(index, 0 | 1 | 2 | 3 | 6 | 7 | 9 | 10) {
+                        self.prose.lift_out_of_list();
+                    }
+                }
+                let changed = match index {
+                    0 => self
+                        .prose
+                        .run_command("setParagraph", serde_json::Value::Null),
+                    1 => self
+                        .prose
+                        .run_command("toggleHeading", serde_json::json!({ "level": 1 })),
+                    2 => self
+                        .prose
+                        .run_command("toggleHeading", serde_json::json!({ "level": 2 })),
+                    3 => self
+                        .prose
+                        .run_command("toggleHeading", serde_json::json!({ "level": 3 })),
+                    4 => self
+                        .prose
+                        .run_command("toggleBulletList", serde_json::Value::Null),
+                    5 => self
+                        .prose
+                        .run_command("toggleOrderedList", serde_json::Value::Null),
+                    6 => self
+                        .prose
+                        .run_command("toggleBlockquote", serde_json::Value::Null),
+                    7 => self
+                        .prose
+                        .run_command("toggleCodeBlock", serde_json::Value::Null),
+                    8 => self
+                        .prose
+                        .run_command("toggleTaskList", serde_json::Value::Null),
+                    9 => self
+                        .prose
+                        .run_command("setHorizontalRule", serde_json::Value::Null),
+                    10 => self.prose.run_command(
+                        "insertTable",
+                        serde_json::json!({ "rows": 3, "cols": 3, "withHeaderRow": true }),
+                    ),
+                    op if op >= BLOCKS.len() => {
+                        let cmd = match op - BLOCKS.len() {
+                            0 => Some("addRowAfter"),
+                            1 => Some("addRowBefore"),
+                            2 => Some("deleteRow"),
+                            3 => Some("addColumnAfter"),
+                            4 => Some("addColumnBefore"),
+                            5 => Some("deleteColumn"),
+                            _ => None,
+                        };
+                        cmd.is_some_and(|c| self.prose.run_command(c, serde_json::Value::Null))
+                    }
+                    _ => false,
+                };
+                self.slash = None;
+                if changed {
+                    self.after_prose_edit(window, cx);
+                } else {
+                    self.changed(window, cx);
+                }
+            } else {
+                if index < BLOCKS.len() {
+                    let block = &BLOCKS[index];
+                    self.editor.block(block.prefix, block.suffix);
+                } else {
+                    self.table_op(index - BLOCKS.len());
+                }
+                self.slash = None;
+                self.changed(window, cx);
+            }
         }
         self.focus(window, cx);
     }
+    /// Highlight tokens of a code block, mapped to visible offsets of `line`.
+    /// Tokens are cached per block by content hash, so typing re-highlights
+    /// only the block being edited.
+    pub fn code_tokens(
+        &self,
+        index: usize,
+        line: Range<usize>,
+    ) -> Vec<(Range<usize>, u32, bool, bool)> {
+        let projection = self.editor.projection();
+        let Some(code) = projection.syntax.codes.get(index) else {
+            return vec![];
+        };
+        let body = &self.editor.document.source()[code.body.clone()];
+        let tokens = self
+            .highlights
+            .tokens(index, &code.language, body, self.palette.dark)
+            .unwrap_or_default();
+        if tokens.is_empty() {
+            return vec![];
+        }
+        let (Ok(start), Ok(end)) = (
+            projection.source_offset(line.start),
+            projection.source_offset(line.end),
+        ) else {
+            return vec![];
+        };
+        tokens
+            .iter()
+            .filter_map(|t| {
+                let absolute = code.body.start + t.range.start..code.body.start + t.range.end;
+                let s = absolute.start.max(start);
+                let e = absolute.end.min(end);
+                if s >= e {
+                    return None;
+                }
+                Some((
+                    projection.visible_offset(s).ok()?..projection.visible_offset(e).ok()?,
+                    t.rgb,
+                    t.bold,
+                    t.italic,
+                ))
+            })
+            .collect()
+    }
+    pub fn table_context(&self) -> bool {
+        if self.is_prose_mode() {
+            return self.prose.in_table();
+        }
+        !self.read_only
+            && self
+                .editor
+                .table_at(self.editor.document.selection().head)
+                .is_some()
+    }
+    fn table_op(&mut self, op: usize) {
+        use crate::markdown::Align;
+        let head = self.editor.document.selection().head;
+        let Some(table) = self.editor.table_at(head) else {
+            return;
+        };
+        let (row, column) = self.editor.table_cell_at(table, head).unwrap_or((None, 0));
+        let _ = match op {
+            0 => self.editor.table_insert_row(table, row),
+            1 => match row {
+                Some(row) => self.editor.table_insert_row(table, row.checked_sub(1)),
+                None => Ok(false),
+            },
+            2 => match row {
+                Some(row) => self.editor.table_delete_row(table, row),
+                None => Ok(false),
+            },
+            3 => self.editor.table_insert_column(table, column + 1),
+            4 => self.editor.table_insert_column(table, column),
+            5 => self.editor.table_delete_column(table, column),
+            6 => self.editor.table_align(table, column, Align::Left),
+            7 => self.editor.table_align(table, column, Align::Center),
+            8 => self.editor.table_align(table, column, Align::Right),
+            _ => Ok(false),
+        };
+    }
     pub fn history(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.read_only {
-            if redo {
-                self.editor.redo()
+            if self.is_prose_mode() {
+                let changed = if redo {
+                    self.prose.redo()
+                } else {
+                    self.prose.undo()
+                };
+                self.slash = None;
+                if changed {
+                    self.after_prose_edit(window, cx);
+                } else {
+                    self.changed(window, cx);
+                }
             } else {
-                self.editor.undo()
-            };
-            self.slash = None;
-            self.changed(window, cx);
+                if redo {
+                    self.editor.redo()
+                } else {
+                    self.editor.undo()
+                };
+                self.slash = None;
+                self.changed(window, cx);
+            }
         }
         self.focus(window, cx);
     }
@@ -337,23 +865,14 @@ impl Writer {
         cx: &mut Context<Self>,
     ) {
         self.editor.cancel_composition();
-        if self.read_only {
-            let mut reveal = range.clone();
-            if reveal.is_empty() {
-                reveal.end = self.editor.document.source()[reveal.start..]
-                    .chars()
-                    .next()
-                    .map_or(reveal.start, |ch| reveal.start + ch.len_utf8());
+        self.prose.cancel_preedit();
+        if self.uses_prose_canvas() {
+            let source = self.editor.document.source();
+            if let Some(needle) = source.get(range.clone()).filter(|s| !s.is_empty()) {
+                let occurrence = source[..range.start].matches(needle).count();
+                self.prose.select_text_match(needle, occurrence);
+                self.prose_overlay_dirty = true;
             }
-            self.reader.update(cx, |reader, c| {
-                if let Some(rendered) = reader.rendered_text().range_for_source(reveal) {
-                    let _ = reader.reveal_range(rendered.clone(), c);
-                    let _ = reader.set_range_highlights(
-                        [RangeHighlight::new(rendered, rgb(self.palette.hover))],
-                        c,
-                    );
-                }
-            });
         }
         let _ = self.editor.document.select(Selection {
             anchor: range.start,
@@ -362,6 +881,9 @@ impl Writer {
         self.changed(window, cx);
     }
     fn slash_query(&self) -> Option<String> {
+        if self.is_prose_mode() {
+            return self.prose.current_slash_query();
+        }
         let text = self.editor.text();
         let head = self.editor.selection().head;
         let start = text[..head].rfind('\n').map_or(0, |i| i + 1);
@@ -372,14 +894,13 @@ impl Writer {
     }
     fn choices(&self) -> Vec<usize> {
         let query = self.slash_query().unwrap_or_default();
-        BLOCKS
-            .iter()
-            .enumerate()
-            .filter(|(index, b)| {
-                b.1.to_lowercase().contains(&query)
-                    || (1..=3).contains(index) && query == format!("h{index}")
+        SLASH_ORDER
+            .into_iter()
+            .filter(|&index| {
+                let b = &BLOCKS[index];
+                b.keywords.to_lowercase().contains(&query)
+                    || (1..=3).contains(&index) && query == format!("h{index}")
             })
-            .map(|(i, _)| i)
             .collect()
     }
     fn move_horizontal(
@@ -389,6 +910,13 @@ impl Writer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_prose_mode() {
+            self.prose.move_horizontal(forward, extend);
+            self.slash = None;
+            self.prose_overlay_dirty = true;
+            self.changed(window, cx);
+            return;
+        }
         self.editor.horizontal(forward, extend);
         self.slash = None;
         self.changed(window, cx);
@@ -401,28 +929,67 @@ impl Writer {
         cx: &mut Context<Self>,
     ) {
         if let Some(selected) = self.slash {
-            let count = self.choices().len();
+            let choices = self.choices();
+            let count = choices.len();
             if count > 0 {
-                self.slash = Some(if down {
+                let next = if down {
                     (selected + 1) % count
                 } else {
                     (selected + count - 1) % count
-                });
-                self.slash_scroll.scroll_to_item(self.slash.unwrap());
+                };
+                self.slash = Some(next);
+                // Account for group header rows inserted before `next` inside `slash-choices`
+                let mut child_idx = next;
+                let mut last_group = "";
+                for &blk_idx in choices.iter().take(next + 1) {
+                    let g = BLOCKS[blk_idx].group;
+                    if g != last_group {
+                        child_idx += 1;
+                        last_group = g;
+                    }
+                }
+                self.slash_scroll.scroll_to_item(child_idx);
                 cx.notify();
             }
+            return;
+        }
+        if self.is_prose_mode() {
+            self.prose.cancel_preedit();
+            let head = self.prose.selection().head();
+            let anchor = self.prose.selection().anchor();
+            let moved = {
+                let layout = self.prose_layout.borrow();
+                let x = self
+                    .preferred_x
+                    .or_else(|| layout.caret_bounds(head).map(|b| b.left()));
+                x.and_then(|x| {
+                    layout
+                        .move_vertical(head, down, x)
+                        .map(|target| (target, x))
+                })
+            };
+            if let Some((target, x)) = moved {
+                self.prose
+                    .set_text_selection(if extend { anchor } else { target }, target);
+                self.prose_overlay_dirty = true;
+                self.changed(window, cx);
+                self.preferred_x = Some(x);
+                return;
+            }
+            self.changed(window, cx);
             return;
         }
         self.editor.cancel_composition();
         let selection = self.editor.selection();
         if let Some(bounds) = self.caret(selection.head) {
+            let x = self.preferred_x.unwrap_or_else(|| bounds.left());
             let target = point(
-                bounds.left(),
+                x,
                 bounds.top()
                     + if down {
-                        bounds.size.height * 1.05
+                        bounds.size.height * 1.15
                     } else {
-                        -bounds.size.height * 0.55
+                        -bounds.size.height * 0.65
                     },
             );
             let at = self.hit(target);
@@ -430,6 +997,9 @@ impl Writer {
                 anchor: if extend { selection.anchor } else { at },
                 head: at,
             });
+            self.changed(window, cx);
+            self.preferred_x = Some(x);
+            return;
         }
         self.changed(window, cx);
     }
@@ -441,6 +1011,21 @@ impl Writer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_prose_mode() {
+            if whole {
+                self.prose.cancel_preedit();
+                let anchor = self.prose.selection().anchor();
+                let max = self.prose.doc().content().size().saturating_sub(1).max(1);
+                let target = if end { max } else { 1 };
+                self.prose
+                    .set_text_selection(if extend { anchor } else { target }, target);
+            } else {
+                self.prose.move_line_edge(end, extend);
+            }
+            self.prose_overlay_dirty = true;
+            self.changed(window, cx);
+            return;
+        }
         self.editor.cancel_composition();
         let text = self.editor.text();
         let s = self.editor.selection();
@@ -489,12 +1074,47 @@ impl Writer {
                 row.line_height,
             )
             .unwrap_or_default();
+        // Track the glyphs, not the line box: a heading's caret is taller and
+        // a list item's shorter, each centered in its line.
+        let height = (row.font_size * 1.25).min(row.line_height);
+        let top = row.origin.y + position.y + (row.line_height - height) / 2.;
         Some(Bounds::new(
-            row.origin + position,
-            size(px(1.5), row.line_height),
+            point(row.origin.x + position.x, top),
+            size(px(1.5), height),
         ))
     }
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.scroll_anim = None;
+        if self.uses_prose_canvas() {
+            self.prose.cancel_preedit();
+            self.slash = None;
+            self.focus(window, cx);
+            self.dragging = true;
+            let hit = self.prose_layout.borrow().pos_at(event.position);
+            if let Some(pos) = hit {
+                if event.click_count == 2 {
+                    self.prose.select_word_at(pos);
+                } else if event.click_count >= 3 {
+                    self.prose.select_block_at(pos);
+                } else {
+                    let anchor = if event.modifiers.shift {
+                        self.prose.selection().anchor()
+                    } else {
+                        pos
+                    };
+                    self.prose.set_text_selection(anchor, pos);
+                    if (self.read_only || event.modifiers.control || event.modifiers.platform)
+                        && let Some(href) = self.prose.active_link_href()
+                        && (href.starts_with("https://") || href.starts_with("http://"))
+                    {
+                        cx.open_url(&href);
+                    }
+                }
+            }
+            self.prose_overlay_dirty = true;
+            self.changed(window, cx);
+            return;
+        }
         let index = self
             .editor
             .committed_display_offset(self.hit(event.position), false);
@@ -512,15 +1132,33 @@ impl Writer {
             head: index,
         };
         if event.click_count == 2 {
-            use unicode_segmentation::UnicodeSegmentation;
             let text = self.editor.text();
-            if let Some((start, word)) = text
-                .split_word_bound_indices()
-                .find(|(start, word)| *start <= index && index < start + word.len())
+            // Select the whole run of the character's class: a run of Chinese
+            // as one word, not a single character.
+            if let Some((at, ch)) = text
+                .char_indices()
+                .find(|(i, ch)| *i <= index && index < i + ch.len_utf8())
             {
+                let class = crate::editing::char_class(ch);
+                let mut start = at;
+                while start > 0 {
+                    let (previous, ch) = text[..start].char_indices().next_back().unwrap();
+                    if crate::editing::char_class(ch) != class {
+                        break;
+                    }
+                    start = previous;
+                }
+                let mut end = at + ch.len_utf8();
+                while end < text.len() {
+                    let ch = text[end..].chars().next().unwrap();
+                    if crate::editing::char_class(ch) != class {
+                        break;
+                    }
+                    end += ch.len_utf8();
+                }
                 next = Selection {
                     anchor: start,
-                    head: start + word.len(),
+                    head: end,
                 };
             }
         } else if event.click_count >= 3 {
@@ -536,16 +1174,96 @@ impl Writer {
         self.changed(window, cx);
     }
     fn mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(drag) = &mut self.block_drag {
+            let dx = f32::from(event.position.x - drag.start_pos.x);
+            let dy = f32::from(event.position.y - drag.start_pos.y);
+            if !drag.dragging && (dx * dx + dy * dy).sqrt() > 2. {
+                drag.dragging = true;
+            }
+            drag.current_pos = event.position;
+            if drag.dragging {
+                let total = self.prose.drag_unit_count();
+                drag.drop_before = self
+                    .prose_layout
+                    .borrow()
+                    .drop_before_for_y(event.position.y, total);
+                cx.notify();
+            }
+            return;
+        }
         if self.dragging {
+            if self.uses_prose_canvas() {
+                let hit = self.prose_layout.borrow().pos_at(event.position);
+                if let Some(pos) = hit {
+                    let anchor = self.prose.selection().anchor();
+                    self.prose.set_text_selection(anchor, pos);
+                    self.prose_overlay_dirty = true;
+                    self.changed(window, cx);
+                }
+                return;
+            }
             let at = self.hit(event.position);
             let _ = self.editor.select(Selection {
                 anchor: self.editor.selection().anchor,
                 head: at,
             });
             self.changed(window, cx);
+            return;
+        }
+        // Flicker-free block hover tracking directly against measured top-block vertical bounds.
+        if self.is_prose_mode() && !self.read_only && self.slash.is_none() {
+            let viewport = self.scroll.bounds();
+            let next = if viewport.contains(&event.position) {
+                self.prose_layout.borrow().top_block_at_y(event.position.y)
+            } else {
+                None
+            };
+            if next != self.hovered_block {
+                self.hovered_block = next;
+                cx.notify();
+            }
         }
     }
+    fn finish_mouse_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(drag) = self.block_drag.take() {
+            if drag.dragging
+                && !self.read_only
+                && self
+                    .prose
+                    .move_drag_unit_to(drag.from_index, drag.drop_before)
+            {
+                let landed = if drag.drop_before > drag.from_index {
+                    drag.drop_before.saturating_sub(1)
+                } else {
+                    drag.drop_before
+                };
+                self.hovered_block = Some(landed);
+                self.after_prose_edit(window, cx);
+            } else {
+                cx.notify();
+            }
+            self.focus(window, cx);
+            return;
+        }
+        self.dragging = false;
+        if self.is_prose_mode() && !self.prose.selection().empty() {
+            self.prose_overlay_dirty = true;
+        }
+        cx.notify();
+    }
     fn copy(&mut self, cut: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.uses_prose_canvas() {
+            self.prose.cancel_preedit();
+            let text = self.prose.selected_markdown();
+            if text.is_empty() {
+                return;
+            }
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            if cut && !self.read_only && self.prose.delete_selection() {
+                self.after_prose_edit(window, cx);
+            }
+            return;
+        }
         self.editor.cancel_composition();
         let selection = self.editor.document.selection();
         if selection.range().is_empty() {
@@ -566,6 +1284,14 @@ impl Writer {
         if let Some(selected) = self.slash {
             if let Some(&index) = self.choices().get(selected) {
                 self.block(index, window, cx);
+            }
+            return;
+        }
+        if self.is_prose_mode() {
+            let handled = self.prose.handle_key("Enter")
+                || (self.prose.in_code_block() && self.prose.insert_text("\n"));
+            if handled {
+                self.after_prose_edit(window, cx);
             }
             return;
         }
@@ -590,6 +1316,15 @@ impl EntityInputHandler for Writer {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
+        if self.is_prose_mode() {
+            let (_, _, text) = self.prose.active_textblock_snapshot()?;
+            let s = utf16_to_byte(&text, range.start, false);
+            let e = utf16_to_byte(&text, range.end, true);
+            let s_u16 = text[..s].encode_utf16().count();
+            let e_u16 = text[..e].encode_utf16().count();
+            *actual = Some(s_u16..e_u16);
+            return Some(text[s..e].to_owned());
+        }
         let range = self.editor.byte_range(range);
         *actual = Some(self.editor.utf16_range(range.clone()));
         Some(self.editor.text()[range].to_owned())
@@ -600,6 +1335,16 @@ impl EntityInputHandler for Writer {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        if self.is_prose_mode() {
+            let (start, end, _) = self.prose.active_textblock_snapshot()?;
+            let sel = self.prose.selection();
+            let from = sel.from().clamp(start, end) - start;
+            let to = sel.to().clamp(start, end) - start;
+            return Some(UTF16Selection {
+                range: from..to,
+                reversed: sel.anchor() > sel.head(),
+            });
+        }
         let s = self.editor.selection();
         Some(UTF16Selection {
             range: self.editor.utf16_range(s.range()),
@@ -612,6 +1357,16 @@ impl EntityInputHandler for Writer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_prose_mode() {
+            if let Some((start, end, _)) = self.prose.active_textblock_snapshot() {
+                let a = (start + range.start).min(end);
+                let b = (start + range.end).min(end);
+                self.prose.set_text_selection(a, b);
+                self.prose_overlay_dirty = true;
+                self.changed(window, cx);
+            }
+            return;
+        }
         let range = self.editor.byte_range(range);
         let _ = self.editor.select_native(Selection {
             anchor: range.start,
@@ -620,14 +1375,34 @@ impl EntityInputHandler for Writer {
         self.changed(window, cx);
     }
     fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        if self.is_prose_mode() {
+            let (_, _, text) = self.prose.active_textblock_snapshot()?;
+            return Some(text.encode_utf16().count());
+        }
         Some(self.editor.text().encode_utf16().count())
     }
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        if self.is_prose_mode() {
+            let pre = self.prose.preedit()?;
+            let (start, end, _) = self.prose.active_textblock_snapshot()?;
+            let from = pre.from.clamp(start, end) - start;
+            let to = pre.to.clamp(start, end) - start;
+            return Some(from..to);
+        }
         self.editor
             .marked_range()
             .map(|r| self.editor.utf16_range(r))
     }
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_prose_mode() {
+            self.prose.cancel_preedit();
+            if self.slash_resume {
+                self.slash = Some(0);
+                self.slash_resume = false;
+            }
+            self.changed(window, cx);
+            return;
+        }
         let _ = self.editor.commit_composition(None);
         if self.slash_resume {
             self.slash = Some(0);
@@ -643,6 +1418,52 @@ impl EntityInputHandler for Writer {
         cx: &mut Context<Self>,
     ) {
         if self.read_only {
+            return;
+        }
+        if self.is_prose_mode() {
+            let trigger = text == "/" && self.prose.can_open_slash();
+            let had_preedit = self.prose.preedit().is_some();
+            if had_preedit {
+                self.prose.commit_preedit(text);
+            } else {
+                if let Some(r) = range
+                    && let Some((start, end, _)) = self.prose.active_textblock_snapshot()
+                {
+                    let a = (start + r.start).min(end);
+                    let b = (start + r.end).min(end);
+                    self.prose.set_text_selection(a, b);
+                }
+                if self.auto_pairs && !self.prose.selection().empty() {
+                    let wrapped = match text {
+                        "*" => self
+                            .prose
+                            .run_command("toggleItalic", serde_json::Value::Null),
+                        "~" => self
+                            .prose
+                            .run_command("toggleStrike", serde_json::Value::Null),
+                        "=" => self
+                            .prose
+                            .run_command("toggleHighlight", serde_json::Value::Null),
+                        "`" => self
+                            .prose
+                            .run_command("toggleCode", serde_json::Value::Null),
+                        _ => false,
+                    };
+                    if !wrapped {
+                        self.prose.insert_text(text);
+                    }
+                } else {
+                    self.prose.insert_text(text);
+                }
+            }
+            if trigger || self.slash_resume || self.slash.is_some() {
+                self.slash = Some(0);
+            }
+            self.slash_resume = false;
+            if self.slash.is_some() {
+                self.slash_scroll.scroll_to_item(0);
+            }
+            self.after_prose_edit(window, cx);
             return;
         }
         let now = std::time::Instant::now();
@@ -690,6 +1511,21 @@ impl EntityInputHandler for Writer {
         if self.read_only {
             return;
         }
+        if self.is_prose_mode() {
+            if let Some(r) = range
+                && self.prose.preedit().is_none()
+                && let Some((start, end, _)) = self.prose.active_textblock_snapshot()
+            {
+                let a = (start + r.start).min(end);
+                let b = (start + r.end).min(end);
+                self.prose.set_text_selection(a, b);
+            }
+            self.prose.set_preedit(text);
+            self.slash_resume |= self.slash.is_some();
+            self.slash = None;
+            self.changed(window, cx);
+            return;
+        }
         let range = range.map(|r| self.editor.byte_range(r));
         let selection =
             selected.map(|r| utf16_to_byte(text, r.start, false)..utf16_to_byte(text, r.end, true));
@@ -705,6 +1541,10 @@ impl EntityInputHandler for Writer {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if self.is_prose_mode() {
+            let head = self.prose.selection().head();
+            return self.prose_layout.borrow().caret_bounds(head);
+        }
         let range = self.editor.byte_range(range);
         self.caret(range.start)
     }
@@ -715,6 +1555,13 @@ impl EntityInputHandler for Writer {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Vec<Bounds<Pixels>> {
+        if self.is_prose_mode() {
+            let sel = self.prose.selection();
+            return self
+                .prose_layout
+                .borrow()
+                .selection_rects(sel.from(), sel.to());
+        }
         selection_rects(&self.layout, self.editor.byte_range(range))
     }
     fn character_index_for_point(
@@ -723,13 +1570,50 @@ impl EntityInputHandler for Writer {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
+        if self.is_prose_mode() {
+            let pos = self.prose_layout.borrow().pos_at(point)?;
+            let (start, _, _) = self.prose.active_textblock_snapshot()?;
+            return Some(pos.saturating_sub(start));
+        }
         let at = self.hit(point);
         Some(self.editor.utf16_range(at..at).start)
     }
 }
 
 impl Render for Writer {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(anim) = self.scroll_anim {
+            let now = cx.background_executor().now();
+            let elapsed = now.saturating_duration_since(anim.started_at);
+            let raw_t = if cx.reduce_motion() || anim.duration.is_zero() {
+                1.0
+            } else {
+                (elapsed.as_secs_f32() / anim.duration.as_secs_f32()).clamp(0.0, 1.0)
+            };
+            // Quartic ease-out: decisive glide start, feather-soft landing
+            let ease = 1.0 - (1.0 - raw_t).powi(4);
+            let max_y = f32::from(self.scroll.max_offset().y).abs();
+            let target = anim.target_y.clamp(0.0, max_y);
+            let y = (anim.start_y + (target - anim.start_y) * ease).clamp(0.0, max_y);
+            self.scroll.set_offset(point(px(0.), px(-y)));
+            if raw_t < 1.0 {
+                window.request_animation_frame();
+            } else {
+                self.scroll_anim = None;
+            }
+        }
+        if let Some((_, started)) = self.heading_flash {
+            let elapsed = cx
+                .background_executor()
+                .now()
+                .saturating_duration_since(started)
+                .as_secs_f32();
+            if elapsed < 0.78 && !cx.reduce_motion() {
+                window.request_animation_frame();
+            } else {
+                self.heading_flash = None;
+            }
+        }
         let p = self.palette;
         let mut root = div()
             .id("writer")
@@ -757,6 +1641,12 @@ impl Render for Writer {
             )
             .on_action(cx.listener(|s, _: &DocumentEnd, w, c| s.line_edge(true, false, true, w, c)))
             .on_action(cx.listener(|s, _: &SelectAll, w, c| {
+                if s.is_prose_mode() {
+                    s.prose.select_all();
+                    s.prose_overlay_dirty = true;
+                    s.changed(w, c);
+                    return;
+                }
                 s.editor.cancel_composition();
                 let len = s.editor.text().len();
                 let _ = s.editor.select(Selection {
@@ -767,13 +1657,89 @@ impl Render for Writer {
             }))
             .on_action(cx.listener(|s, _: &Backspace, w, c| {
                 if !s.read_only {
+                    if s.is_prose_mode() {
+                        if s.prose.delete_backward() {
+                            s.after_prose_edit(w, c);
+                        }
+                        return;
+                    }
                     s.editor.delete(false);
                     s.changed(w, c);
                 }
             }))
             .on_action(cx.listener(|s, _: &Delete, w, c| {
                 if !s.read_only {
+                    if s.is_prose_mode() {
+                        if s.prose.delete_forward() {
+                            s.after_prose_edit(w, c);
+                        }
+                        return;
+                    }
                     s.editor.delete(true);
+                    s.changed(w, c);
+                }
+            }))
+            .on_action(cx.listener(|s, _: &WordLeft, w, c| {
+                if s.is_prose_mode() {
+                    s.prose.word_move(false, false);
+                    s.prose_overlay_dirty = true;
+                    s.changed(w, c);
+                    return;
+                }
+                s.editor.word_move(false, false);
+                s.changed(w, c);
+            }))
+            .on_action(cx.listener(|s, _: &WordRight, w, c| {
+                if s.is_prose_mode() {
+                    s.prose.word_move(true, false);
+                    s.prose_overlay_dirty = true;
+                    s.changed(w, c);
+                    return;
+                }
+                s.editor.word_move(true, false);
+                s.changed(w, c);
+            }))
+            .on_action(cx.listener(|s, _: &SelectWordLeft, w, c| {
+                if s.is_prose_mode() {
+                    s.prose.word_move(false, true);
+                    s.prose_overlay_dirty = true;
+                    s.changed(w, c);
+                    return;
+                }
+                s.editor.word_move(false, true);
+                s.changed(w, c);
+            }))
+            .on_action(cx.listener(|s, _: &SelectWordRight, w, c| {
+                if s.is_prose_mode() {
+                    s.prose.word_move(true, true);
+                    s.prose_overlay_dirty = true;
+                    s.changed(w, c);
+                    return;
+                }
+                s.editor.word_move(true, true);
+                s.changed(w, c);
+            }))
+            .on_action(cx.listener(|s, _: &DeleteWordBackward, w, c| {
+                if !s.read_only {
+                    if s.is_prose_mode() {
+                        if s.prose.delete_word(false) {
+                            s.after_prose_edit(w, c);
+                        }
+                        return;
+                    }
+                    s.editor.delete_word(false);
+                    s.changed(w, c);
+                }
+            }))
+            .on_action(cx.listener(|s, _: &DeleteWordForward, w, c| {
+                if !s.read_only {
+                    if s.is_prose_mode() {
+                        if s.prose.delete_word(true) {
+                            s.after_prose_edit(w, c);
+                        }
+                        return;
+                    }
+                    s.editor.delete_word(true);
                     s.changed(w, c);
                 }
             }))
@@ -782,30 +1748,58 @@ impl Render for Writer {
                 if s.slash.is_some() {
                     s.enter(w, c)
                 } else if !s.read_only {
-                    s.editor.indent(false);
+                    if s.is_prose_mode() {
+                        let spaces = if s.tab_size == 4 { "    " } else { "  " };
+                        let handled = s.prose.handle_key("Tab")
+                            || (s.prose.in_code_block() && s.prose.insert_text(spaces));
+                        if handled {
+                            s.after_prose_edit(w, c);
+                        }
+                        return;
+                    }
+                    if !s.editor.table_tab(false) {
+                        s.editor.indent(false);
+                    }
                     s.changed(w, c);
                 }
             }))
             .on_action(cx.listener(|s, _: &Outdent, w, c| {
                 if !s.read_only {
-                    s.editor.indent(true);
+                    if s.is_prose_mode() {
+                        if s.prose.handle_key("Shift-Tab") {
+                            s.after_prose_edit(w, c);
+                        }
+                        return;
+                    }
+                    if !s.editor.table_tab(true) {
+                        s.editor.indent(true);
+                    }
                     s.changed(w, c);
                 }
             }))
             .on_action(cx.listener(|s, _: &ToggleTask, w, c| {
-                if !s.read_only
-                    && let Block::List {
+                if !s.read_only {
+                    if s.is_prose_mode() {
+                        if s.prose.toggle_current_task() {
+                            s.after_prose_edit(w, c);
+                        }
+                        return;
+                    }
+                    if let Block::List {
                         task: Some((range, _)),
                         ..
                     } = s.editor.block_at(s.editor.selection().head)
-                {
-                    let _ = s.editor.toggle_task(range);
-                    s.changed(w, c);
+                    {
+                        let _ = s.editor.toggle_task(range);
+                        s.changed(w, c);
+                    }
                 }
             }))
             .on_action(cx.listener(|s, _: &Escape, w, c| {
                 s.slash = None;
+                s.block_drag = None;
                 s.editor.cancel_composition();
+                s.prose.cancel_preedit();
                 s.changed(w, c);
             }))
             .on_action(cx.listener(|s, _: &Copy, w, c| s.copy(false, w, c)))
@@ -815,6 +1809,12 @@ impl Render for Writer {
                     && let Some(text) = c.read_from_clipboard().and_then(|i| i.text())
                 {
                     s.slash = None;
+                    if s.is_prose_mode() {
+                        if s.prose.paste_text(&text) {
+                            s.after_prose_edit(w, c);
+                        }
+                        return;
+                    }
                     let _ = s.editor.insert(&text);
                     s.changed(w, c);
                 }
@@ -830,300 +1830,1087 @@ impl Render for Writer {
             .on_action(cx.listener(|s, _: &HeadingOne, w, c| s.block(1, w, c)))
             .on_action(cx.listener(|s, _: &HeadingTwo, w, c| s.block(2, w, c)))
             .on_action(cx.listener(|s, _: &HeadingThree, w, c| s.block(3, w, c)));
-        if self.read_only {
-            let base = self.base_dir.clone();
-            let content = TextView::new(&self.reader)
-                .selectable(true)
-                .style(TextViewStyle::default().heading_font_size(|level, size| {
-                    size * match level {
-                        1 => 2.,
-                        2 => 1.5,
-                        3 => 1.25,
-                        _ => 1.,
-                    }
-                }))
-                .image_source(move |uri| {
-                    let name = uri.as_ref();
-                    let path = std::path::Path::new(name);
-                    if name.contains("://") || name.starts_with("data:") || name.starts_with("//") {
-                        return ImageSource::from(SharedString::from("markgo/file.svg"));
-                    }
-                    if path.is_absolute() {
-                        ImageSource::from(path.to_path_buf())
-                    } else if let Some(base) = &base {
-                        ImageSource::from(base.join(path))
-                    } else {
-                        ImageSource::from(SharedString::from("markgo/file.svg"))
-                    }
-                })
-                .on_link_click(|url, _, _, c| {
-                    if url.starts_with("https://") || url.starts_with("http://") {
-                        c.open_url(url);
-                    }
-                })
-                .on_reveal(|bounds, w, _| w.request_autoscroll(bounds));
-            return root
-                .child(
-                    div()
-                        .id("reading-scroll")
-                        .size_full()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.scroll)
-                        .child(
-                            div()
-                                .max_w(px(self.column + 96.))
-                                .mx_auto()
-                                .px(px(48.))
-                                .pt(px(32.))
-                                .pb(px(160.))
-                                .text_size(px(self.prose_size))
-                                .when(self.serif, |d| d.font_family(serif_family()))
-                                .line_height(relative(1.75))
-                                .child(content),
-                        ),
-                )
-                .into_any_element();
-        }
-        root = root.child(
-            div()
-                .id("writer-scroll")
-                .size_full()
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .child(
-                    div()
-                        .w_full()
-                        .max_w(px(self.column + 96.))
-                        .mx_auto()
-                        .px(px(48.))
-                        .pt(px(32.))
-                        .pb(px(160.))
-                        .cursor_text()
-                        .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
-                        .on_mouse_move(cx.listener(Self::mouse_move))
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(|s, _, _, _| s.dragging = false),
-                        )
-                        .on_mouse_up_out(
-                            MouseButton::Left,
-                            cx.listener(|s, _, _, _| s.dragging = false),
-                        )
-                        .child(Surface {
-                            writer: cx.entity(),
-                        }),
-                ),
-        );
+        let pad_top = if self.typewriter && !self.read_only {
+            px(240.)
+        } else {
+            px(48.)
+        };
+        let pad_bottom = if self.typewriter && !self.read_only {
+            px(320.)
+        } else {
+            px(200.)
+        };
+        let is_prose_canvas = self.uses_prose_canvas();
+        let is_prose = self.is_prose_mode();
+        let canvas_empty = if is_prose_canvas {
+            self.prose.is_empty()
+        } else {
+            self.editor.document.source().is_empty()
+        };
+        let canvas_body = if is_prose_canvas {
+            super::prose_view::render_prose_canvas(self, cx)
+        } else {
+            Surface {
+                writer: cx.entity(),
+            }
+            .into_any_element()
+        };
+        root = root
+            .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|s, _, w, c| s.finish_mouse_up(w, c)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|s, _, w, c| s.finish_mouse_up(w, c)),
+            )
+            .child(
+                div()
+                    .id("writer-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .on_scroll(cx.listener(|s, _, _, _| {
+                        s.scroll_anim = None;
+                    }))
+                    .on_hover(cx.listener(|s, hovered: &bool, _, c| {
+                        if !*hovered && s.block_drag.is_none() && s.hovered_block.is_some() {
+                            s.hovered_block = None;
+                            c.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(if is_prose_canvas {
+                                self.column + 134.
+                            } else {
+                                self.column + 96.
+                            }))
+                            .mx_auto()
+                            .pl(px(if is_prose_canvas { 12. } else { 48. }))
+                            .pr(px(48.))
+                            .pt(pad_top)
+                            .pb(pad_bottom)
+                            .when(self.block_drag.is_some(), |d| {
+                                #[cfg(target_os = "windows")]
+                                {
+                                    d.cursor_pointer()
+                                }
+                                #[cfg(not(target_os = "windows"))]
+                                {
+                                    d.cursor_grabbing()
+                                }
+                            })
+                            .when(self.block_drag.is_none(), |d| d.cursor_text())
+                            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|_, event: &MouseDownEvent, _, c| {
+                                    c.emit(Changed::ContextMenu(event.position));
+                                }),
+                            )
+                            .child(canvas_body)
+                            .when(
+                                canvas_empty && !self.read_only && self.slash.is_none(),
+                                |d| {
+                                    let kbd = |key: &'static str, label: &'static str| {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .px(px(6.))
+                                                    .py(px(2.))
+                                                    .rounded(px(5.))
+                                                    .bg(rgb(p.rail))
+                                                    .border_1()
+                                                    .border_color(rgb(p.edge))
+                                                    .font_family(
+                                                        cx.theme().mono_font_family.clone(),
+                                                    )
+                                                    .text_size(px(11.))
+                                                    .text_color(rgb(p.muted))
+                                                    .child(key),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(Hsla {
+                                                        a: 0.72,
+                                                        ..rgb(p.muted).into()
+                                                    })
+                                                    .child(label),
+                                            )
+                                    };
+                                    d.child(
+                                        div()
+                                            .mt(px(28.))
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(18.))
+                                            .child(kbd("/", "插入标题、表格、代码"))
+                                            .child(kbd(
+                                                if cfg!(target_os = "macos") {
+                                                    "⌘P"
+                                                } else {
+                                                    "Ctrl+P"
+                                                },
+                                                "命令面板",
+                                            ))
+                                            .child(kbd("F8", "段落聚焦"))
+                                            .child(kbd("F9", "打字机模式")),
+                                    )
+                                },
+                            ),
+                    ),
+            );
         let viewport = self.scroll.bounds();
-        for row in self
-            .layout
-            .iter()
-            .filter(|r| r.origin.y + r.height >= viewport.top() && r.origin.y < viewport.bottom())
-        {
-            if let Block::List {
-                task: Some((range, checked)),
-                ..
-            } = &row.block
-            {
-                let range = range.clone();
-                let checked = *checked;
-                root = root.child(
-                    Button::new(("task", range.start))
-                        .ghost()
-                        .w(px(40.))
-                        .h(px(40.))
-                        .absolute()
-                        .left(row.origin.x - viewport.left() - px(40.))
-                        .top(row.origin.y - viewport.top())
-                        .accessibility_label(if checked {
-                            "标记为未完成"
-                        } else {
-                            "标记为完成"
-                        })
-                        .child(
-                            div()
-                                .size(px(16.))
-                                .border_1()
-                                .border_color(rgb(p.muted))
-                                .rounded(px(4.))
-                                .when(checked, |d| d.child(icon("check").with_size(px(14.)))),
-                        )
-                        .on_click(cx.listener(move |s, _, w, c| {
-                            if !s.read_only {
-                                let _ = s.editor.toggle_task(range.clone());
-                                s.changed(w, c);
-                            }
-                            s.focus(w, c);
-                        })),
-                );
+        if is_prose_canvas {
+            if is_prose {
+                if let Some(bubble) =
+                    super::prose_view::render_prose_bubble_menu(self, viewport, window, cx)
+                {
+                    root = root.child(bubble);
+                }
+                if let Some(ghost) = super::prose_view::render_block_drag_ghost(self, viewport) {
+                    root = root.child(ghost);
+                }
             }
-            if let Block::Code {
-                index,
-                language,
-                first: true,
-            } = &row.block
-            {
-                let index = *index;
-                let label = if language.is_empty() {
-                    "纯文本".to_owned()
-                } else {
-                    language.clone()
-                };
-                root = root.child(
-                    div()
-                        .absolute()
-                        .left(row.origin.x - viewport.left() - px(12.))
-                        .top(row.origin.y - viewport.top() - px(44.))
-                        .w(row.width + px(24.))
-                        .h(px(40.))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_size(px(12.))
-                        .text_color(rgb(p.muted))
-                        .child(
-                            Button::new(("code-language", index))
-                                .ghost()
+        } else {
+            for row in self.layout.iter().filter(|r| {
+                r.origin.y + r.height >= viewport.top() && r.origin.y < viewport.bottom()
+            }) {
+                if let Block::List {
+                    task: Some((range, checked)),
+                    ..
+                } = &row.block
+                {
+                    let range = range.clone();
+                    let checked = *checked;
+                    let box_top = row.origin.y - viewport.top() + (row.line_height - px(32.)) / 2.;
+                    root = root.child(
+                        Button::new(("task", range.start))
+                            .ghost()
+                            .w(px(32.))
+                            .h(px(32.))
+                            .rounded(px(6.))
+                            .absolute()
+                            .left(row.origin.x - viewport.left() - px(36.))
+                            .top(box_top)
+                            .accessibility_label(if checked {
+                                "标记为未完成"
+                            } else {
+                                "标记为完成"
+                            })
+                            .child(
+                                div()
+                                    .size(px(16.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .border_1()
+                                    .border_color(rgb(if checked { p.accent } else { p.muted }))
+                                    .when(checked, |d| {
+                                        d.bg(rgb(p.accent)).text_color(rgb(p.on_accent()))
+                                    })
+                                    .rounded(px(4.5))
+                                    .when(checked, |d| d.child(icon("check").with_size(px(12.)))),
+                            )
+                            .on_click(cx.listener(move |s, _, w, c| {
+                                if !s.read_only {
+                                    let _ = s.editor.toggle_task(range.clone());
+                                    s.changed(w, c);
+                                }
+                                s.focus(w, c);
+                            })),
+                    );
+                }
+                if let Block::Code {
+                    index,
+                    language,
+                    first: true,
+                } = &row.block
+                {
+                    let index = *index;
+                    let label = if language.is_empty() {
+                        "纯文本".to_owned()
+                    } else {
+                        language.clone()
+                    };
+                    let copied = self.copied_code.is_some_and(|(i, t)| {
+                        i == index && t.elapsed() < std::time::Duration::from_secs(2)
+                    });
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .left(row.origin.x - viewport.left() - px(16.))
+                            .top(row.origin.y - viewport.top() - px(46.))
+                            .w(row.width + px(32.))
+                            .h(px(36.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(11.5))
+                            .text_color(rgb(p.muted))
+                            .child(
+                                Button::new(("code-language", index))
+                                    .ghost()
+                                    .h(px(26.))
+                                    .px(px(8.))
+                                    .rounded(px(6.))
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(p.muted))
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .label(label)
+                                    .tooltip("设置代码语言")
+                                    .on_click(
+                                        cx.listener(move |_, _, _, c| c.emit(Changed::Code(index))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .child(
+                                        Button::new(("copy-code", index))
+                                            .ghost()
+                                            .h(px(26.))
+                                            .px(px(8.))
+                                            .rounded(px(6.))
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(if copied {
+                                                p.accent
+                                            } else {
+                                                p.muted
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .child(
+                                                        icon(if copied { "check" } else { "copy" })
+                                                            .with_size(px(13.)),
+                                                    )
+                                                    .child(if copied {
+                                                        "已复制"
+                                                    } else {
+                                                        "复制"
+                                                    }),
+                                            )
+                                            .on_click(cx.listener(move |s, _, w, c| {
+                                                if let Some(code) =
+                                                    s.editor.projection().syntax.codes.get(index)
+                                                {
+                                                    c.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            s.editor.document.source()
+                                                                [code.body.clone()]
+                                                            .to_owned(),
+                                                        ),
+                                                    );
+                                                    s.copied_code =
+                                                        Some((index, std::time::Instant::now()));
+                                                    c.notify();
+                                                }
+                                                s.focus(w, c);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("continue-code", index))
+                                            .ghost()
+                                            .h(px(26.))
+                                            .px(px(8.))
+                                            .rounded(px(6.))
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(p.muted))
+                                            .label("继续写作")
+                                            .on_click(cx.listener(move |s, _, w, c| {
+                                                if !s.read_only {
+                                                    s.editor.continue_code(index);
+                                                    s.changed(w, c);
+                                                }
+                                                s.focus(w, c);
+                                            })),
+                                    ),
+                            ),
+                    );
+                }
+            }
+            // Visual Table Grids (when caret is outside) & Floating Table Toolbar (when editing inside)
+            if !self.editor.source_mode() {
+                let active_table = self.editor.table_at(self.editor.document.selection().head);
+                let mut idx = 0usize;
+                while idx < self.layout.len() {
+                    let Some(ti) = self.layout[idx].table_index else {
+                        idx += 1;
+                        continue;
+                    };
+                    let first_origin = self.layout[idx].origin;
+                    let width = self.layout[idx].width;
+                    let mut end = idx;
+                    while end + 1 < self.layout.len()
+                        && self.layout[end + 1].table_index == Some(ti)
+                    {
+                        end += 1;
+                    }
+                    let table_bottom = self.layout[end].origin.y + self.layout[end].height;
+                    let visible =
+                        table_bottom >= viewport.top() && first_origin.y < viewport.bottom();
+                    if visible {
+                        let left = first_origin.x - viewport.left();
+                        let top = first_origin.y - viewport.top();
+                        if active_table == Some(ti) {
+                            // Floating Table Control Bar right above the active table
+                            let bar_top = (top - px(38.)).max(px(6.));
+                            let make_btn = |id: (&'static str, usize),
+                                            label: &'static str,
+                                            tip: &'static str,
+                                            op: usize| {
+                                Button::new(id)
+                                    .ghost()
+                                    .h(px(26.))
+                                    .px(px(7.))
+                                    .rounded(px(6.))
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(p.ink))
+                                    .tooltip(tip)
+                                    .label(label)
+                                    .on_click(cx.listener(move |s, _, w, c| {
+                                        s.block(BLOCKS.len() + op, w, c);
+                                    }))
+                            };
+                            root = root.child(
+                                div()
+                                    .id(("table-toolbar", ti))
+                                    .occlude()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .absolute()
+                                    .left(left)
+                                    .top(bar_top)
+                                    .h(px(32.))
+                                    .px(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .bg(rgb(p.paper))
+                                    .border_1()
+                                    .border_color(rgb(p.edge))
+                                    .rounded(px(9.))
+                                    .shadow_sm()
+                                    .child(make_btn(
+                                        ("tbl-row-down", ti),
+                                        "+行",
+                                        "下方插入行 (Enter)",
+                                        0,
+                                    ))
+                                    .child(make_btn(("tbl-row-del", ti), "-行", "删除当前行", 2))
+                                    .child(div().w(px(1.)).h(px(14.)).mx(px(3.)).bg(rgb(p.edge)))
+                                    .child(make_btn(("tbl-col-right", ti), "+列", "右侧插入列", 3))
+                                    .child(make_btn(("tbl-col-del", ti), "-列", "删除当前列", 5))
+                                    .child(div().w(px(1.)).h(px(14.)).mx(px(3.)).bg(rgb(p.edge)))
+                                    .child(make_btn(("tbl-align-l", ti), "左", "本列左对齐", 6))
+                                    .child(make_btn(("tbl-align-c", ti), "中", "本列居中", 7))
+                                    .child(make_btn(("tbl-align-r", ti), "右", "本列右对齐", 8))
+                                    .child(
+                                        div()
+                                            .pl(px(8.))
+                                            .text_size(px(11.))
+                                            .text_color(rgb(p.muted))
+                                            .child("Tab 切格"),
+                                    ),
+                            );
+                        } else if let Some(table) =
+                            self.editor.projection().syntax.tables.get(ti).cloned()
+                        {
+                            let source = self.editor.document.source();
+                            let head_cells =
+                                crate::markdown::table_cells(&source[table.head.clone()]);
+                            let cols = table.alignments.len().max(head_cells.len()).max(1);
+                            let mut grid = div()
+                                .id(("visual-table", ti))
+                                .occlude()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .absolute()
+                                .left(left)
+                                .top(top)
+                                .w(width)
+                                .bg(rgb(p.paper))
+                                .border_1()
+                                .border_color(rgb(p.edge))
+                                .rounded(px(10.))
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col();
+                            // Header row
+                            let mut header_row = div()
                                 .h(px(40.))
-                                .label(label)
-                                .tooltip("设置代码语言")
-                                .on_click(
-                                    cx.listener(move |_, _, _, c| c.emit(Changed::Code(index))),
-                                ),
+                                .w_full()
+                                .bg(rgb(p.rail))
+                                .border_b_1()
+                                .border_color(rgb(p.edge))
+                                .flex()
+                                .items_center();
+                            for col in 0..cols {
+                                let text = head_cells
+                                    .get(col)
+                                    .map(|(_, s)| s.clone())
+                                    .unwrap_or_default();
+                                let align = table.alignments.get(col).copied().unwrap_or_default();
+                                header_row = header_row.child(
+                                    div()
+                                        .id(("tcell-h", ti * 1024 + col))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h_full()
+                                        .px(px(12.))
+                                        .when(col > 0, |d| d.border_l_1().border_color(rgb(p.edge)))
+                                        .flex()
+                                        .items_center()
+                                        .when(
+                                            matches!(align, crate::markdown::Align::Center),
+                                            |d| d.justify_center(),
+                                        )
+                                        .when(matches!(align, crate::markdown::Align::Right), |d| {
+                                            d.justify_end()
+                                        })
+                                        .cursor_text()
+                                        .text_size(px((self.prose_size * 0.88).clamp(13., 17.)))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(p.ink))
+                                        .child(div().min_w_0().text_ellipsis().child(text))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |s, _, w, c| {
+                                                s.editor.table_select_cell(ti, None, col);
+                                                s.changed(w, c);
+                                                s.focus(w, c);
+                                            }),
+                                        ),
+                                );
+                            }
+                            grid = grid.child(header_row);
+                            // Body rows
+                            for (r_idx, row_range) in table.rows.iter().enumerate() {
+                                let cells =
+                                    crate::markdown::table_cells(&source[row_range.clone()]);
+                                let mut body_row = div()
+                                    .h(px(38.))
+                                    .w_full()
+                                    .when(r_idx > 0, |d| d.border_t_1().border_color(rgb(p.edge)))
+                                    .flex()
+                                    .items_center();
+                                for col in 0..cols {
+                                    let text =
+                                        cells.get(col).map(|(_, s)| s.clone()).unwrap_or_default();
+                                    let align =
+                                        table.alignments.get(col).copied().unwrap_or_default();
+                                    body_row = body_row.child(
+                                        div()
+                                            .id(("tcell-b", ti * 65536 + r_idx * 128 + col))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h_full()
+                                            .px(px(12.))
+                                            .when(col > 0, |d| {
+                                                d.border_l_1().border_color(rgb(p.edge))
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .when(
+                                                matches!(align, crate::markdown::Align::Center),
+                                                |d| d.justify_center(),
+                                            )
+                                            .when(
+                                                matches!(align, crate::markdown::Align::Right),
+                                                |d| d.justify_end(),
+                                            )
+                                            .cursor_text()
+                                            .text_size(px((self.prose_size * 0.88).clamp(13., 17.)))
+                                            .text_color(rgb(p.ink))
+                                            .child(div().min_w_0().text_ellipsis().child(text))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |s, _, w, c| {
+                                                    s.editor.table_select_cell(
+                                                        ti,
+                                                        Some(r_idx),
+                                                        col,
+                                                    );
+                                                    s.changed(w, c);
+                                                    s.focus(w, c);
+                                                }),
+                                            ),
+                                    );
+                                }
+                                grid = grid.child(body_row);
+                            }
+                            root = root.child(grid);
+                        }
+                    }
+                    idx = end + 1;
+                }
+
+                // Inline Local Image Previews (when caret is away from image line)
+                let sel_head = self.editor.selection().head;
+                for row in self.layout.iter().filter(|r| {
+                    r.origin.y + r.height >= viewport.top() && r.origin.y < viewport.bottom()
+                }) {
+                    let Some(img_i) = row.image_index else {
+                        continue;
+                    };
+                    if sel_head >= row.range.start && sel_head <= row.range.end {
+                        continue;
+                    }
+                    let Some(image) = self.editor.projection().syntax.images.get(img_i).cloned()
+                    else {
+                        continue;
+                    };
+                    let left = row.origin.x - viewport.left();
+                    let top = row.origin.y - viewport.top();
+                    let is_remote = image.url.contains("://")
+                        || image.url.starts_with("data:")
+                        || image.url.starts_with("//");
+                    let resolved_local = if is_remote {
+                        None
+                    } else {
+                        let path = std::path::Path::new(&image.url);
+                        let candidate = if path.is_absolute() {
+                            Some(path.to_path_buf())
+                        } else {
+                            self.base_dir.as_ref().map(|b| b.join(path))
+                        };
+                        candidate.filter(|p| p.is_file())
+                    };
+                    let caption = if image.alt.is_empty() {
+                        image.url.clone()
+                    } else {
+                        image.alt.clone()
+                    };
+                    let full_start = image.full.start;
+                    let full_end = image.full.end;
+                    let card = div()
+                        .id(("inline-image", img_i))
+                        .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |s, _, w, c| {
+                                c.stop_propagation();
+                                s.select_source(full_start..full_end, w, c);
+                                s.focus(w, c);
+                            }),
+                        )
+                        .absolute()
+                        .left(left)
+                        .top(top + px(6.))
+                        .w(row.width)
+                        .h(px(208.))
+                        .bg(rgb(p.rail))
+                        .border_1()
+                        .border_color(rgb(p.edge))
+                        .rounded(px(10.))
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.));
+                    let card = if let Some(path) = resolved_local {
+                        card.child(
+                            img(ImageSource::from(path))
+                                .max_h(px(174.))
+                                .max_w_full()
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .when(!image.alt.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(p.muted))
+                                    .child(image.alt.clone()),
+                            )
+                        })
+                    } else {
+                        card.child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(p.ink))
+                                .child(caption),
                         )
                         .child(
-                            div()
-                                .flex()
-                                .child(
-                                    Button::new(("copy-code", index))
-                                        .ghost()
-                                        .label(
-                                            if self.copied_code.is_some_and(|(i, t)| {
-                                                i == index
-                                                    && t.elapsed()
-                                                        < std::time::Duration::from_secs(2)
-                                            }) {
-                                                "已复制"
-                                            } else {
-                                                "复制"
-                                            },
-                                        )
-                                        .h(px(40.))
-                                        .on_click(cx.listener(move |s, _, w, c| {
-                                            if let Some(code) =
-                                                s.editor.projection().syntax.codes.get(index)
-                                            {
-                                                c.write_to_clipboard(ClipboardItem::new_string(
-                                                    s.editor.document.source()[code.body.clone()]
-                                                        .to_owned(),
-                                                ));
-                                                s.copied_code =
-                                                    Some((index, std::time::Instant::now()));
-                                                c.notify();
-                                            }
-                                            s.focus(w, c);
-                                        })),
+                            div().text_size(px(11.5)).text_color(rgb(p.muted)).child(
+                                if is_remote {
+                                    "远程图片默认不自动联网加载 · 点击编辑源码"
+                                } else {
+                                    "未找到本地图片文件 · 点击编辑路径"
+                                },
+                            ),
+                        )
+                    };
+                    root = root.child(card);
+                }
+            }
+            // Contextual Selection Bubble Menu — high-contrast editorial floating capsule
+            let selection = self.editor.selection();
+            if !self.read_only
+                && !self.editor.source_mode()
+                && !selection.range().is_empty()
+                && !self.dragging
+                && self.slash.is_none()
+                && self.editor.marked_range().is_none()
+            {
+                let rects = selection_rects(&self.layout, selection.range());
+                if let Some(first) = rects.first() {
+                    let bubble_w = px(296.);
+                    let bubble_h = px(38.);
+                    let center_x = first.left() + first.size.width / 2. - viewport.left();
+                    let left = (center_x - bubble_w / 2.)
+                        .max(px(12.))
+                        .min((viewport.size.width - bubble_w - px(12.)).max(px(12.)));
+                    let above = first.top() - viewport.top() - bubble_h - px(10.);
+                    let top = if above >= px(8.) {
+                        above
+                    } else {
+                        (first.bottom() - viewport.top() + px(10.))
+                            .min((viewport.size.height - bubble_h - px(8.)).max(px(8.)))
+                    };
+                    let bp = p.floating();
+                    root = root.child(
+                        div()
+                            .id("bubble-menu")
+                            .role(Role::Toolbar)
+                            .aria_label("快捷格式")
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .absolute()
+                            .left(left)
+                            .top(top)
+                            .h(bubble_h)
+                            .px(px(6.))
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .bg(rgb(bp.paper))
+                            .border_1()
+                            .border_color(rgb(bp.edge))
+                            .rounded(px(10.))
+                            .shadow_lg()
+                            .child(
+                                IconButton::new(
+                                    "bubble-bold",
+                                    "bold",
+                                    super::platform::labeled_shortcut("加粗", "B"),
+                                    bp,
                                 )
-                                .child(
-                                    Button::new(("continue-code", index))
-                                        .ghost()
-                                        .label("继续写作")
-                                        .h(px(40.))
-                                        .on_click(cx.listener(move |s, _, w, c| {
-                                            if !s.read_only {
-                                                s.editor.continue_code(index);
-                                                s.changed(w, c);
-                                            }
-                                            s.focus(w, c);
-                                        })),
-                                ),
-                        ),
-                );
+                                .compact()
+                                .on_click(cx.listener(|s, _, w, c| s.format("**", w, c))),
+                            )
+                            .child(
+                                IconButton::new(
+                                    "bubble-italic",
+                                    "italic",
+                                    super::platform::labeled_shortcut("斜体", "I"),
+                                    bp,
+                                )
+                                .compact()
+                                .on_click(cx.listener(|s, _, w, c| s.format("*", w, c))),
+                            )
+                            .child(
+                                IconButton::new(
+                                    "bubble-strike",
+                                    "strikethrough",
+                                    super::platform::labeled_shift_shortcut("删除线", "X"),
+                                    bp,
+                                )
+                                .compact()
+                                .on_click(cx.listener(|s, _, w, c| s.format("~~", w, c))),
+                            )
+                            .child(
+                                IconButton::new(
+                                    "bubble-code",
+                                    "code",
+                                    super::platform::labeled_shortcut("行内代码", "E"),
+                                    bp,
+                                )
+                                .compact()
+                                .on_click(cx.listener(|s, _, w, c| s.format("`", w, c))),
+                            )
+                            .child(div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(rgb(bp.edge)))
+                            .child(
+                                IconButton::new(
+                                    "bubble-h1",
+                                    "h1",
+                                    super::platform::labeled_shortcut("一级标题", "1"),
+                                    bp,
+                                )
+                                .compact()
+                                .on_click(cx.listener(|s, _, w, c| s.block(1, w, c))),
+                            )
+                            .child(
+                                IconButton::new(
+                                    "bubble-h2",
+                                    "h2",
+                                    super::platform::labeled_shortcut("二级标题", "2"),
+                                    bp,
+                                )
+                                .compact()
+                                .on_click(cx.listener(|s, _, w, c| s.block(2, w, c))),
+                            )
+                            .child(
+                                IconButton::new(
+                                    "bubble-h3",
+                                    "h3",
+                                    super::platform::labeled_shortcut("三级标题", "3"),
+                                    bp,
+                                )
+                                .compact()
+                                .on_click(cx.listener(|s, _, w, c| s.block(3, w, c))),
+                            )
+                            .child(div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(rgb(bp.edge)))
+                            .child(
+                                IconButton::new(
+                                    "bubble-link",
+                                    "link",
+                                    super::platform::labeled_shortcut("编辑链接", "K"),
+                                    bp,
+                                )
+                                .compact()
+                                .on_click(cx.listener(|_, _, _, c| c.emit(Changed::Link))),
+                            ),
+                    );
+                }
             }
         }
-        if let Some(selected) = self.slash {
-            let caret = self
-                .caret(self.editor.selection().head)
-                .unwrap_or(self.bounds);
+        let slash_open = self.slash.is_some();
+        let slash_presence = Presence::new("writer-slash", slash_open)
+            .transition(Transition::new(Duration::from_millis(if slash_open {
+                120
+            } else {
+                75
+            })))
+            .sample(window, cx);
+        if slash_presence.should_render() {
+            let selected = self.slash.unwrap_or(0);
+            let caret = if is_prose {
+                let head = self.prose.selection().head();
+                let layout = self.prose_layout.borrow();
+                layout
+                    .caret_bounds(head)
+                    .or_else(|| layout.caret_bounds(head.saturating_sub(1)))
+                    .unwrap_or(viewport)
+            } else {
+                self.caret(self.editor.selection().head)
+                    .unwrap_or(self.bounds)
+            };
             let viewport = self.scroll.bounds();
             let choices = self.choices();
-            let full_height = 50. + 40. * choices.len().max(1) as f32;
+            let row_h = 32.;
+            let group_h = 24.;
+            // Measure exact cumulative heights so we NEVER clip a row in half at the bottom edge.
+            let mut item_heights: Vec<f32> = Vec::new();
+            let mut prev_group = "";
+            if choices.is_empty() {
+                item_heights.push(row_h);
+            } else {
+                for &idx in &choices {
+                    let g = BLOCKS[idx].group;
+                    if g != prev_group {
+                        item_heights.push(group_h);
+                        prev_group = g;
+                    }
+                    item_heights.push(row_h);
+                }
+            }
+            let content_height: f32 = item_heights.iter().sum();
+            let pad_v = 10.;
+            let max_list_h = 392.0_f32;
             let above = (caret.top() - viewport.top() - px(8.)).max(px(0.));
-            let below_start = caret.bottom() - viewport.top() + px(8.);
+            let below_start = caret.bottom() - viewport.top() + px(6.);
             let below_space = (viewport.size.height - below_start - px(8.)).max(px(0.));
-            let flip = below_space < px(full_height) && above > below_space;
+            let desired_h = content_height.min(max_list_h) + pad_v;
+            let flip = below_space < px(desired_h) && above > below_space;
             let available = if flip { above } else { below_space };
-            let rows = (((f32::from(available) - 50.) / 40.).floor() as usize)
-                .max(1)
-                .min(choices.len().max(1));
-            let height = 50. + 40. * rows as f32;
+            let budget = (f32::from(available) - pad_v).min(max_list_h).max(row_h);
+            let final_list_h = if content_height <= budget {
+                content_height
+            } else {
+                let mut acc = 0.0_f32;
+                for h in &item_heights {
+                    if acc + *h > budget {
+                        break;
+                    }
+                    acc += *h;
+                }
+                acc.max(row_h)
+            };
+            let height = final_list_h + pad_v;
+            let menu_w = px(240.);
+            let preview_w = px(192.);
+            let preview_gap = px(6.);
             let left = (caret.left() - viewport.left())
                 .max(px(12.))
-                .min((viewport.size.width - px(336.)).max(px(12.)));
-            let top = if flip {
-                caret.top() - viewport.top() - px(height + 8.)
+                .min((viewport.size.width - menu_w - px(12.)).max(px(12.)));
+            let base_top = if flip {
+                caret.top() - viewport.top() - px(height + 6.)
             } else {
                 below_start
             };
+            let shift = if cx.reduce_motion() {
+                0.
+            } else {
+                let d = (1. - slash_presence.progress) * 4.;
+                if flip { d } else { -d }
+            };
+            let top = (base_top + px(shift)).max(px(8.));
+            let sp = super::prose_view::floating_palette(p);
+            let active_choice = choices.get(selected).or_else(|| choices.first()).copied();
             let mut menu = div()
                 .id("slash-menu")
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .absolute()
                 .left(left)
-                .top(top.max(px(8.)))
-                .w(px(320.))
-                .p(px(4.))
-                .bg(rgb(p.paper))
+                .top(top)
+                .opacity(slash_presence.progress)
+                .w(menu_w)
+                .p(px(5.))
+                .bg(rgb(sp.paper))
                 .border_1()
-                .border_color(rgb(p.edge))
-                .rounded(px(12.))
-                .shadow_md()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .h(px(40.))
-                        .px(px(12.))
-                        .flex()
-                        .items_center()
-                        .text_size(px(12.))
-                        .text_color(rgb(p.muted))
-                        .child("插入格式"),
-                );
+                .border_color(rgb(sp.edge))
+                .rounded(px(9.))
+                .shadow_md();
             let mut items = div()
                 .id("slash-choices")
-                .h(px(40. * rows as f32))
+                .h(px(final_list_h))
                 .overflow_y_scroll()
                 .track_scroll(&self.slash_scroll);
             if choices.is_empty() {
-                items = items.child(div().h(px(40.)).px(px(12.)).child("没有匹配的格式"));
-            }
-            for (position, index) in choices.into_iter().enumerate() {
-                let b = BLOCKS[index];
                 items = items.child(
-                    Button::new(("slash", index))
-                        .ghost()
-                        .h(px(40.))
-                        .w_full()
-                        .justify_start()
-                        .row(b.0, b.1.split_whitespace().next().unwrap())
-                        .when(position == selected, |b| b.bg(rgb(p.hover)))
-                        .on_click(cx.listener(move |s, _, w, c| s.block(index, w, c))),
+                    div()
+                        .h(px(row_h))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.5))
+                        .text_color(rgb(sp.muted))
+                        .child("没有匹配的块类型"),
+                );
+            }
+            let mut last_group = "";
+            for (position, index) in choices.iter().copied().enumerate() {
+                let b = &BLOCKS[index];
+                if b.group != last_group {
+                    last_group = b.group;
+                    items = items.child(
+                        div()
+                            .h(px(group_h))
+                            .px(px(8.))
+                            .pt(px(if position == 0 { 2. } else { 5. }))
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(Hsla {
+                                a: 0.72,
+                                ..rgb(sp.muted).into()
+                            })
+                            .child(b.group),
+                    );
+                }
+                let is_selected = position == selected;
+                items = items.child(
+                    div()
+                        .id(("slash-row", index))
+                        .on_hover(cx.listener(move |s, hovered: &bool, _, c| {
+                            if *hovered && s.slash != Some(position) {
+                                s.slash = Some(position);
+                                c.notify();
+                            }
+                        }))
+                        .child(
+                            Button::new(("slash", index))
+                                .ghost()
+                                .h(px(row_h))
+                                .w_full()
+                                .px(px(8.))
+                                .rounded(px(6.))
+                                .justify_start()
+                                .when(is_selected, |btn| btn.bg(rgb(sp.hover)))
+                                .accessibility_label(b.title)
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(9.))
+                                        .child(
+                                            div()
+                                                .size(px(16.))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_color(rgb(if is_selected {
+                                                    sp.accent
+                                                } else {
+                                                    sp.muted
+                                                }))
+                                                .child(icon(b.icon).with_size(px(15.))),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::NORMAL)
+                                                .text_color(rgb(sp.ink))
+                                                .text_ellipsis()
+                                                .child(b.title),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::NORMAL)
+                                                .text_color(Hsla {
+                                                    a: 0.72,
+                                                    ..rgb(sp.muted).into()
+                                                })
+                                                .child(b.hint),
+                                        ),
+                                )
+                                .on_click(cx.listener(move |s, _, w, c| s.block(index, w, c))),
+                        ),
                 );
             }
             menu = menu.child(items);
             root = root.child(menu);
+            // Side Live Visual Preview Card (shown beside slash menu when window has room!)
+            if let Some(preview_idx) = active_choice {
+                let b = &BLOCKS[preview_idx];
+                let right_slot = left + menu_w + preview_gap;
+                let preview_left = if right_slot + preview_w + px(12.) <= viewport.size.width {
+                    Some(right_slot)
+                } else if left >= preview_w + preview_gap + px(12.) {
+                    Some(left - preview_w - preview_gap)
+                } else {
+                    None
+                };
+                if let Some(pl) = preview_left {
+                    root = root.child(super::prose_view::render_slash_preview_card(
+                        preview_idx,
+                        b,
+                        pl,
+                        top,
+                        slash_presence.progress,
+                        p,
+                        cx.theme().mono_font_family.clone(),
+                    ));
+                }
+            }
         }
+        if self.read_only && self.reading_ribbon {
+            root = root.child(ReadingRibbonElement {
+                scroll: self.scroll.clone(),
+                accent: p.accent,
+            });
+        }
+        root = root.vertical_scrollbar(&self.scroll);
         root.into_any_element()
+    }
+}
+
+/// Whisper-thin `1.5px` silk reading progress strand painted directly on the GPU
+/// at the top edge of Preview Mode as the user scrolls through a document.
+struct ReadingRibbonElement {
+    scroll: ScrollHandle,
+    accent: u32,
+}
+
+impl Element for ReadingRibbonElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some("reading-ribbon".into())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let mut style = Style {
+            position: Position::Absolute,
+            ..Default::default()
+        };
+        style.inset.top = px(0.).into();
+        style.inset.left = px(0.).into();
+        style.inset.right = px(0.).into();
+        style.size.height = px(2.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        let max_y = f32::from(self.scroll.max_offset().y).abs();
+        let scrolled = f32::from(-self.scroll.offset().y).max(0.);
+        if max_y < 40. || scrolled < 2. {
+            return;
+        }
+        let ratio = (scrolled / max_y).clamp(0., 1.);
+        let width = bounds.size.width * ratio;
+        if width <= px(1.) {
+            return;
+        }
+        let mut color: Hsla = rgb(self.accent).into();
+        color.a = 0.62;
+        window.paint_quad(fill(
+            Bounds::new(bounds.origin, size(width, px(1.5))),
+            color,
+        ));
     }
 }
 
 struct Surface {
     writer: Entity<Writer>,
-}
-impl IntoElement for Surface {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
 }
 impl Element for Surface {
     type RequestLayoutState = Rc<RefCell<Vec<Row>>>;
@@ -1156,50 +2943,158 @@ impl Element for Surface {
                 .max(px(80.));
             let view = writer.read(cx);
             let text = view.editor.text();
+            let source_mode = view.editor.source_mode();
+            let projection = view.editor.projection();
+            let sel_head = view.editor.selection().head;
+            let doc_head = view.editor.document.selection().head;
+            let active_table = if source_mode {
+                None
+            } else {
+                view.editor.table_at(doc_head)
+            };
+            let focus_range = if view.paragraph_focus && !text.is_empty() {
+                let clamped = sel_head.min(text.len());
+                let mut f_start = 0usize;
+                for (pos, _) in text[..clamped].match_indices("\n\n") {
+                    f_start = pos + 2;
+                }
+                let f_end = text[clamped..]
+                    .find("\n\n")
+                    .map_or(text.len(), |i| clamped + i);
+                Some(f_start..f_end)
+            } else {
+                None
+            };
             let mut top = px(0.);
             let mut start = 0;
+            let mut prev_code = false;
+            let mut prev_table: Option<usize> = None;
             let mut shaped = vec![];
             for line in text.split('\n') {
                 let heading = view.editor.heading_at(start);
                 let block = view.editor.block_at(start);
                 let code = matches!(block, Block::Code { .. });
+                let src_start = projection.source_offset(start).unwrap_or(usize::MAX);
+                let table_index = if !source_mode {
+                    projection
+                        .syntax
+                        .tables
+                        .iter()
+                        .position(|t| t.full.start <= src_start && src_start < t.full.end)
+                } else {
+                    None
+                };
+                let image_index = if !source_mode
+                    && table_index.is_none()
+                    && matches!(block, Block::Paragraph)
+                    && heading == 0
+                {
+                    let src_end = projection
+                        .source_offset(start + line.len())
+                        .unwrap_or(src_start);
+                    projection
+                        .syntax
+                        .images
+                        .iter()
+                        .position(|img| img.full.start == src_start && img.full.end == src_end)
+                } else {
+                    None
+                };
+                if prev_code && !code {
+                    top += px(14.);
+                }
+                if prev_table.is_some() && prev_table != table_index {
+                    top += px(14.);
+                }
+                if let Some(ti) = table_index
+                    && prev_table != Some(ti)
+                {
+                    top += if active_table == Some(ti) {
+                        px(42.)
+                    } else {
+                        px(10.)
+                    };
+                }
+                let thematic_break = !source_mode
+                    && table_index.is_none()
+                    && image_index.is_none()
+                    && matches!(block, Block::Paragraph)
+                    && heading == 0
+                    && is_thematic_break(line);
                 let gutter = match &block {
-                    Block::List { depth, .. } => px(40. + *depth as f32 * 24.),
-                    Block::Quote { depth } => px(*depth as f32 * 24.),
-                    Block::Code { .. } => px(12.),
+                    Block::List { depth, .. } => px(36. + *depth as f32 * 24.),
+                    Block::Quote { depth } => px(16. + (*depth).saturating_sub(1) as f32 * 20.),
+                    Block::Code { .. } => px(16.),
                     _ => px(0.),
                 };
                 let line_width =
-                    (width - gutter - if code { px(12.) } else { px(0.) }).max(px(40.));
+                    (width - gutter - if code { px(16.) } else { px(0.) }).max(px(40.));
                 if matches!(block, Block::Code { first: true, .. }) {
-                    top += px(52.);
+                    top += px(48.);
+                } else if start > 0 && heading > 0 && !source_mode {
+                    top += match heading {
+                        1 => px(16.),
+                        2 => px(14.),
+                        3 => px(10.),
+                        _ => px(6.),
+                    };
                 }
+                let table_visual = table_index.is_some() && table_index != active_table;
+                let image_visual =
+                    image_index.is_some() && !(sel_head >= start && sel_head <= start + line.len());
                 let font_size = px(view.prose_size
-                    * if code {
-                        0.9
+                    * if code || table_index.is_some() {
+                        0.88
                     } else {
                         match heading {
-                            1 => 2.,
-                            2 => 1.5,
-                            3 => 1.25,
+                            1 => 2.0,
+                            2 => 1.48,
+                            3 => 1.24,
                             _ => 1.,
                         }
                     });
-                let line_height = if matches!(block, Block::List { task: Some(_), .. }) {
-                    px(40.)
+                let line_height = if let (Some(ti), true) = (table_index, table_visual) {
+                    let t = &projection.syntax.tables[ti];
+                    if t.head.start <= src_start && src_start < t.head.end {
+                        px(40.)
+                    } else if t.delimiter.start <= src_start && src_start < t.delimiter.end {
+                        px(1.)
+                    } else {
+                        px(38.)
+                    }
+                } else if image_visual {
+                    px(220.)
+                } else if matches!(block, Block::List { task: Some(_), .. }) {
+                    px((view.prose_size * 1.85).max(34.))
+                } else if thematic_break {
+                    px(28.)
                 } else if line.is_empty() && !text.is_empty() && !code {
-                    px(view.prose_size * 0.9)
+                    px(view.prose_size * 0.85)
+                } else if code || table_index.is_some() {
+                    font_size * view.line_height_ratio
                 } else if heading > 0 {
-                    font_size * 1.4
+                    font_size
+                        * match heading {
+                            1 => 1.28,
+                            2 => 1.32,
+                            _ => 1.38,
+                        }
                 } else {
-                    font_size * 1.75
+                    font_size * view.line_height_ratio
                 };
-                let mut font = font(if view.editor.source_mode() || code {
-                    cx.theme().mono_font_family.clone()
-                } else if view.serif {
-                    serif_family().into()
+                let mut font = font(if source_mode || code || table_index.is_some() {
+                    super::theme::resolve_code_font(&view.code_font_family, cx)
                 } else {
-                    cx.theme().font_family.clone()
+                    super::theme::resolve_prose_font(
+                        if view.serif && view.prose_font == crate::preferences::ProseFont::System {
+                            crate::preferences::ProseFont::Serif
+                        } else {
+                            view.prose_font
+                        },
+                        &view.prose_font_family,
+                        &view.code_font_family,
+                        cx,
+                    )
                 });
                 if heading > 0 {
                     font.weight = FontWeight::SEMIBOLD;
@@ -1218,48 +3113,141 @@ impl Element for Surface {
                 } else {
                     line.to_owned().into()
                 };
+                let task_done = matches!(
+                    block,
+                    Block::List {
+                        task: Some((_, true)),
+                        ..
+                    }
+                );
+                let is_quote = matches!(block, Block::Quote { .. });
+                let dimmed = focus_range
+                    .as_ref()
+                    .is_some_and(|r| start + line.len() < r.start || start > r.end);
+                let mut base_color: Hsla = if text.is_empty() {
+                    Hsla {
+                        a: 0.65,
+                        ..rgb(view.palette.muted).into()
+                    }
+                } else if task_done {
+                    rgb(view.palette.muted).into()
+                } else if is_quote {
+                    Hsla {
+                        a: 0.82,
+                        ..rgb(view.palette.ink).into()
+                    }
+                } else {
+                    rgb(view.palette.ink).into()
+                };
+                if dimmed {
+                    base_color.a *= 0.26;
+                }
                 let base_run = TextRun {
                     len: shown.len(),
                     font,
-                    color: rgb(if text.is_empty() {
-                        view.palette.muted
-                    } else {
-                        view.palette.ink
-                    })
-                    .into(),
+                    color: base_color,
                     background_color: None,
                     underline: None,
-                    strikethrough: None,
+                    strikethrough: if task_done && !line.is_empty() {
+                        Some(StrikethroughStyle {
+                            thickness: px(1.),
+                            color: Some(base_color),
+                        })
+                    } else {
+                        None
+                    },
                 };
                 let mut runs = Vec::new();
                 if !line.is_empty() {
-                    for (range, style) in view.editor.styled_ranges(start..start + line.len()) {
-                        let mut run = base_run.clone();
-                        run.len = range.len();
-                        if style.bold {
-                            run.font.weight = FontWeight::BOLD;
+                    if let Block::Code { index, .. } = &block {
+                        let mut cursor = start;
+                        for (range, color, bold, italic) in
+                            view.code_tokens(*index, start..start + line.len())
+                        {
+                            if range.start > cursor {
+                                let mut gap = base_run.clone();
+                                gap.len = range.start - cursor;
+                                runs.push(gap);
+                            }
+                            let mut run = base_run.clone();
+                            run.len = range.len();
+                            let mut c: Hsla = rgb(color).into();
+                            if dimmed {
+                                c.a *= 0.26;
+                            }
+                            run.color = c;
+                            if bold {
+                                run.font.weight = FontWeight::BOLD;
+                            }
+                            if italic {
+                                run.font.style = FontStyle::Italic;
+                            }
+                            runs.push(run);
+                            cursor = range.end;
                         }
-                        if style.italic {
-                            run.font.style = FontStyle::Italic;
+                        if cursor > start && cursor < start + line.len() {
+                            let mut tail = base_run.clone();
+                            tail.len = start + line.len() - cursor;
+                            runs.push(tail);
                         }
-                        if style.code {
-                            run.font = gpui_kit::font(cx.theme().mono_font_family.clone());
-                            run.background_color = Some(rgb(view.palette.hover).into());
+                    }
+                    if runs.is_empty() {
+                        for (range, style) in view.editor.styled_ranges(start..start + line.len()) {
+                            let mut run = base_run.clone();
+                            run.len = range.len();
+                            if style.bold {
+                                run.font.weight = FontWeight::BOLD;
+                            }
+                            if style.italic {
+                                run.font.style = FontStyle::Italic;
+                            }
+                            if style.code {
+                                run.font = gpui_kit::font(cx.theme().mono_font_family.clone());
+                                let mut c: Hsla = rgb(view.palette.accent).into();
+                                if dimmed {
+                                    c.a *= 0.26;
+                                }
+                                run.color = c;
+                                run.background_color = Some(Hsla {
+                                    a: if dimmed { 0.2 } else { 0.72 },
+                                    ..rgb(view.palette.hover).into()
+                                });
+                            }
+                            if style.math {
+                                run.font = gpui_kit::font(cx.theme().mono_font_family.clone());
+                                let mut c: Hsla = rgb(view.palette.accent).into();
+                                if dimmed {
+                                    c.a *= 0.26;
+                                }
+                                run.color = c;
+                                run.background_color = Some(Hsla {
+                                    a: if dimmed { 0.15 } else { 0.45 },
+                                    ..rgb(view.palette.hover).into()
+                                });
+                            }
+                            if style.link.is_some() {
+                                let mut c: Hsla = rgb(view.palette.accent).into();
+                                if dimmed {
+                                    c.a *= 0.26;
+                                }
+                                run.color = c;
+                                run.underline = Some(UnderlineStyle {
+                                    thickness: px(1.),
+                                    color: Some(Hsla {
+                                        a: if dimmed { 0.18 } else { 0.55 },
+                                        ..rgb(view.palette.accent).into()
+                                    }),
+                                    wavy: false,
+                                });
+                            }
+                            if style.strike {
+                                run.strikethrough = Some(StrikethroughStyle {
+                                    thickness: px(1.),
+                                    color: None,
+                                });
+                            }
+                            runs.push(run);
                         }
-                        if style.link.is_some() {
-                            run.underline = Some(UnderlineStyle {
-                                thickness: px(1.),
-                                color: Some(rgb(view.palette.muted).into()),
-                                wavy: false,
-                            });
-                        }
-                        if style.strike {
-                            run.strikethrough = Some(StrikethroughStyle {
-                                thickness: px(1.),
-                                color: None,
-                            });
-                        }
-                        runs.push(run);
                     }
                 }
                 if runs.is_empty() {
@@ -1274,6 +3262,11 @@ impl Element for Surface {
                     } else {
                         let mut run = base_run.clone();
                         run.len = marker.len();
+                        let mut mc: Hsla = rgb(view.palette.muted).into();
+                        if dimmed {
+                            mc.a *= 0.26;
+                        }
+                        run.color = mc;
                         window
                             .text_system()
                             .shape_text(
@@ -1296,22 +3289,34 @@ impl Element for Surface {
                         .shape_text(shown, font_size, &runs, Some(line_width), None)
                 {
                     for shape in lines {
-                        let height = shape.size(line_height).height;
+                        let height = if table_visual || image_visual {
+                            line_height
+                        } else {
+                            shape.size(line_height).height
+                        };
                         shaped.push(Row {
                             range: start..start + line.len(),
                             shape: Rc::new(shape),
                             origin: point(gutter, top),
                             height,
                             line_height,
+                            font_size,
                             block: block.clone(),
                             marker: marker.clone(),
-                            gutter,
                             width: line_width,
+                            thematic_break,
+                            table_index,
+                            image_index,
                         });
                         top += height;
                     }
                 }
+                prev_code = code;
+                prev_table = table_index;
                 start += line.len() + 1;
+            }
+            if prev_code || prev_table.is_some() {
+                top += px(14.);
             }
             *output.borrow_mut() = shaped;
             size(width, top.max(px(40.)))
@@ -1338,6 +3343,8 @@ impl Element for Surface {
                         || a.height != b.height
                         || a.width != b.width
                         || a.block != b.block
+                        || a.table_index != b.table_index
+                        || a.image_index != b.image_index
                 });
             writer.layout = rows.clone();
             writer.bounds = bounds;
@@ -1348,7 +3355,15 @@ impl Element for Surface {
             }
             if writer.reveal {
                 if let Some(caret) = writer.caret(writer.editor.selection().head) {
-                    window.request_autoscroll(caret);
+                    if writer.typewriter {
+                        let viewport = writer.scroll.bounds();
+                        let current_offset = writer.scroll.offset();
+                        let caret_content_y = caret.top() - viewport.top() - current_offset.y;
+                        let target_y = (caret_content_y - viewport.size.height * 0.42).max(px(0.));
+                        writer.scroll.set_offset(point(px(0.), -target_y));
+                    } else {
+                        window.request_autoscroll(caret);
+                    }
                 }
                 writer.reveal = false;
             }
@@ -1368,40 +3383,127 @@ impl Element for Surface {
         let writer = self.writer.read(cx);
         let focus = writer.focus.clone();
         let selection = writer.editor.selection();
+        let sel_range = selection.range();
         let p = writer.palette;
         let caret = writer.caret(selection.head);
         let marked = writer.editor.marked_range();
         let caret_visible = writer.blink_on && !writer.read_only && focus.is_focused(window);
         let read_only = writer.read_only;
-        for row in rows.iter() {
-            if matches!(row.block, Block::Code { .. }) {
-                let header = if matches!(row.block, Block::Code { first: true, .. }) {
-                    px(48.)
-                } else {
-                    px(0.)
-                };
+        let active_table = if writer.editor.source_mode() {
+            None
+        } else {
+            writer
+                .editor
+                .table_at(writer.editor.document.selection().head)
+        };
+
+        // Paint unified rounded cards for contiguous code blocks & active editable tables
+        let mut i = 0;
+        while i < rows.len() {
+            if let Block::Code { index, .. } = rows[i].block {
+                let first_origin = rows[i].origin;
+                let card_width = rows[i].width + px(32.);
+                let mut end = i;
+                while end + 1 < rows.len()
+                    && matches!(rows[end + 1].block, Block::Code { index: next, .. } if next == index)
+                {
+                    end += 1;
+                }
+                let card_top = first_origin.y - px(46.);
+                let card_bottom = rows[end].origin.y + rows[end].height + px(12.);
+                let card_bounds = Bounds::new(
+                    point(first_origin.x - px(16.), card_top),
+                    size(card_width, card_bottom - card_top),
+                );
+                window.paint_quad(quad(
+                    card_bounds,
+                    Corners::all(px(10.)),
+                    rgb(p.rail),
+                    Edges::all(px(1.)),
+                    rgb(p.edge),
+                    BorderStyle::Solid,
+                ));
                 window.paint_quad(fill(
                     Bounds::new(
-                        row.origin - point(px(12.), header),
-                        size(row.width + px(24.), row.height + header),
+                        point(card_bounds.left() + px(1.), card_top + px(36.)),
+                        size(card_width - px(2.), px(1.)),
                     ),
-                    rgb(p.rail),
+                    Hsla {
+                        a: 0.7,
+                        ..rgb(p.edge).into()
+                    },
                 ));
+                i = end + 1;
+            } else if let Some(ti) = rows[i].table_index
+                && active_table == Some(ti)
+            {
+                let first_origin = rows[i].origin;
+                let width = rows[i].width;
+                let mut end = i;
+                while end + 1 < rows.len() && rows[end + 1].table_index == Some(ti) {
+                    end += 1;
+                }
+                let card_top = first_origin.y - px(6.);
+                let card_bottom = rows[end].origin.y + rows[end].height + px(8.);
+                window.paint_quad(quad(
+                    Bounds::new(
+                        point(first_origin.x - px(10.), card_top),
+                        size(width + px(20.), card_bottom - card_top),
+                    ),
+                    Corners::all(px(10.)),
+                    rgb(p.rail),
+                    Edges::all(px(1.)),
+                    Hsla {
+                        a: 0.65,
+                        ..rgb(p.accent).into()
+                    },
+                    BorderStyle::Solid,
+                ));
+                i = end + 1;
+            } else {
+                i += 1;
             }
+        }
+
+        for row in rows.iter() {
             if let Block::Quote { depth } = row.block {
-                for i in 0..depth {
-                    window.paint_quad(fill(
+                for level in 0..depth {
+                    window.paint_quad(quad(
                         Bounds::new(
-                            row.origin - point(row.gutter - px(i as f32 * 24.), px(0.)),
-                            size(px(2.), row.height),
+                            point(
+                                bounds.origin.x + px(level as f32 * 20.),
+                                row.origin.y + px(2.),
+                            ),
+                            size(px(2.5), (row.height - px(4.)).max(px(2.))),
                         ),
+                        Corners::all(px(1.25)),
+                        Hsla {
+                            a: 0.42,
+                            ..rgb(p.accent).into()
+                        },
+                        Edges::default(),
+                        transparent_black(),
+                        BorderStyle::Solid,
+                    ));
+                }
+            }
+            if row.thematic_break {
+                let caret_inside = selection.head >= row.range.start
+                    && selection.head <= row.range.end
+                    || (!sel_range.is_empty()
+                        && sel_range.start <= row.range.end
+                        && sel_range.end >= row.range.start);
+                if !caret_inside {
+                    let rule_y = row.origin.y + row.height / 2.;
+                    window.paint_quad(fill(
+                        Bounds::new(point(row.origin.x, rule_y), size(row.width, px(1.))),
                         rgb(p.edge),
                     ));
                 }
             }
             if let Some(marker) = &row.marker {
                 let _ = marker.paint(
-                    row.origin - point(px(32.), px(0.)),
+                    row.origin - point(px(26.), px(0.)),
                     row.line_height,
                     TextAlign::Left,
                     None,
@@ -1417,16 +3519,34 @@ impl Element for Surface {
                 cx,
             );
         }
-        for rect in selection_rects(rows, selection.range()) {
+        for rect in selection_rects(rows, sel_range.clone()) {
             window.paint_quad(fill(
                 rect,
                 Hsla {
-                    a: 0.2,
+                    a: 0.18,
                     ..rgb(p.accent).into()
                 },
             ));
         }
         for row in rows.iter() {
+            if row.table_index.is_some() && row.table_index != active_table {
+                continue;
+            }
+            if row.image_index.is_some()
+                && !(selection.head >= row.range.start && selection.head <= row.range.end)
+            {
+                continue;
+            }
+            if row.thematic_break {
+                let caret_inside = selection.head >= row.range.start
+                    && selection.head <= row.range.end
+                    || (!sel_range.is_empty()
+                        && sel_range.start <= row.range.end
+                        && sel_range.end >= row.range.start);
+                if !caret_inside {
+                    continue;
+                }
+            }
             let _ = row.shape.paint(
                 row.origin,
                 row.line_height,
@@ -1447,7 +3567,7 @@ impl Element for Surface {
                 ));
             }
         }
-        if selection.range().is_empty()
+        if sel_range.is_empty()
             && caret_visible
             && let Some(caret) = caret
         {
@@ -1456,14 +3576,28 @@ impl Element for Surface {
     }
 }
 
-fn serif_family() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "Songti SC"
-    } else if cfg!(target_os = "windows") {
-        "SimSun"
-    } else {
-        "Noto Serif CJK SC"
+fn is_thematic_break(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.len() < 3 {
+        return false;
     }
+    let mut marker: Option<char> = None;
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        if ch == ' ' || ch == '\t' {
+            continue;
+        }
+        if !matches!(ch, '-' | '*' | '_') {
+            return false;
+        }
+        match marker {
+            None => marker = Some(ch),
+            Some(m) if m != ch => return false,
+            _ => {}
+        }
+        count += 1;
+    }
+    count >= 3
 }
 
 fn selection_rects(rows: &[Row], range: Range<usize>) -> Vec<Bounds<Pixels>> {

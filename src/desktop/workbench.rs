@@ -1,9 +1,11 @@
 use super::{
-    SAMPLE,
-    theme::{PALETTES, Palette},
+    sample_document,
+    theme::{Palette, THEME_FAMILIES, family_index, resolve_palette},
     writer::Writer,
 };
-use crate::preferences::{self, Preferences};
+use crate::preferences::{
+    self, AppearanceMode, LineEndingPref, Preferences, ProseFont, UiLanguage,
+};
 use crate::storage::{self, FileSnapshot, FolderEntry};
 use gpui_kit::{
     component::input::{InputEvent, InputState},
@@ -57,6 +59,26 @@ pub(super) enum Panel {
         revision: u64,
         index: usize,
     },
+    CommandPalette,
+    ContextMenu,
+    NewFile,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FontPickerTarget {
+    Ui,
+    Prose,
+    Code,
+}
+
+impl FontPickerTarget {
+    pub(super) fn index(self) -> usize {
+        match self {
+            Self::Ui => 0,
+            Self::Prose => 1,
+            Self::Code => 2,
+        }
+    }
 }
 
 pub struct Workbench {
@@ -64,15 +86,36 @@ pub struct Workbench {
     pub(super) active: usize,
     next_id: usize,
     pub(super) palette: usize,
+    pub(super) dark: bool,
     pub(super) hovered_theme: Option<usize>,
     pub(super) hovered_tab: Option<usize>,
     pub(super) prose: f32,
     pub(super) column: f32,
     pub(super) serif: bool,
     pub(super) follow_system: bool,
+    pub(super) prefs: Preferences,
+    pub(super) settings_tab: usize,
+    pub(super) settings_scroll: ScrollHandle,
+    pub(super) font_picker: Option<FontPickerTarget>,
+    pub(super) font_picker_anchors: [std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>; 3],
+    pub(super) font_picker_highlight: usize,
+    pub(super) font_search: Entity<InputState>,
+    pub(super) font_picker_scroll: ScrollHandle,
     pub(super) sidebar: bool,
     pub(super) outline: bool,
+    pub(super) toc_pinned: bool,
+    pub(super) toc_hover: bool,
+    pub(super) toc_narrow_open: bool,
+    pub(super) toc_collapsed: std::collections::HashSet<usize>,
+    pub(super) toc_scroll: ScrollHandle,
+    pub(super) show_toolbar: bool,
     pub(super) focus_mode: bool,
+    pub(super) paragraph_focus: bool,
+    pub(super) typewriter: bool,
+    pub(super) typing_quiet: bool,
+    pub(super) last_mouse: Option<Point<Pixels>>,
+    pub(super) command_query: Entity<InputState>,
+    pub(super) new_file_name: Entity<InputState>,
     pub(super) panel: Option<Panel>,
     pub(super) presented_panel: Option<Panel>,
     pub(super) panel_anchor: Point<Pixels>,
@@ -98,6 +141,9 @@ pub struct Workbench {
     pub(super) folder_filter: Entity<InputState>,
     pub(super) recent_filter: Entity<InputState>,
     pub(super) collapsed: std::collections::HashSet<PathBuf>,
+    pub(super) sec_open_collapsed: bool,
+    pub(super) sec_folder_collapsed: bool,
+    pub(super) sec_recent_collapsed: bool,
     pub(super) folder_generation: u64,
     pub(super) loading: bool,
     pub(super) ephemeral: bool,
@@ -116,6 +162,9 @@ pub struct Workbench {
     pub(super) session_first_change: Option<std::time::Instant>,
     pub(super) session_last_change: std::time::Instant,
     pub(super) recent: Vec<String>,
+    pub(super) last_window_title: String,
+    pub(super) last_window_edited: Option<bool>,
+    pub(super) last_document_path: Option<Option<PathBuf>>,
     pub(super) exit_after_checkpoint: bool,
     pub(super) save_and_exit: bool,
     pub(super) discard_on_exit: bool,
@@ -139,35 +188,7 @@ impl Workbench {
                 Ok((store, prefs)) => {
                     s.preferences_store = Some(store);
                     if s.preferences_generation == 0 {
-                        s.palette = PALETTES
-                            .iter()
-                            .position(|p| p.id == prefs.theme)
-                            .unwrap_or(0);
-                        s.prose = f32::from(prefs.prose);
-                        s.column = f32::from(prefs.column);
-                        s.serif = prefs.serif;
-                        s.follow_system = prefs.system;
-                        if s.follow_system {
-                            s.palette = if matches!(
-                                w.appearance(),
-                                WindowAppearance::Dark | WindowAppearance::VibrantDark
-                            ) {
-                                8
-                            } else {
-                                0
-                            };
-                        }
-                        let p = s.p();
-                        p.apply(Some(w), c);
-                        for tab in &s.tabs {
-                            tab.writer.update(c, |writer, c| {
-                                writer.palette = p;
-                                writer.prose_size = s.prose;
-                                writer.column = s.column;
-                                writer.serif = s.serif;
-                                c.notify();
-                            });
-                        }
+                        s.apply_loaded_preferences(prefs, w, c);
                     } else {
                         s.persist_preferences(c);
                     }
@@ -181,7 +202,7 @@ impl Workbench {
         })
         .detach();
     }
-    fn persist_preferences(&mut self, c: &mut Context<Self>) {
+    pub(super) fn persist_preferences(&mut self, c: &mut Context<Self>) {
         if self.ephemeral {
             return;
         }
@@ -194,13 +215,15 @@ impl Workbench {
         };
         self.preferences_writing = true;
         let generation = self.preferences_generation;
-        let prefs = Preferences {
-            theme: self.p().id.into(),
-            prose: self.prose as u8,
-            column: self.column as u16,
-            serif: self.serif,
-            system: self.follow_system,
-        };
+        let mut prefs = self.prefs.clone();
+        prefs.theme = THEME_FAMILIES[self.palette].id.into();
+        prefs.prose = self.prose as u8;
+        prefs.column = self.column as u16;
+        prefs.serif = self.serif;
+        prefs.system = prefs.appearance == AppearanceMode::System;
+        prefs.paragraph_focus = self.paragraph_focus;
+        prefs.typewriter = self.typewriter;
+        self.prefs = prefs.clone();
         let job = c
             .background_executor()
             .spawn(async move { store.write(prefs) });
@@ -230,25 +253,44 @@ impl Workbench {
         let folder_filter = cx.new(|cx| InputState::new(window, cx).placeholder("筛选文件…"));
         let recent_filter =
             cx.new(|c| InputState::new(window, c).placeholder("搜索最近文件的名称或路径…"));
+        let command_query =
+            cx.new(|c| InputState::new(window, c).placeholder("搜索命令、文档、大纲或主题…"));
+        let new_file_name = cx.new(|c| InputState::new(window, c).placeholder("例如 读书笔记.md"));
+        let font_search = cx.new(|c| InputState::new(window, c).placeholder("搜索字体…"));
         let subscriptions = vec![
             cx.on_app_quit(|s, c| s.shutdown_checkpoint(c)),
             cx.observe_window_appearance(window, |s, w, c| {
-                if s.follow_system {
-                    let index = if matches!(
+                if s.prefs.appearance == AppearanceMode::System {
+                    s.dark = matches!(
                         w.appearance(),
                         WindowAppearance::Dark | WindowAppearance::VibrantDark
-                    ) {
-                        8
-                    } else {
-                        0
-                    };
-                    s.set_palette(index, w, c);
-                    s.follow_system = true;
-                    s.persist_preferences(c);
+                    );
+                    s.apply_active_palette(w, c);
                 }
             }),
             cx.subscribe(&folder_filter, |_, _, _: &InputEvent, c| c.notify()),
             cx.subscribe(&recent_filter, |_, _, _: &InputEvent, c| c.notify()),
+            cx.subscribe_in(&font_search, window, |s, _, event, w, c| match event {
+                InputEvent::Change => {
+                    s.font_picker_highlight = 0;
+                    s.font_picker_scroll.set_offset(point(px(0.), px(0.)));
+                    c.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    s.confirm_highlighted_font(w, c);
+                }
+                _ => {}
+            }),
+            cx.subscribe_in(&command_query, window, |s, _, event, w, c| match event {
+                InputEvent::Change => c.notify(),
+                InputEvent::PressEnter { .. } => s.run_first_command(w, c),
+                _ => {}
+            }),
+            cx.subscribe_in(&new_file_name, window, |s, _, event, w, c| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    s.create_folder_file(w, c);
+                }
+            }),
             cx.subscribe_in(&entry_value, window, |s, _, event, w, c| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     s.apply_entry(false, w, c);
@@ -268,14 +310,39 @@ impl Workbench {
             active: 0,
             next_id: 1,
             palette: 0,
+            dark: false,
             hovered_theme: None,
-            prose: 18.,
+            prose: 16.,
             column: 720.,
             serif: false,
             follow_system: false,
-            sidebar: true,
+            prefs: Preferences::default(),
+            settings_tab: 0,
+            settings_scroll: ScrollHandle::new(),
+            font_picker: None,
+            font_picker_anchors: [
+                std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+                std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+                std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+            ],
+            font_picker_highlight: 0,
+            font_search,
+            font_picker_scroll: ScrollHandle::new(),
+            sidebar: false,
             outline: false,
+            toc_pinned: true,
+            toc_hover: false,
+            toc_narrow_open: false,
+            toc_collapsed: Default::default(),
+            toc_scroll: ScrollHandle::new(),
+            show_toolbar: false,
             focus_mode: false,
+            paragraph_focus: false,
+            typewriter: false,
+            typing_quiet: false,
+            last_mouse: None,
+            command_query,
+            new_file_name,
             panel: None,
             presented_panel: None,
             panel_anchor: point(px(0.), px(56.)),
@@ -302,6 +369,9 @@ impl Workbench {
             folder_filter,
             recent_filter,
             collapsed: Default::default(),
+            sec_open_collapsed: false,
+            sec_folder_collapsed: false,
+            sec_recent_collapsed: true,
             folder_generation: 0,
             loading: false,
             ephemeral: preview,
@@ -320,6 +390,9 @@ impl Workbench {
             session_first_change: None,
             session_last_change: std::time::Instant::now(),
             recent: vec![],
+            last_window_title: String::new(),
+            last_window_edited: None,
+            last_document_path: None,
             exit_after_checkpoint: false,
             save_and_exit: false,
             discard_on_exit: false,
@@ -337,21 +410,7 @@ impl Workbench {
         if preview {
             s.add_tab(
                 "写作，从这里开始.md".into(),
-                SAMPLE.into(),
-                None,
-                window,
-                cx,
-            );
-            s.add_tab(
-                "设计笔记.md".into(),
-                "# 设计笔记\n\n让工具安静，让文字发光。\n".into(),
-                None,
-                window,
-                cx,
-            );
-            s.add_tab(
-                "一个很长的文档名称，用来检查标签栏布局.md".into(),
-                "# 长标题\n\n每一份文档拥有自己的编辑状态。\n".into(),
+                sample_document(),
                 None,
                 window,
                 cx,
@@ -374,7 +433,7 @@ impl Workbench {
         s
     }
     pub(super) fn p(&self) -> Palette {
-        PALETTES[self.palette]
+        resolve_palette(self.palette, self.dark)
     }
     pub(super) fn writer(&self) -> Entity<Writer> {
         self.tabs[self.active].writer.clone()
@@ -415,7 +474,24 @@ impl Workbench {
         self.focus_writer(w, c);
     }
     #[cfg(feature = "render-check")]
-    pub fn menu_fixture(&mut self) {
+    pub fn menu_fixture(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        if self.tabs.len() == 1 {
+            self.add_tab(
+                "设计笔记.md".into(),
+                "# 设计笔记\n\n让工具安静，让文字发光。\n".into(),
+                None,
+                w,
+                c,
+            );
+            self.add_tab(
+                "一个很长的文档名称，用来检查标签栏布局.md".into(),
+                "# 长标题\n\n每一份文档拥有自己的编辑状态。\n".into(),
+                None,
+                w,
+                c,
+            );
+            self.active = 0;
+        }
         // Display-only paths in ephemeral sample tabs, never opened or saved.
         for tab in self.tabs.iter_mut().take(3) {
             tab.path = Some(PathBuf::from(format!(
@@ -450,8 +526,18 @@ impl Workbench {
         let entity = c.new(|c| Writer::new(source, self.p(), c));
         entity.update(c, |writer, _| {
             writer.prose_size = self.prose;
+            writer.line_height_ratio = f32::from(self.prefs.line_height_x100) / 100.;
+            writer.code_size = f32::from(self.prefs.code_size);
             writer.column = self.column;
             writer.serif = self.serif;
+            writer.prose_font = self.prefs.prose_font;
+            writer.prose_font_family = self.prefs.prose_font_family.clone();
+            writer.code_font_family = self.prefs.code_font_family.clone();
+            writer.reading_ribbon = self.prefs.reading_ribbon;
+            writer.auto_pairs = self.prefs.auto_pairs;
+            writer.tab_size = self.prefs.tab_size;
+            writer.paragraph_focus = self.paragraph_focus;
+            writer.typewriter = self.typewriter;
             writer.base_dir = file
                 .as_ref()
                 .and_then(|f| f.path.parent().map(PathBuf::from));
@@ -459,9 +545,32 @@ impl Workbench {
         let id = self.next_id;
         self.next_id += 1;
         let sub = c.subscribe_in(&entity, w, |s, _, event, w, c| {
-            if let super::writer::Changed::Code(index) = event {
-                s.open_code(*index, w, c);
-                return;
+            match event {
+                super::writer::Changed::Code(index) => {
+                    s.open_code(*index, w, c);
+                    return;
+                }
+                super::writer::Changed::Link => {
+                    s.open_link(w, c);
+                    return;
+                }
+                super::writer::Changed::ContextMenu(pos) => {
+                    s.cancel_input(w, c);
+                    s.panel_anchor = *pos;
+                    s.panel = Some(Panel::ContextMenu);
+                    w.focus(&s.panel_focus, c);
+                    c.notify();
+                    return;
+                }
+                super::writer::Changed::Text => {
+                    if !s.writer().read(c).read_only
+                        && s.panel.is_none()
+                        && !s.search_open
+                        && !s.sidebar
+                    {
+                        s.typing_quiet = true;
+                    }
+                }
             }
             s.notice = None;
             if s.search_open {
@@ -506,9 +615,13 @@ impl Workbench {
         );
     }
     fn cancel_input(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        self.typing_quiet = false;
+        self.toc_narrow_open = false;
+        self.toc_hover = false;
         self.writer()
             .update(c, |writer, c| writer.cancel_composition(w, c));
         self.panel = None;
+        self.font_picker = None;
         self.search_open = false;
         self.matches.clear();
         self.search_options.clear_scope();
@@ -518,6 +631,7 @@ impl Workbench {
             return;
         }
         self.cancel_input(w, c);
+        self.toc_collapsed.clear();
         self.active = index;
         self.session_changed();
         self.tab_scroll.scroll_to_item(index);
@@ -532,10 +646,20 @@ impl Workbench {
         c.notify();
     }
     pub(super) fn dismiss(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        if self.font_picker.is_some() {
+            self.font_picker = None;
+            w.focus(&self.panel_focus, c);
+            c.notify();
+            return;
+        }
+        self.typing_quiet = false;
+        self.toc_narrow_open = false;
+        self.toc_hover = false;
         self.save_and_exit = false;
         self.exit_after_checkpoint = false;
         self.discard_on_exit = false;
         self.panel = None;
+        self.font_picker = None;
         self.search_open = false;
         self.matches.clear();
         self.search_options.clear_scope();
@@ -646,6 +770,15 @@ impl Workbench {
         .detach();
     }
     pub(super) fn open_path(&mut self, path: PathBuf, w: &mut Window, c: &mut Context<Self>) {
+        self.open_path_with_mode(path, self.prefs.open_in_preview, w, c);
+    }
+    pub(super) fn open_path_with_mode(
+        &mut self,
+        path: PathBuf,
+        preview: bool,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
         if self.ephemeral {
             return;
         }
@@ -656,11 +789,19 @@ impl Workbench {
             let result = worker.await;
             let _ = this.update_in(c, |s, w, c| match result {
                 Ok(file) => {
-                    if let Some(index) = s
-                        .tabs
-                        .iter()
-                        .position(|t| t.path.as_ref().is_some_and(|p| p == &file.path))
-                    {
+                    if let Some(index) = s.tabs.iter().position(|t| {
+                        t.path.as_ref().is_some_and(|p| {
+                            #[cfg(target_os = "windows")]
+                            {
+                                p.to_string_lossy()
+                                    .eq_ignore_ascii_case(&file.path.to_string_lossy())
+                            }
+                            #[cfg(not(target_os = "windows"))]
+                            {
+                                p == &file.path
+                            }
+                        })
+                    }) {
                         s.activate(index, w, c);
                         return;
                     }
@@ -671,14 +812,33 @@ impl Workbench {
                         .to_string_lossy()
                         .into_owned();
                     let source = file.source.to_string();
+                    let parent_dir = file.path.parent().map(PathBuf::from);
                     if s.tabs.len() >= 100 {
                         s.notice = Some("已打开 100 篇文档，请先关闭部分文档".into());
                         c.notify();
                         return;
                     }
-                    s.remember(&file.path);
+                    // Replace a single pristine blank untitled tab so opening a file enters
+                    // borderless single-document Preview Mode cleanly without leaving a ghost tab.
+                    let replace_blank = s.tabs.len() == 1
+                        && s.tabs[0].path.is_none()
+                        && !s.tabs[0].dirty(c)
+                        && s.tabs[0].writer.read(c).editor.document.source().is_empty();
+                    s.remember(&file.path, c);
                     s.cancel_input(w, c);
+                    if replace_blank {
+                        s.tabs.clear();
+                    }
                     s.add_tab(name, source, Some(file), w, c);
+                    if preview {
+                        s.writer()
+                            .update(c, |writer, c| writer.mode(false, true, w, c));
+                    }
+                    if s.folder.is_none()
+                        && let Some(dir) = parent_dir
+                    {
+                        s.load_folder_quiet(dir, w, c);
+                    }
                 }
                 Err(error) => s.show_panel(Panel::Error(format!("无法打开文档：{error}")), w, c),
             });
@@ -686,17 +846,35 @@ impl Workbench {
         .detach();
     }
     pub(super) fn load_folder(&mut self, path: PathBuf, w: &mut Window, c: &mut Context<Self>) {
+        self.load_folder_inner(path, true, w, c);
+    }
+    pub(super) fn load_folder_quiet(
+        &mut self,
+        path: PathBuf,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        self.load_folder_inner(path, false, w, c);
+    }
+    fn load_folder_inner(
+        &mut self,
+        path: PathBuf,
+        reveal: bool,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
         if self.ephemeral {
             return;
         }
         self.folder_generation += 1;
         let generation = self.folder_generation;
-        self.loading = true;
+        self.loading = reveal;
         c.notify();
         let copy = path.clone();
+        let prune_empty = self.prefs.prune_empty_dirs;
         let worker = c
             .background_executor()
-            .spawn(async move { storage::list_folder(&copy) });
+            .spawn(async move { storage::list_folder_with_options(&copy, prune_empty) });
         c.spawn_in(w, async move |this, c| {
             let result = worker.await;
             let _ = this.update_in(c, |s, w, c| {
@@ -706,13 +884,32 @@ impl Workbench {
                 s.loading = false;
                 match result {
                     Ok(files) => {
+                        // Start with subfolders tidily collapsed, but keep ancestor
+                        // folders of the currently active document expanded.
+                        s.collapsed.clear();
+                        let active_path = s.tabs.get(s.active).and_then(|t| t.path.clone());
+                        for entry in &files {
+                            if entry.directory {
+                                let is_ancestor = active_path
+                                    .as_ref()
+                                    .is_some_and(|ap| ap.starts_with(&entry.path));
+                                if !is_ancestor {
+                                    s.collapsed.insert(entry.path.clone());
+                                }
+                            }
+                        }
                         s.files = files;
                         s.folder = Some(path);
-                        s.sidebar = true;
+                        if reveal {
+                            s.sidebar = true;
+                            s.outline = false;
+                        }
                         s.session_changed();
                     }
                     Err(error) => {
-                        s.show_panel(Panel::Error(format!("无法读取文件夹：{error}")), w, c)
+                        if reveal {
+                            s.show_panel(Panel::Error(format!("无法读取文件夹：{error}")), w, c)
+                        }
                     }
                 }
                 c.notify();
@@ -792,12 +989,19 @@ impl Workbench {
         self.tabs[index].saving = true;
         c.notify();
         let snapshot = self.tabs[index].writer.read(c).editor.snapshot();
+        let payload: Arc<str> = match self.prefs.line_ending {
+            LineEndingPref::Auto => snapshot.source.clone(),
+            LineEndingPref::Lf => Arc::from(snapshot.source.replace("\r\n", "\n")),
+            LineEndingPref::Crlf => {
+                Arc::from(snapshot.source.replace("\r\n", "\n").replace('\n', "\r\n"))
+            }
+        };
         let file = self.tabs[index].file.clone();
         let worker = c.background_executor().spawn(async move {
             if let Some(path) = path {
-                storage::create(&path, snapshot.source)
+                storage::create(&path, payload)
             } else {
-                storage::save(&file.expect("existing file"), snapshot.source)
+                storage::save(&file.expect("existing file"), payload)
             }
         });
         c.spawn_in(w, async move |this, c| {
@@ -817,7 +1021,7 @@ impl Workbench {
                         let base=s.tabs[index].path.as_ref().and_then(|p|p.parent().map(PathBuf::from));
                         s.tabs[index].writer.update(c,|writer,_|writer.base_dir=base);
                         s.tabs[index].recovered=false;s.tabs[index].conflict=false;
-                        if let Some(path)=s.tabs[index].path.clone(){s.remember(&path);}
+                        if let Some(path)=s.tabs[index].path.clone(){s.remember(&path, c);}
                         s.session_changed();
                         if let Some(all) = close {
                             if !s.tabs[index].dirty(c) {
@@ -912,6 +1116,9 @@ impl Workbench {
             writer.editor.cancel_composition();
             let _ = writer.editor.document.replace(range, &replacement);
             writer.editor.reproject();
+            if writer.is_prose_mode() {
+                writer.sync_from_source();
+            }
             writer.select_source(writer.editor.document.selection().range(), w, c);
         });
         self.find_matches(c);
@@ -938,19 +1145,29 @@ impl Workbench {
         self.cancel_input(w, c);
         let entity = self.writer();
         let writer = entity.read(c);
-        let selection = writer.editor.document.selection();
-        let mut range = selection.range();
-        let mut label = writer.editor.document.source()[range.clone()].to_owned();
-        let mut url = String::new();
-        let mut existing = false;
-        if let Some(link) = writer.editor.projection().syntax.inlines.iter().find(|i| {
-            i.style.link.is_some() && i.full.start <= range.start && range.end <= i.full.end
-        }) {
-            range = link.full.clone();
-            label = writer.editor.document.source()[link.body.clone()].to_owned();
-            url = link.style.link.clone().unwrap_or_default();
-            existing = true;
-        }
+        let (range, label, url, existing) = if writer.is_prose_mode() {
+            let sel = writer.prose.selection();
+            let range = sel.from()..sel.to();
+            let label = writer.prose.selected_text();
+            let url = writer.prose.active_link_href().unwrap_or_default();
+            let existing = !url.is_empty();
+            (range, label, url, existing)
+        } else {
+            let selection = writer.editor.document.selection();
+            let mut range = selection.range();
+            let mut label = writer.editor.document.source()[range.clone()].to_owned();
+            let mut url = String::new();
+            let mut existing = false;
+            if let Some(link) = writer.editor.projection().syntax.inlines.iter().find(|i| {
+                i.style.link.is_some() && i.full.start <= range.start && range.end <= i.full.end
+            }) {
+                range = link.full.clone();
+                label = writer.editor.document.source()[link.body.clone()].to_owned();
+                url = link.style.link.clone().unwrap_or_default();
+                existing = true;
+            }
+            (range, label, url, existing)
+        };
         let panel = Panel::Link {
             tab: self.tabs[self.active].id,
             revision: writer.editor.document.revision(),
@@ -969,10 +1186,17 @@ impl Workbench {
         if writer.read_only {
             return;
         }
-        let Some(code) = writer.editor.projection().syntax.codes.get(index) else {
-            return;
+        let value = if writer.is_prose_mode() {
+            let Some(lang) = writer.prose.code_language_at(index) else {
+                return;
+            };
+            lang
+        } else {
+            let Some(code) = writer.editor.projection().syntax.codes.get(index) else {
+                return;
+            };
+            code.language.clone()
         };
-        let value = code.language.clone();
         let panel = Panel::Code {
             tab: self.tabs[self.active].id,
             revision: writer.editor.document.revision(),
@@ -1005,8 +1229,26 @@ impl Workbench {
             return;
         }
         let result = entity.update(c, |writer, c| {
+            let is_prose = writer.is_prose_mode();
             match panel {
-                Panel::Code { index, .. } => writer.editor.code_language(index, value.trim())?,
+                Panel::Code { index, .. } => {
+                    if is_prose {
+                        let lang = value.trim();
+                        let valid = lang.len() <= 64
+                            && lang.chars().all(|ch| {
+                                ch.is_ascii_alphanumeric()
+                                    || matches!(ch, '-' | '_' | '+' | '.' | '#')
+                            });
+                        if !valid {
+                            return Err("语言名仅支持字母、数字及 - _ + . #".to_owned());
+                        }
+                        writer.prose.set_code_language(index, lang);
+                        writer.after_prose_edit(w, c);
+                        return Ok(());
+                    } else {
+                        writer.editor.code_language(index, value.trim())?;
+                    }
+                }
                 Panel::Link { range, .. } => {
                     if label.trim().is_empty() || label.contains(['\n', '\r']) || label.len() > 4096
                     {
@@ -1021,6 +1263,28 @@ impl Workbench {
                             || value.len() > 8192)
                     {
                         return Err("请输入有效的网页地址或本地路径".to_owned());
+                    }
+                    if is_prose {
+                        writer.prose.set_text_selection(range.start, range.end);
+                        if remove {
+                            writer
+                                .prose
+                                .run_command("unsetLink", serde_json::Value::Null);
+                        } else {
+                            let current_sel = writer.prose.selected_text();
+                            if current_sel != label {
+                                let start = range.start;
+                                writer.prose.insert_text(&label);
+                                let end = start + label.encode_utf16().count();
+                                writer.prose.set_text_selection(start, end);
+                            }
+                            writer.prose.run_command(
+                                "setLink",
+                                serde_json::json!({ "href": value.trim() }),
+                            );
+                        }
+                        writer.after_prose_edit(w, c);
+                        return Ok(());
                     }
                     let label = label
                         .replace('\\', "\\\\")
@@ -1058,17 +1322,299 @@ impl Workbench {
             self.dismiss(w, c);
         }
     }
-    pub fn set_palette(&mut self, index: usize, w: &mut Window, c: &mut Context<Self>) {
-        self.follow_system = false;
-        self.palette = index;
+    fn apply_loaded_preferences(
+        &mut self,
+        prefs: Preferences,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        self.palette = family_index(&prefs.theme);
+        self.prose = f32::from(prefs.prose);
+        self.column = f32::from(prefs.column);
+        self.serif = prefs.serif || prefs.prose_font == ProseFont::Serif;
+        self.follow_system = prefs.appearance == AppearanceMode::System;
+        self.dark = match prefs.appearance {
+            AppearanceMode::Light => false,
+            AppearanceMode::Dark => true,
+            AppearanceMode::System => matches!(
+                w.appearance(),
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            ),
+        };
+        self.paragraph_focus = prefs.paragraph_focus;
+        self.typewriter = prefs.typewriter;
+        self.toc_pinned = prefs.toc_auto_open;
+        self.prefs = prefs;
         let p = self.p();
-        p.apply(Some(w), c);
+        p.apply_with_typography(
+            Some(w),
+            f32::from(self.prefs.ui_scale),
+            &self.prefs.ui_font,
+            &self.prefs.code_font_family,
+            c,
+        );
+        self.sync_writers_preferences(c);
+    }
+    fn apply_active_palette(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        let p = self.p();
+        p.apply_with_typography(
+            Some(w),
+            f32::from(self.prefs.ui_scale),
+            &self.prefs.ui_font,
+            &self.prefs.code_font_family,
+            c,
+        );
         for tab in &self.tabs {
             tab.writer.update(c, |writer, c| {
                 writer.palette = p;
                 c.notify();
             });
         }
+        c.notify();
+    }
+    fn sync_writers_preferences(&mut self, c: &mut Context<Self>) {
+        let p = self.p();
+        let lh = f32::from(self.prefs.line_height_x100) / 100.;
+        let code_size = f32::from(self.prefs.code_size);
+        let prose_font = self.prefs.prose_font;
+        let prose_font_family = self.prefs.prose_font_family.clone();
+        let code_font_family = self.prefs.code_font_family.clone();
+        let reading_ribbon = self.prefs.reading_ribbon;
+        let auto_pairs = self.prefs.auto_pairs;
+        let tab_size = self.prefs.tab_size;
+        for tab in &self.tabs {
+            tab.writer.update(c, |writer, c| {
+                writer.palette = p;
+                writer.prose_size = self.prose;
+                writer.line_height_ratio = lh;
+                writer.code_size = code_size;
+                writer.column = self.column;
+                writer.serif = self.serif;
+                writer.prose_font = prose_font;
+                writer.prose_font_family = prose_font_family.clone();
+                writer.code_font_family = code_font_family.clone();
+                writer.reading_ribbon = reading_ribbon;
+                writer.auto_pairs = auto_pairs;
+                writer.tab_size = tab_size;
+                writer.paragraph_focus = self.paragraph_focus;
+                writer.typewriter = self.typewriter;
+                c.notify();
+            });
+        }
+    }
+    pub fn set_palette(&mut self, index: usize, w: &mut Window, c: &mut Context<Self>) {
+        self.palette = index.min(THEME_FAMILIES.len() - 1);
+        self.prefs.theme = THEME_FAMILIES[self.palette].id.into();
+        self.apply_active_palette(w, c);
+        self.persist_preferences(c);
+    }
+    pub fn set_appearance(&mut self, mode: AppearanceMode, w: &mut Window, c: &mut Context<Self>) {
+        self.prefs.appearance = mode;
+        self.prefs.system = mode == AppearanceMode::System;
+        self.follow_system = self.prefs.system;
+        self.dark = match mode {
+            AppearanceMode::Light => false,
+            AppearanceMode::Dark => true,
+            AppearanceMode::System => matches!(
+                w.appearance(),
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            ),
+        };
+        self.apply_active_palette(w, c);
+        self.persist_preferences(c);
+    }
+    pub(super) fn set_ui_scale(&mut self, scale: u8, w: &mut Window, c: &mut Context<Self>) {
+        self.prefs.ui_scale = scale.clamp(12, 14);
+        self.p().apply_with_typography(
+            Some(w),
+            f32::from(self.prefs.ui_scale),
+            &self.prefs.ui_font,
+            &self.prefs.code_font_family,
+            c,
+        );
+        c.notify();
+        self.persist_preferences(c);
+    }
+    pub(super) fn toggle_font_picker(
+        &mut self,
+        target: FontPickerTarget,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        if self.font_picker == Some(target) {
+            self.font_picker = None;
+        } else {
+            self.font_picker = Some(target);
+            self.font_picker_highlight = 0;
+            self.font_picker_scroll.set_offset(point(px(0.), px(0.)));
+            self.font_search.update(c, |input, c| {
+                input.set_value("", w, c);
+            });
+            w.focus(&self.font_search.focus_handle(c), c);
+        }
+        c.notify();
+    }
+    pub(super) fn step_font_picker(&mut self, delta: isize, c: &mut Context<Self>) {
+        let Some(target) = self.font_picker else {
+            return;
+        };
+        let count = self.font_picker_option_count(target, c);
+        if count == 0 {
+            return;
+        }
+        let next = if delta < 0 {
+            if self.font_picker_highlight == 0 {
+                count - 1
+            } else {
+                self.font_picker_highlight - 1
+            }
+        } else {
+            (self.font_picker_highlight + 1) % count
+        };
+        self.font_picker_highlight = next;
+        // Gently keep highlighted row visible inside the popover list
+        let est_y = (next as f32) * 33.0;
+        let cur = f32::from(-self.font_picker_scroll.offset().y).max(0.0);
+        if est_y < cur {
+            self.font_picker_scroll
+                .set_offset(point(px(0.), px(-est_y)));
+        } else if est_y + 40.0 > cur + 220.0 {
+            self.font_picker_scroll
+                .set_offset(point(px(0.), px(-(est_y + 40.0 - 220.0))));
+        }
+        c.notify();
+    }
+    pub(super) fn set_ui_font(&mut self, family: String, w: &mut Window, c: &mut Context<Self>) {
+        self.prefs.ui_font = family;
+        self.font_picker = None;
+        self.p().apply_with_typography(
+            Some(w),
+            f32::from(self.prefs.ui_scale),
+            &self.prefs.ui_font,
+            &self.prefs.code_font_family,
+            c,
+        );
+        c.notify();
+        self.persist_preferences(c);
+    }
+    pub(super) fn set_prose_font_family(
+        &mut self,
+        preset: ProseFont,
+        family: String,
+        c: &mut Context<Self>,
+    ) {
+        self.prefs.prose_font = preset;
+        self.prefs.prose_font_family = family;
+        self.serif = self.prefs.prose_font_family.is_empty() && preset == ProseFont::Serif;
+        self.prefs.serif = self.serif;
+        self.font_picker = None;
+        self.sync_writers_preferences(c);
+        c.notify();
+        self.persist_preferences(c);
+    }
+    pub(super) fn set_code_font_family(
+        &mut self,
+        family: String,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        self.prefs.code_font_family = family;
+        self.font_picker = None;
+        self.p().apply_with_typography(
+            Some(w),
+            f32::from(self.prefs.ui_scale),
+            &self.prefs.ui_font,
+            &self.prefs.code_font_family,
+            c,
+        );
+        self.sync_writers_preferences(c);
+        c.notify();
+        self.persist_preferences(c);
+    }
+    pub(super) fn set_language(&mut self, lang: UiLanguage, c: &mut Context<Self>) {
+        self.prefs.language = lang;
+        c.notify();
+        self.persist_preferences(c);
+    }
+    pub(super) fn set_line_height(&mut self, lh_x100: u16, c: &mut Context<Self>) {
+        self.prefs.line_height_x100 = lh_x100;
+        self.sync_writers_preferences(c);
+        c.notify();
+        self.persist_preferences(c);
+    }
+    pub(super) fn resize_code(&mut self, delta: i8, c: &mut Context<Self>) {
+        let next = (i16::from(self.prefs.code_size) + i16::from(delta)).clamp(12, 18) as u8;
+        self.prefs.code_size = next;
+        self.sync_writers_preferences(c);
+        c.notify();
+        self.persist_preferences(c);
+    }
+    pub(super) fn toggle_open_in_preview(&mut self, c: &mut Context<Self>) {
+        self.prefs.open_in_preview = !self.prefs.open_in_preview;
+        c.notify();
+        self.persist_preferences(c);
+    }
+    pub(super) fn toggle_reading_ribbon(&mut self, c: &mut Context<Self>) {
+        self.prefs.reading_ribbon = !self.prefs.reading_ribbon;
+        self.sync_writers_preferences(c);
+        c.notify();
+        self.persist_preferences(c);
+    }
+    pub(super) fn toggle_toc_auto_open(&mut self, c: &mut Context<Self>) {
+        self.prefs.toc_auto_open = !self.prefs.toc_auto_open;
+        self.toc_pinned = self.prefs.toc_auto_open;
+        c.notify();
+        self.persist_preferences(c);
+    }
+    pub(super) fn toggle_hide_md_ext(&mut self, c: &mut Context<Self>) {
+        self.prefs.hide_md_ext = !self.prefs.hide_md_ext;
+        c.notify();
+        self.persist_preferences(c);
+    }
+    pub(super) fn toggle_prune_empty_dirs(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        self.prefs.prune_empty_dirs = !self.prefs.prune_empty_dirs;
+        if let Some(dir) = self.folder.clone() {
+            self.load_folder_quiet(dir, w, c);
+        }
+        c.notify();
+        self.persist_preferences(c);
+    }
+    pub(super) fn toggle_auto_quiet_chrome(&mut self, c: &mut Context<Self>) {
+        self.prefs.auto_quiet_chrome = !self.prefs.auto_quiet_chrome;
+        if !self.prefs.auto_quiet_chrome {
+            self.typing_quiet = false;
+        }
+        c.notify();
+        self.persist_preferences(c);
+    }
+    pub(super) fn toggle_auto_pairs(&mut self, c: &mut Context<Self>) {
+        self.prefs.auto_pairs = !self.prefs.auto_pairs;
+        self.sync_writers_preferences(c);
+        c.notify();
+        self.persist_preferences(c);
+    }
+    pub(super) fn set_tab_size(&mut self, size: u8, c: &mut Context<Self>) {
+        self.prefs.tab_size = if size == 4 { 4 } else { 2 };
+        self.sync_writers_preferences(c);
+        c.notify();
+        self.persist_preferences(c);
+    }
+    pub(super) fn set_line_ending(&mut self, ending: LineEndingPref, c: &mut Context<Self>) {
+        self.prefs.line_ending = ending;
+        c.notify();
+        self.persist_preferences(c);
+    }
+    pub(super) fn reset_preferences(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        let defaults = Preferences::default();
+        self.apply_loaded_preferences(defaults, w, c);
+        if let Some(dir) = self.folder.clone() {
+            self.load_folder_quiet(dir, w, c);
+        }
+        self.notice = Some(if self.prefs.language == UiLanguage::En {
+            "Settings restored to defaults".into()
+        } else {
+            "已恢复为默认设置".into()
+        });
         c.notify();
         self.persist_preferences(c);
     }
@@ -1094,37 +1640,6 @@ impl Workbench {
         c.notify();
         self.persist_preferences(c);
     }
-    pub(super) fn toggle_serif(&mut self, c: &mut Context<Self>) {
-        self.serif = !self.serif;
-        for tab in &self.tabs {
-            tab.writer.update(c, |writer, c| {
-                writer.serif = self.serif;
-                c.notify();
-            });
-        }
-        self.persist_preferences(c);
-        c.notify();
-    }
-    pub(super) fn toggle_system(&mut self, w: &mut Window, c: &mut Context<Self>) {
-        let enabled = !self.follow_system;
-        if enabled {
-            self.set_palette(
-                if matches!(
-                    w.appearance(),
-                    WindowAppearance::Dark | WindowAppearance::VibrantDark
-                ) {
-                    8
-                } else {
-                    0
-                },
-                w,
-                c,
-            );
-        }
-        self.follow_system = enabled;
-        self.persist_preferences(c);
-        c.notify();
-    }
     pub(super) fn set_mode(
         &mut self,
         source: bool,
@@ -1132,9 +1647,476 @@ impl Workbench {
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
+        self.typing_quiet = false;
         self.panel = None;
         self.writer()
             .update(c, |writer, c| writer.mode(source, read_only, w, c));
         c.notify();
     }
+    pub(super) fn toggle_paragraph_focus(&mut self, c: &mut Context<Self>) {
+        self.paragraph_focus = !self.paragraph_focus;
+        for tab in &self.tabs {
+            tab.writer.update(c, |writer, c| {
+                writer.paragraph_focus = self.paragraph_focus;
+                c.notify();
+            });
+        }
+        c.notify();
+    }
+    pub(super) fn toggle_typewriter(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        self.typewriter = !self.typewriter;
+        for tab in &self.tabs {
+            tab.writer.update(c, |writer, c| {
+                writer.typewriter = self.typewriter;
+                writer.changed(w, c);
+            });
+        }
+        c.notify();
+    }
+    pub(super) fn open_command_palette(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        self.cancel_input(w, c);
+        self.command_query
+            .update(c, |input, c| input.set_value("", w, c));
+        self.panel = Some(Panel::CommandPalette);
+        w.focus(&self.command_query.focus_handle(c), c);
+        c.notify();
+    }
+    pub(super) fn open_new_file(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        if self.folder.is_none() {
+            self.new_document(w, c);
+            return;
+        }
+        self.cancel_input(w, c);
+        self.entry_error = None;
+        self.new_file_name
+            .update(c, |input, c| input.set_value("", w, c));
+        self.panel = Some(Panel::NewFile);
+        w.focus(&self.new_file_name.focus_handle(c), c);
+        c.notify();
+    }
+    pub(super) fn create_folder_file(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        let Some(folder) = self.folder.clone() else {
+            return;
+        };
+        let raw = self.new_file_name.read(c).value().trim().to_owned();
+        if raw.is_empty() || raw.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
+            self.entry_error = Some("请输入合法的文件名（不含路径分隔符或特殊字符）".into());
+            c.notify();
+            return;
+        }
+        let filename = if raw.ends_with(".md") || raw.ends_with(".markdown") {
+            raw
+        } else {
+            format!("{raw}.md")
+        };
+        let target = folder.join(&filename);
+        let title = filename
+            .trim_end_matches(".markdown")
+            .trim_end_matches(".md")
+            .to_owned();
+        let initial: Arc<str> = Arc::from(format!("# {title}\n\n"));
+        let worker = c
+            .background_executor()
+            .spawn(async move { storage::create(&target, initial) });
+        c.spawn_in(w, async move |this, c| {
+            let result = worker.await;
+            let _ = this.update_in(c, |s, w, c| match result {
+                Ok(snapshot) => {
+                    s.panel = None;
+                    s.entry_error = None;
+                    let name = snapshot
+                        .path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    let source = snapshot.source.to_string();
+                    s.remember(&snapshot.path, c);
+                    s.add_tab(name, source, Some(snapshot), w, c);
+                    if let Some(dir) = s.folder.clone() {
+                        s.load_folder(dir, w, c);
+                    }
+                }
+                Err(error) => {
+                    s.entry_error = Some(format!("无法创建文件：{error}"));
+                    c.notify();
+                }
+            });
+        })
+        .detach();
+    }
+    pub(super) fn export_html(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        let p = self.p();
+        let tab = &self.tabs[self.active];
+        let title = tab.name.clone();
+        let source = tab.writer.read(c).editor.document.source().to_owned();
+        let html = crate::export::to_html(
+            &title,
+            &source,
+            crate::export::ExportTheme {
+                paper: p.paper,
+                rail: p.rail,
+                edge: p.edge,
+                ink: p.ink,
+                muted: p.muted,
+                accent: p.accent,
+                dark: p.dark,
+                serif: self.serif,
+                column: self.column as u16,
+            },
+        );
+        if self.ephemeral {
+            c.write_to_clipboard(ClipboardItem::new_string(html));
+            self.notice = Some("预览模式：已将主题化 HTML 复制到剪贴板".into());
+            self.dismiss(w, c);
+            return;
+        }
+        let default_name = format!("{}.html", title.trim_end_matches(".md"));
+        let directory = tab
+            .path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(PathBuf::from)
+            .or_else(|| self.folder.clone())
+            .unwrap_or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."))
+            });
+        self.dismiss(w, c);
+        let receiver = c.prompt_for_new_path(&directory, Some(&default_name));
+        c.spawn_in(w, async move |this, c| {
+            if let Ok(Ok(Some(path))) = receiver.await {
+                let worker = c
+                    .background_executor()
+                    .spawn(async move { storage::create(&path, Arc::from(html)) });
+                let result = worker.await;
+                let _ = this.update_in(c, |s, w, c| match result {
+                    Ok(file) => {
+                        s.notice = Some(format!(
+                            "已导出 HTML：{}",
+                            file.path.file_name().unwrap_or_default().to_string_lossy()
+                        ));
+                        c.notify();
+                    }
+                    Err(error) => {
+                        s.show_panel(Panel::Error(format!("导出 HTML 失败：{error}")), w, c)
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+    pub(super) fn command_items(&self, cx: &App) -> Vec<CommandItem> {
+        let query = self.command_query.read(cx).value().trim().to_lowercase();
+        let mut items = Vec::new();
+
+        // 1. Open tabs
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            items.push(CommandItem {
+                icon: "file",
+                category: "文档",
+                title: tab.name.clone(),
+                hint: if idx == self.active {
+                    "当前"
+                } else {
+                    "切换"
+                }
+                .into(),
+                action: CommandAction::ActivateTab(idx),
+            });
+        }
+
+        // 2. Active document outline headings
+        let writer = self.writer();
+        let writer_ref = writer.read(cx);
+        let is_preview = writer_ref.read_only;
+        if writer_ref.uses_prose_canvas() {
+            for (pos, level, text) in writer_ref.prose.headings() {
+                let text = text.trim().to_owned();
+                if !text.is_empty() {
+                    items.push(CommandItem {
+                        icon: match level {
+                            1 => "h1",
+                            2 => "h2",
+                            _ => "h3",
+                        },
+                        category: "大纲",
+                        title: text,
+                        hint: format!("H{level}"),
+                        action: CommandAction::JumpHeading(pos),
+                    });
+                }
+            }
+        } else {
+            let source = writer_ref.editor.document.source();
+            for line in writer_ref
+                .editor
+                .projection()
+                .lines()
+                .iter()
+                .filter(|l| l.heading > 0)
+            {
+                let text = source[line.content.clone()].trim().to_owned();
+                if !text.is_empty() {
+                    items.push(CommandItem {
+                        icon: match line.heading {
+                            1 => "h1",
+                            2 => "h2",
+                            _ => "h3",
+                        },
+                        category: "大纲",
+                        title: text,
+                        hint: format!("H{}", line.heading),
+                        action: CommandAction::JumpHeading(line.content.start),
+                    });
+                }
+            }
+        }
+
+        // 3. Core product commands
+        let mac = cfg!(target_os = "macos");
+        let commands = [
+            (
+                if is_preview { "edit" } else { "read" },
+                if is_preview {
+                    "切换到写作模式"
+                } else {
+                    "切换到预览模式"
+                },
+                "",
+                CommandAction::TogglePreview,
+            ),
+            (
+                "plus",
+                "新建文档",
+                if mac { "⌘N" } else { "Ctrl+N" },
+                CommandAction::NewDoc,
+            ),
+            (
+                "folder",
+                "打开文件夹…",
+                if mac { "⇧⌘O" } else { "Ctrl+Shift+O" },
+                CommandAction::OpenFolder,
+            ),
+            (
+                "focus",
+                if self.paragraph_focus {
+                    "关闭段落聚焦模式"
+                } else {
+                    "开启段落聚焦模式"
+                },
+                "F8",
+                CommandAction::ToggleParagraphFocus,
+            ),
+            (
+                "edit",
+                if self.typewriter {
+                    "关闭打字机居中模式"
+                } else {
+                    "开启打字机居中模式"
+                },
+                "F9",
+                CommandAction::ToggleTypewriter,
+            ),
+            (
+                "table",
+                "插入表格",
+                "/table",
+                CommandAction::InsertBlock(10),
+            ),
+            ("code", "插入代码块", "```", CommandAction::InsertBlock(7)),
+            (
+                "divider",
+                "插入水平分割线",
+                "---",
+                CommandAction::InsertBlock(9),
+            ),
+            (
+                "read",
+                "导出主题化 HTML…",
+                if mac { "⇧⌘E" } else { "Ctrl+Shift+E" },
+                CommandAction::ExportHtml,
+            ),
+            (
+                "sidebar",
+                if self.sidebar {
+                    "收起侧边栏"
+                } else {
+                    "展开侧边栏"
+                },
+                if mac { "⌘\\" } else { "Ctrl+\\" },
+                CommandAction::ToggleSidebar,
+            ),
+            (
+                "format",
+                if self.show_toolbar {
+                    "隐藏格式工具栏"
+                } else {
+                    "显示格式工具栏"
+                },
+                "",
+                CommandAction::ToggleToolbar,
+            ),
+            (
+                "code",
+                "切换 Markdown 源码 / 所见即所得",
+                if mac { "⇧⌘M" } else { "Ctrl+Shift+M" },
+                CommandAction::ToggleSource,
+            ),
+            (
+                "appearance",
+                "打开外观与纸张设置…",
+                if mac { "⌘," } else { "Ctrl+," },
+                CommandAction::OpenAppearance,
+            ),
+        ];
+        for (ic, title, hint, action) in commands {
+            items.push(CommandItem {
+                icon: ic,
+                category: "命令",
+                title: title.into(),
+                hint: hint.into(),
+                action,
+            });
+        }
+
+        // 4. Appearance modes + 8 paired theme families
+        for (title, mode) in [
+            ("切换浅色外观", AppearanceMode::Light),
+            ("切换深色外观", AppearanceMode::Dark),
+            ("外观跟随系统", AppearanceMode::System),
+        ] {
+            items.push(CommandItem {
+                icon: "appearance",
+                category: "外观",
+                title: title.into(),
+                hint: if self.prefs.appearance == mode {
+                    "当前"
+                } else {
+                    mode.as_str()
+                }
+                .into(),
+                action: CommandAction::SetAppearance(mode),
+            });
+        }
+        for (idx, family) in THEME_FAMILIES.iter().enumerate() {
+            items.push(CommandItem {
+                icon: "appearance",
+                category: "主题",
+                title: format!("切换配色主题：{}", family.name),
+                hint: if idx == self.palette {
+                    "当前"
+                } else {
+                    family.id
+                }
+                .into(),
+                action: CommandAction::SetPalette(idx),
+            });
+        }
+
+        if query.is_empty() {
+            items
+        } else {
+            items
+                .into_iter()
+                .filter(|item| {
+                    item.title.to_lowercase().contains(&query)
+                        || item.category.to_lowercase().contains(&query)
+                        || item.hint.to_lowercase().contains(&query)
+                })
+                .collect()
+        }
+    }
+    pub(super) fn run_first_command(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        if let Some(first) = self.command_items(c).into_iter().next() {
+            self.run_command(first.action, w, c);
+        }
+    }
+    pub(super) fn run_command(
+        &mut self,
+        action: CommandAction,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        self.panel = None;
+        match action {
+            CommandAction::ActivateTab(idx) => self.activate(idx, w, c),
+            CommandAction::JumpHeading(offset) => {
+                self.writer()
+                    .update(c, |writer, c| writer.jump_to_heading(offset, w, c));
+                self.focus_writer(w, c);
+            }
+            CommandAction::TogglePreview => {
+                let next_preview = !self.writer().read(c).read_only;
+                self.set_mode(false, next_preview, w, c);
+            }
+            CommandAction::NewDoc => self.new_document(w, c),
+            CommandAction::OpenFolder => self.prompt_open(true, w, c),
+            CommandAction::ToggleParagraphFocus => {
+                self.toggle_paragraph_focus(c);
+                self.focus_writer(w, c);
+            }
+            CommandAction::ToggleTypewriter => {
+                self.toggle_typewriter(w, c);
+                self.focus_writer(w, c);
+            }
+            CommandAction::InsertBlock(idx) => {
+                self.writer().update(c, |writer, c| writer.block(idx, w, c));
+                self.focus_writer(w, c);
+            }
+            CommandAction::ExportHtml => self.export_html(w, c),
+            CommandAction::ToggleSidebar => {
+                self.sidebar = !self.sidebar;
+                self.focus_writer(w, c);
+                c.notify();
+            }
+            CommandAction::ToggleToolbar => {
+                self.show_toolbar = !self.show_toolbar;
+                self.focus_writer(w, c);
+                c.notify();
+            }
+            CommandAction::ToggleSource => {
+                let next = !self.writer().read(c).editor.source_mode();
+                self.set_mode(next, false, w, c);
+            }
+            CommandAction::OpenAppearance => self.show_panel(Panel::Appearance, w, c),
+            CommandAction::SetPalette(idx) => {
+                self.set_palette(idx, w, c);
+                self.focus_writer(w, c);
+            }
+            CommandAction::SetAppearance(mode) => {
+                self.set_appearance(mode, w, c);
+                self.focus_writer(w, c);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct CommandItem {
+    pub icon: &'static str,
+    pub category: &'static str,
+    pub title: String,
+    pub hint: String,
+    pub action: CommandAction,
+}
+
+#[derive(Clone)]
+pub(super) enum CommandAction {
+    ActivateTab(usize),
+    JumpHeading(usize),
+    TogglePreview,
+    NewDoc,
+    OpenFolder,
+    ToggleParagraphFocus,
+    ToggleTypewriter,
+    InsertBlock(usize),
+    ExportHtml,
+    ToggleSidebar,
+    ToggleToolbar,
+    ToggleSource,
+    OpenAppearance,
+    SetPalette(usize),
+    SetAppearance(AppearanceMode),
 }

@@ -24,12 +24,21 @@ impl Workbench {
         self.session_first_change
             .get_or_insert(self.session_last_change);
     }
-    pub(super) fn remember(&mut self, path: &Path) {
-        let path = path.to_string_lossy().into_owned();
-        self.recent.retain(|p| p != &path);
-        self.recent.insert(0, path);
-        self.recent.truncate(20);
+    pub(super) fn remember(&mut self, path: &Path, c: &App) {
+        let clean = super::normalize_recent_path(&path.to_string_lossy());
+        if clean.is_empty() {
+            return;
+        }
+        let target_key = super::recent_path_key(&clean);
+        self.recent
+            .retain(|p| super::recent_path_key(p) != target_key);
+        self.recent.insert(0, clean.clone());
+        self.recent = super::dedup_recent_paths(std::mem::take(&mut self.recent), 20);
         self.session_changed();
+        if !self.ephemeral {
+            c.add_recent_document(Path::new(&clean));
+            super::sync_os_jump_list(&self.recent, c);
+        }
     }
     pub(super) fn load_session(&mut self, w: &mut Window, c: &mut Context<Self>) {
         let Some(path) = session::path() else {
@@ -66,20 +75,52 @@ impl Workbench {
                         if !changed && !restored.is_empty() {
                             s.tabs.clear();
                         }
-                        s.recent = state.recent;
-                        s.sidebar = state.sidebar;
-                        s.outline = state.outline;
+                        s.recent = super::dedup_recent_paths(state.recent, 20);
+                        if !changed {
+                            s.sidebar = state.sidebar;
+                            s.outline = state.outline;
+                        }
                         let mut active = s.active;
                         for restored in restored {
                             let d = restored.draft;
-                            if !d.path.is_empty()
+                            let duplicate_path = !d.path.is_empty()
                                 && s.tabs.iter().any(|t| {
-                                    t.path
-                                        .as_ref()
-                                        .is_some_and(|p| p.to_string_lossy() == d.path)
-                                        && t.writer.read(c).editor.document.source() == d.source
-                                })
-                            {
+                                    t.path.as_ref().is_some_and(|p| {
+                                        #[cfg(target_os = "windows")]
+                                        {
+                                            p.to_string_lossy().eq_ignore_ascii_case(&d.path)
+                                        }
+                                        #[cfg(not(target_os = "windows"))]
+                                        {
+                                            p.to_string_lossy() == d.path
+                                        }
+                                    })
+                                });
+                            if duplicate_path {
+                                let same_source = s.tabs.iter().any(|t| {
+                                    t.path.as_ref().is_some_and(|p| {
+                                        #[cfg(target_os = "windows")]
+                                        {
+                                            p.to_string_lossy().eq_ignore_ascii_case(&d.path)
+                                        }
+                                        #[cfg(not(target_os = "windows"))]
+                                        {
+                                            p.to_string_lossy() == d.path
+                                        }
+                                    }) && t.writer.read(c).editor.document.source() == d.source
+                                });
+                                // Never create two tabs sharing the same disk path (which fails
+                                // Session::validate on the next checkpoint). Skip clean/identical
+                                // duplicates; preserve a divergent dirty draft as a detached copy.
+                                if !d.dirty || same_source {
+                                    continue;
+                                }
+                                let copy_name = format!("{} (恢复草稿)", d.name);
+                                s.add_tab(copy_name, d.source.clone(), None, w, c);
+                                let i = s.tabs.len() - 1;
+                                s.tabs[i].saved = Arc::from(d.original);
+                                s.tabs[i].recovered = true;
+                                s.tabs[i].conflict = true;
                                 continue;
                             }
                             s.add_tab(d.name, d.source.clone(), restored.file, w, c);
@@ -112,7 +153,12 @@ impl Workbench {
                                     .path
                                     .as_ref()
                                     .and_then(|p| p.parent().map(std::path::PathBuf::from));
-                                writer.scroll.set_offset(point(px(0.), px(-d.scroll)));
+                                let scroll_y = if d.scroll.is_finite() {
+                                    d.scroll.max(0.)
+                                } else {
+                                    0.
+                                };
+                                writer.scroll.set_offset(point(px(0.), px(-scroll_y)));
                                 c.notify();
                             });
                             if !changed && state.active == d.id {
@@ -122,9 +168,12 @@ impl Workbench {
                         s.active = active.min(s.tabs.len() - 1);
                         s.restoring = false;
                         s.session_changed();
+                        if !s.ephemeral {
+                            super::sync_os_jump_list(&s.recent, c);
+                        }
                         s.focus_writer(w, c);
-                        if !state.folder.is_empty() {
-                            s.load_folder(state.folder.into(), w, c);
+                        if !state.folder.is_empty() && s.folder.is_none() {
+                            s.load_folder_quiet(state.folder.into(), w, c);
                         }
                     }
                     Err(error) => {
@@ -137,6 +186,7 @@ impl Workbench {
         .detach();
     }
     fn session_snapshot(&self, c: &App) -> Session {
+        let mut seen_paths = std::collections::HashSet::new();
         Session {
             documents: self
                 .tabs
@@ -144,22 +194,48 @@ impl Workbench {
                 .map(|tab| {
                     let writer = tab.writer.read(c);
                     let snapshot = writer.editor.snapshot();
+                    let source = snapshot.source.to_string();
                     let selection = writer.editor.document.selection();
+                    let clamp_boundary = |at: usize| {
+                        let mut at = at.min(source.len());
+                        while !source.is_char_boundary(at) {
+                            at -= 1;
+                        }
+                        at
+                    };
+                    let anchor = clamp_boundary(selection.anchor);
+                    let head = clamp_boundary(selection.head);
+                    let mut path = tab
+                        .path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    if path.contains('\0') || (!path.is_empty() && !seen_paths.insert(path.clone()))
+                    {
+                        path.clear();
+                    }
+                    let name = if tab.name.trim().is_empty() {
+                        format!("未命名 {}.md", tab.id)
+                    } else {
+                        tab.name.clone()
+                    };
+                    let raw_scroll = f32::from(-writer.scroll.offset().y);
+                    let scroll = if raw_scroll.is_finite() {
+                        raw_scroll.max(0.)
+                    } else {
+                        0.
+                    };
                     Draft {
                         id: tab.id.to_string(),
-                        name: tab.name.clone(),
-                        path: tab
-                            .path
-                            .as_ref()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
+                        name,
+                        path,
                         dirty: tab.dirty(c),
-                        source: snapshot.source.to_string(),
+                        source,
                         original: tab.saved.to_string(),
                         revision: snapshot.revision,
-                        anchor: selection.anchor,
-                        head: selection.head,
-                        scroll: f32::from(-writer.scroll.offset().y).max(0.),
+                        anchor,
+                        head,
+                        scroll,
                         source_mode: writer.editor.source_mode(),
                         reading: writer.read_only,
                     }

@@ -2,7 +2,6 @@
 
 use crate::document::{Document, EditError, Selection, Snapshot, validate_range};
 use crate::markdown::{Block, Style, Syntax};
-use pulldown_cmark::{Event, Options, Parser, Tag};
 use std::{collections::BTreeMap, ops::Range};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,25 +54,7 @@ impl Projection {
         let snapshot = document.snapshot();
         let source = snapshot.source.as_ref();
         let syntax = Syntax::parse(source);
-        let mut headings = BTreeMap::new();
-        let mut depth = 0usize;
-        let options = Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
-            | Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS;
-        for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
-            match event {
-                Event::Start(tag) => {
-                    if depth == 0
-                        && let Tag::Heading { level, .. } = tag
-                    {
-                        let line_start = source[..range.start].rfind('\n').map_or(0, |i| i + 1);
-                        headings.insert(line_start, level as u8);
-                    }
-                    depth += 1;
-                }
-                Event::End(_) => depth -= 1,
-                _ => {}
-            }
-        }
+        let headings: BTreeMap<usize, u8> = syntax.headings.iter().copied().collect();
         let mut text = String::with_capacity(source.len());
         let mut lines = Vec::new();
         let mut segments = Vec::new();
@@ -102,12 +83,18 @@ impl Projection {
             // Only CR belonging to CRLF is hidden. Lone CR is retained literally.
             let raw_end = start + raw.len();
             let end = raw_end - usize::from(raw_end < source.len() && raw.ends_with('\r'));
-            if syntax.codes.iter().any(|code| {
-                (code.opening.start <= start && start < code.opening.end)
-                    || (code.closing.start <= start
-                        && start < code.closing.end
-                        && !code.body.is_empty())
-            }) {
+            // Fence lines are skipped. Codes are ordered and disjoint, so
+            // only the first code not ending before this line can match.
+            let fence = {
+                let at = syntax.codes.partition_point(|code| code.full.end <= start);
+                syntax.codes.get(at).is_some_and(|code| {
+                    (code.opening.start <= start && start < code.opening.end)
+                        || (code.closing.start <= start
+                            && start < code.closing.end
+                            && !code.body.is_empty())
+                })
+            };
+            if fence {
                 start = raw_end + 1;
                 continue;
             }
@@ -118,13 +105,15 @@ impl Projection {
             let mut heading = 0;
             let (block, body_start) = syntax.block(source, start, end);
             content.start = body_start;
-            if matches!(block, Block::Code { .. })
-                && syntax
+            if matches!(block, Block::Code { .. }) {
+                let at = syntax.codes.partition_point(|c| c.body.start < start);
+                if syntax
                     .codes
-                    .iter()
-                    .any(|c| c.body.is_empty() && c.body.start == start)
-            {
-                content.end = content.start;
+                    .get(at)
+                    .is_some_and(|c| c.body.is_empty() && c.body.start == start)
+                {
+                    content.end = content.start;
+                }
             }
             if let Some(&level) = headings.get(&start)
                 && let Some(body) = atx_body(&source[start..end], level)

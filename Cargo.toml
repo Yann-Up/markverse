@@ -9,7 +9,13 @@ description = "MarkGo native Markdown workbench"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:gpui-kit", "dep:anyhow", "dep:url"]
+desktop = [
+    "dep:gpui-kit",
+    "dep:anyhow",
+    "dep:url",
+    "dep:syntect",
+    "dep:markgo-win-jumplist",
+]
 render-check = ["desktop", "gpui-kit/test-support"]
 
 [[bin]]
@@ -23,13 +29,21 @@ required-features = ["render-check"]
 
 [dependencies]
 pulldown-cmark = { version = "=0.13.6", default-features = false }
+markdown = "=1.0.0"
+html5ever = "=0.27.0"
+markup5ever_rcdom = "=0.3.0"
+log = "=0.4.35"
 unicode-segmentation = "=1.13.3"
-gpui-kit = { version = "=0.9.1", optional = true }
+gpui-kit = { version = "=0.11.0", optional = true }
+syntect = { version = "=5.3.0", optional = true, default-features = false, features = [
+    "default-fancy",
+] }
 anyhow = { version = "=1.0.104", optional = true }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 regex = "=1.13.1"
 url = { version = "=2.5.8", optional = true }
+markgo-win-jumplist = { path = "crates/win-jumplist", optional = true }
 
 [profile.dev]
 # Native view builders otherwise retain large move temporaries in debug builds.

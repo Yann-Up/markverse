@@ -1,0 +1,1960 @@
+//! MarkGo's structured ProseMirror editor engine.
+//!
+//! Wraps the headless [`crate::rich_editor`] kernel (ProseMirror document tree,
+//! invertible transactions, Tiptap StarterKit, TableKit, task lists, input/paste
+//! rules, typography and GFM Markdown codec) behind a focused API for the GPUI
+//! block-tree canvas and workbench.
+
+use crate::rich_editor::{
+    commands::BoxCommand,
+    extensions::{ExtensionManager, kit, redo, undo},
+    formats::{DocFormat, MarkdownFormat, MarkdownNames},
+    model::{Attrs, Fragment, Node, Schema, Slice, utf16_len},
+    state::{
+        AllSelection, EditorState, EditorStateConfig, KeyEvent, Selection, TextSelection,
+        Transaction, TransactionOrigin,
+    },
+    tables::{CellSelection, TableRole, cell_around, table_role},
+};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation;
+
+/// Live ProseMirror document session shared between a tab and its GPUI canvas.
+pub struct ProseEngine {
+    manager: Arc<ExtensionManager>,
+    markdown: MarkdownFormat,
+    state: EditorState,
+    revision: u64,
+    cached_markdown: Option<(u64, String)>,
+    preedit: Option<Preedit>,
+    last_op_was_delete: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Preedit {
+    pub from: usize,
+    pub to: usize,
+    pub text: String,
+}
+
+impl ProseEngine {
+    /// Build a new editor session initialized from GFM Markdown `source`.
+    pub fn from_markdown(source: &str) -> Self {
+        let extensions = vec![kit::core_keymap(), kit::starter_kit(), kit::table_kit()];
+        let manager = Arc::new(
+            ExtensionManager::new(extensions).expect("MarkGo ProseMirror schema is valid"),
+        );
+        let schema = manager.schema().clone();
+        let markdown = MarkdownFormat::new(MarkdownNames::default());
+        let doc = if source.trim().is_empty() {
+            None
+        } else {
+            markdown.parse(&schema, source).ok()
+        };
+        let mut config = EditorStateConfig::new(schema).plugins(manager.plugins());
+        if let Some(doc) = doc {
+            config = config.doc(doc);
+        }
+        let state = EditorState::create(config).expect("ProseMirror EditorState creation");
+        Self {
+            manager,
+            markdown,
+            state,
+            revision: 1,
+            cached_markdown: None,
+            preedit: None,
+            last_op_was_delete: false,
+        }
+    }
+
+    pub fn schema(&self) -> &Schema {
+        self.state.schema()
+    }
+
+    pub fn state(&self) -> &EditorState {
+        &self.state
+    }
+
+    pub fn doc(&self) -> &Node {
+        self.state.doc()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn selection(&self) -> &Selection {
+        self.state.selection()
+    }
+
+    pub fn preedit(&self) -> Option<&Preedit> {
+        self.preedit.as_ref()
+    }
+
+    /// Serialize the current document tree to canonical GFM Markdown (cached per revision).
+    pub fn to_markdown(&mut self) -> String {
+        if let Some((rev, ref text)) = self.cached_markdown
+            && rev == self.revision
+        {
+            return text.clone();
+        }
+        let text = if self.is_empty() {
+            String::new()
+        } else {
+            self.markdown
+                .serialize(self.state.doc())
+                .unwrap_or_default()
+        };
+        self.cached_markdown = Some((self.revision, text.clone()));
+        text
+    }
+
+    /// Non-mutating Markdown serialization (for read-only snapshots / saves).
+    pub fn snapshot_markdown(&self) -> String {
+        if let Some((rev, ref text)) = self.cached_markdown
+            && rev == self.revision
+        {
+            return text.clone();
+        }
+        if self.is_empty() {
+            return String::new();
+        }
+        self.markdown
+            .serialize(self.state.doc())
+            .unwrap_or_default()
+    }
+
+    /// Replace the entire document from Markdown text (e.g., returning from source mode or reload).
+    pub fn set_markdown(&mut self, source: &str) {
+        self.preedit = None;
+        let schema = self.state.schema().clone();
+        let doc = if source.trim().is_empty() {
+            None
+        } else {
+            self.markdown.parse(&schema, source).ok()
+        };
+        let mut config = EditorStateConfig::new(schema).plugins(self.manager.plugins());
+        if let Some(doc) = doc {
+            config = config.doc(doc);
+        }
+        if let Ok(state) = EditorState::create(config) {
+            self.state = state;
+            self.revision += 1;
+            self.cached_markdown = None;
+        }
+    }
+
+    /// Apply a ProseMirror transaction through all active plugins (history, table fix, etc.).
+    pub fn apply(&mut self, tr: Transaction) -> bool {
+        let doc_changed = tr.doc_changed();
+        match self.state.apply(tr) {
+            Ok(next) => {
+                self.state = next;
+                if doc_changed {
+                    self.revision += 1;
+                    self.cached_markdown = None;
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Execute a ProseMirror command closure against the current state.
+    pub fn exec(&mut self, cmd: &BoxCommand) -> bool {
+        let mut produced: Vec<Transaction> = Vec::new();
+        let handled = cmd(&self.state, Some(&mut |tr| produced.push(tr)));
+        if !produced.is_empty() {
+            for tr in produced {
+                self.apply(tr);
+            }
+            return true;
+        }
+        handled
+    }
+
+    /// Run a named Tiptap / ProseMirror / TableKit command (e.g. `"toggleBold"`, `"addRowAfter"`).
+    pub fn run_command(&mut self, name: &str, args: Value) -> bool {
+        let Ok(cmd) = self
+            .manager
+            .commands()
+            .make(name, &args, self.state.schema())
+        else {
+            return false;
+        };
+        self.exec(&cmd)
+    }
+
+    /// Dispatch a ProseMirror key event (e.g. `KeyEvent::new("Enter")`, `Shift+Tab`, etc.).
+    pub fn handle_key_event(&mut self, event: &KeyEvent) -> bool {
+        for plugin in self.state.plugins() {
+            let mut produced: Vec<Transaction> = Vec::new();
+            let handled = plugin.handle_key_down(&self.state, event, &mut |tr| {
+                produced.push(tr);
+            });
+            if !produced.is_empty() {
+                for tr in produced {
+                    self.apply(tr);
+                }
+                return true;
+            }
+            if handled {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Convenience key dispatcher parsing strings like `"Enter"`, `"Tab"`, `"Shift-Tab"`, `"Backspace"`.
+    pub fn handle_key(&mut self, spec: &str) -> bool {
+        let mut event = KeyEvent::default();
+        let parts: Vec<&str> = spec.split('-').collect();
+        for &part in &parts[..parts.len().saturating_sub(1)] {
+            match part {
+                "Shift" => event.shift = true,
+                "Mod" => event.mod_key = true,
+                "Ctrl" => event.ctrl = true,
+                "Alt" => event.alt = true,
+                "Meta" => event.meta = true,
+                _ => {}
+            }
+        }
+        event.key = parts.last().copied().unwrap_or(spec).to_owned();
+        self.handle_key_event(&event)
+    }
+
+    /// Insert typed text, firing ProseMirror InputRules (`# `, `- `, `[ ] `, `**x**`, `` `x` ``, `---`, typography...)
+    /// and smart selection auto-wrap (`*`, `` ` ``, `~`, `=`).
+    pub fn insert_text(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        self.preedit = None;
+        if self.last_op_was_delete {
+            self.close_history();
+            self.last_op_was_delete = false;
+        }
+        let sel = self.state.selection();
+        let (from, to) = (sel.from(), sel.to());
+
+        // Smart auto-wrap on non-empty text selection
+        if from < to && !self.in_code_block() {
+            match text {
+                "*" => return self.run_command("toggleItalic", Value::Null),
+                "`" => return self.run_command("toggleCode", Value::Null),
+                "~" => return self.run_command("toggleStrike", Value::Null),
+                "=" => return self.run_command("toggleHighlight", Value::Null),
+                _ => {}
+            }
+        }
+
+        // Let plugins' InputRules intercept first!
+        for plugin in self.state.plugins() {
+            let mut produced: Vec<Transaction> = Vec::new();
+            let handled = plugin.handle_text_input(&self.state, from, to, text, &mut |tr| {
+                produced.push(tr);
+            });
+            if !produced.is_empty() {
+                for tr in produced {
+                    self.apply(tr);
+                }
+                self.close_history();
+                return true;
+            }
+            if handled {
+                return true;
+            }
+        }
+
+        let mut tr = self.state.tr();
+        tr.set_origin(TransactionOrigin::Input);
+        tr.insert_text(text, None, None);
+        self.apply(tr)
+    }
+
+    /// Smart paste: URL over selection becomes a link; Markdown (from another tab or
+    /// external `.md` file, including Windows `\r\n`) parses into full ProseMirror blocks/marks.
+    pub fn paste_text(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        self.preedit = None;
+        if self.last_op_was_delete {
+            self.close_history();
+            self.last_op_was_delete = false;
+        }
+        let normalized = if text.contains('\r') {
+            text.replace("\r\n", "\n").replace('\r', "\n")
+        } else {
+            text.to_owned()
+        };
+        let sel_empty = self.state.selection().empty();
+        let sel_head = self.state.selection().head();
+        let trimmed = normalized.trim();
+        if !sel_empty
+            && !self.in_code_block()
+            && (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+            && !trimmed.contains(char::is_whitespace)
+        {
+            return self.run_command("setLink", json!({ "href": trimmed }));
+        }
+        if self.in_code_block() {
+            let mut tr = self.state.tr();
+            tr.set_origin(TransactionOrigin::Paste);
+            tr.insert_text(&normalized, None, None);
+            return self.apply(tr);
+        }
+
+        let looks_markdown = normalized.contains('\n')
+            || normalized.contains(['#', '*', '_', '~', '`', '[', ']', '>', '|', '!'])
+            || trimmed.starts_with("- ")
+            || trimmed.starts_with("+ ")
+            || trimmed.as_bytes().first().is_some_and(u8::is_ascii_digit) && trimmed.contains(". ");
+
+        if looks_markdown
+            && let Ok(parsed) = self.markdown.parse(self.state.schema(), &normalized)
+            && parsed.child_count() > 0
+        {
+            // Case 1: Empty document — replace whole doc content directly for 100% lossless paste
+            if self.is_empty() {
+                let end = self.state.doc().content().size();
+                let mut tr = self.state.tr();
+                tr.set_origin(TransactionOrigin::Paste);
+                if tr.replace_with(0, end, parsed.content().clone()).is_ok() {
+                    let doc_end = tr.doc().content().size();
+                    if let Ok(r) = tr
+                        .doc()
+                        .resolve(doc_end.saturating_sub(1).max(1).min(doc_end))
+                    {
+                        tr.set_selection(Selection::near(&r, -1));
+                    }
+                    if self.apply(tr) {
+                        return true;
+                    }
+                }
+            }
+
+            // Case 2: Single paragraph with inline text/marks — merge inline into current block
+            let is_single_para =
+                parsed.child_count() == 1 && parsed.child(0).ty().name() == "paragraph";
+            if is_single_para {
+                let mut tr = self.state.tr();
+                tr.set_origin(TransactionOrigin::Paste);
+                let slice = Slice::new(parsed.content().clone(), 1, 1);
+                tr.replace_selection(slice);
+                if self.apply(tr) {
+                    return true;
+                }
+            }
+
+            // Case 3: Multi-block or non-paragraph block pasted into an empty paragraph
+            if sel_empty
+                && let Ok(rpos) = self.state.doc().resolve(sel_head)
+                && rpos.depth >= 1
+                && rpos.parent().ty().name() == "paragraph"
+                && rpos.parent().content().size() == 0
+            {
+                let before = rpos.before(rpos.depth);
+                let after = rpos.after(rpos.depth);
+                let mut tr = self.state.tr();
+                tr.set_origin(TransactionOrigin::Paste);
+                if tr
+                    .replace_with(before, after, parsed.content().clone())
+                    .is_ok()
+                {
+                    let target = (before + parsed.content().size())
+                        .saturating_sub(1)
+                        .min(tr.doc().content().size());
+                    if let Ok(r) = tr.doc().resolve(target) {
+                        tr.set_selection(Selection::near(&r, -1));
+                    }
+                    if self.apply(tr) {
+                        return true;
+                    }
+                }
+            }
+
+            // Case 4: General multi-block paste into non-empty selection or middle of block
+            let mut tr = self.state.tr();
+            tr.set_origin(TransactionOrigin::Paste);
+            let slice = Slice::new(parsed.content().clone(), 0, 0);
+            tr.replace_selection(slice);
+            if self.apply(tr) {
+                return true;
+            }
+        }
+
+        let mut tr = self.state.tr();
+        tr.set_origin(TransactionOrigin::Paste);
+        tr.insert_text(&normalized, None, None);
+        self.apply(tr)
+    }
+
+    /// Stage IME composition text without polluting undo history until committed.
+    pub fn set_preedit(&mut self, text: &str) {
+        if let Some(prev) = self.preedit.take() {
+            let mut tr = self.state.tr();
+            tr.set_add_to_history(false);
+            let doc_size = tr.doc().content().size();
+            let from = prev.from.min(doc_size);
+            let to = prev.to.min(doc_size);
+            if from < to {
+                let _ = tr.delete(from, to);
+            }
+            let _ = self.apply(tr);
+        }
+        if text.is_empty() {
+            return;
+        }
+        let from = self.state.selection().from();
+        let mut tr = self.state.tr();
+        tr.set_add_to_history(false);
+        tr.insert_text(text, None, None);
+        let to = from + utf16_len(text);
+        if self.apply(tr) {
+            self.preedit = Some(Preedit {
+                from,
+                to,
+                text: text.to_owned(),
+            });
+        }
+    }
+
+    /// Commit IME composition text as a single undoable input transaction.
+    pub fn commit_preedit(&mut self, text: &str) -> bool {
+        if let Some(prev) = self.preedit.take() {
+            let mut tr = self.state.tr();
+            tr.set_add_to_history(false);
+            tr.set_meta("closeHistory$", Value::Bool(true));
+            let doc_size = tr.doc().content().size();
+            let from = prev.from.min(doc_size);
+            let to = prev.to.min(doc_size);
+            if from < to {
+                let _ = tr.delete(from, to);
+            }
+            let _ = self.apply(tr);
+        }
+        if text.is_empty() {
+            return true;
+        }
+        self.insert_text(text)
+    }
+
+    pub fn cancel_preedit(&mut self) {
+        if let Some(prev) = self.preedit.take() {
+            let mut tr = self.state.tr();
+            tr.set_add_to_history(false);
+            let doc_size = tr.doc().content().size();
+            let from = prev.from.min(doc_size);
+            let to = prev.to.min(doc_size);
+            if from < to {
+                let _ = tr.delete(from, to);
+            }
+            let _ = self.apply(tr);
+        }
+    }
+
+    /// Set a text selection between two ProseMirror document positions.
+    pub fn set_text_selection(&mut self, anchor: usize, head: usize) -> bool {
+        let max = self.state.doc().content().size();
+        let a = anchor.min(max);
+        let h = head.min(max);
+        let sel = TextSelection::create(self.state.doc(), a, Some(h));
+        let mut tr = self.state.tr();
+        tr.set_selection(sel);
+        self.apply(tr)
+    }
+
+    pub fn select_all(&mut self) -> bool {
+        let mut tr = self.state.tr();
+        tr.set_selection(AllSelection::new(self.state.doc()).into());
+        self.apply(tr)
+    }
+
+    /// Close the current undo group so the next edit starts a fresh undo step.
+    pub fn close_history(&mut self) {
+        let mut tr = self.state.tr();
+        tr.set_meta("closeHistory$", Value::Bool(true));
+        let _ = self.apply(tr);
+    }
+
+    pub fn undo(&mut self) -> bool {
+        self.cancel_preedit();
+        let mut produced: Option<Transaction> = None;
+        let handled = undo(&self.state, Some(&mut |tr| produced = Some(tr)));
+        if let Some(tr) = produced {
+            self.apply(tr);
+            return true;
+        }
+        handled
+    }
+
+    pub fn redo(&mut self) -> bool {
+        self.cancel_preedit();
+        let mut produced: Option<Transaction> = None;
+        let handled = redo(&self.state, Some(&mut |tr| produced = Some(tr)));
+        if let Some(tr) = produced {
+            self.apply(tr);
+            return true;
+        }
+        handled
+    }
+
+    /// Plain text inside the current selection (for link label / search).
+    pub fn selected_text(&self) -> String {
+        let sel = self.state.selection();
+        if sel.empty() {
+            return String::new();
+        }
+        self.state
+            .doc()
+            .text_between(sel.from(), sel.to(), Some("\n"), None)
+    }
+
+    /// Rich GFM Markdown for the current selection (for Copy / Cut so headings,
+    /// bold/italic/code/links, tables, lists and code blocks survive copy-paste!).
+    pub fn selected_markdown(&self) -> String {
+        let sel = self.state.selection();
+        if sel.empty() {
+            return String::new();
+        }
+        let doc = self.state.doc();
+        let doc_size = doc.content().size();
+        // Whole document selected (Ctrl+A or spanning entire doc) -> exact lossless Markdown
+        if sel.from() <= 1 && sel.to() >= doc_size.saturating_sub(1) {
+            return self.snapshot_markdown();
+        }
+        let Ok(slice) = doc.slice(sel.from(), sel.to(), false) else {
+            return self.selected_text();
+        };
+        if slice.content.child_count() == 0 {
+            return self.selected_text();
+        }
+        let schema = self.state.schema();
+        // If slice holds inline nodes directly (single-block inline selection), wrap in a paragraph
+        let first_is_inline = slice.content.first_child().is_some_and(|c| c.is_inline());
+        let fragment = if first_is_inline {
+            let Some(para) = schema
+                .node_type("paragraph")
+                .and_then(|ty| ty.create_checked(None, slice.content.clone(), vec![]).ok())
+            else {
+                return self.selected_text();
+            };
+            Fragment::from(para)
+        } else {
+            slice.content.clone()
+        };
+        let Ok(temp_doc) = schema
+            .top_node_type()
+            .create_checked(None, fragment, vec![])
+        else {
+            return self.selected_text();
+        };
+        let md = self.markdown.serialize(&temp_doc).unwrap_or_default();
+        if first_is_inline {
+            md.trim_end_matches('\n').to_owned()
+        } else {
+            md
+        }
+    }
+
+    /// Delete the current selection (for cut).
+    pub fn delete_selection(&mut self) -> bool {
+        if self.state.selection().empty() {
+            return false;
+        }
+        let mut tr = self.state.tr();
+        tr.delete_selection();
+        self.apply(tr)
+    }
+
+    /// Backspace handler matching NSH's `RichEditor` controller:
+    /// 1. Run ProseMirror plugins & base keymap (selection delete, join_backward,
+    ///    exit empty heading/list/blockquote/codeBlock, clear table cell selection).
+    /// 2. If unhandled inside a textblock (`parent_offset > 0`), delete one full
+    ///    Unicode grapheme cluster backward (ProseMirror leaves intra-textblock
+    ///    character deletion to the host view).
+    pub fn delete_backward(&mut self) -> bool {
+        self.cancel_preedit();
+        if !self.last_op_was_delete {
+            self.close_history();
+            self.last_op_was_delete = true;
+        }
+        if self.handle_key("Backspace") {
+            return true;
+        }
+        let sel = self.state.selection();
+        if !sel.empty() {
+            return self.delete_selection();
+        }
+        let head = sel.head();
+        let Ok(rpos) = self.state.doc().resolve(head) else {
+            return false;
+        };
+        if !rpos.parent().inline_content() {
+            return false;
+        }
+        let block_start = rpos.start(rpos.depth);
+        if head <= block_start {
+            // At start of a non-paragraph textblock (e.g. heading/codeBlock): convert to paragraph
+            let name = rpos.parent().ty().name();
+            if name == "heading" || name == "codeBlock" {
+                return self.run_command("setParagraph", Value::Null);
+            }
+            return false;
+        }
+        let prev = self.prev_caret_pos(head).max(block_start);
+        if prev >= head {
+            return false;
+        }
+        let mut tr = self.state.tr();
+        tr.set_origin(TransactionOrigin::Input);
+        if tr.delete(prev, head).is_err() {
+            return false;
+        }
+        self.apply(tr)
+    }
+
+    /// Forward Delete handler matching NSH's `RichEditor` controller:
+    /// 1. Run ProseMirror plugins & base keymap (selection delete, join_forward, etc.).
+    /// 2. If unhandled inside a textblock (`head < block_end`), delete one full
+    ///    Unicode grapheme cluster forward.
+    pub fn delete_forward(&mut self) -> bool {
+        self.cancel_preedit();
+        if !self.last_op_was_delete {
+            self.close_history();
+            self.last_op_was_delete = true;
+        }
+        if self.handle_key("Delete") {
+            return true;
+        }
+        let sel = self.state.selection();
+        if !sel.empty() {
+            return self.delete_selection();
+        }
+        let head = sel.head();
+        let Ok(rpos) = self.state.doc().resolve(head) else {
+            return false;
+        };
+        if !rpos.parent().inline_content() {
+            return false;
+        }
+        let block_end = rpos.end(rpos.depth);
+        if head >= block_end {
+            return false;
+        }
+        let max = self.state.doc().content().size();
+        let next = self.next_caret_pos(head, max).min(block_end);
+        if next <= head {
+            return false;
+        }
+        let mut tr = self.state.tr();
+        tr.set_origin(TransactionOrigin::Input);
+        if tr.delete(head, next).is_err() {
+            return false;
+        }
+        self.apply(tr)
+    }
+
+    /// Leave an exitable inline mark (`code`, `bold`, `italic`, `strike`, `highlight`, `link`)
+    /// when pressing Right at the end of a textblock (Tiptap/NSH `Mark.handleExit`).
+    fn try_exit_mark(&mut self) -> bool {
+        let sel = self.state.selection();
+        if !sel.empty() {
+            return false;
+        }
+        let head = sel.head();
+        let Ok(rpos) = self.state.doc().resolve(head) else {
+            return false;
+        };
+        if head != rpos.end(rpos.depth) || !rpos.parent().inline_content() {
+            return false;
+        }
+        let active_marks = self
+            .state
+            .stored_marks()
+            .map(<[_]>::to_vec)
+            .unwrap_or_else(|| rpos.marks());
+        if active_marks.is_empty() {
+            return false;
+        }
+        let mut tr = self.state.tr();
+        tr.set_stored_marks(Some(Vec::new()));
+        self.apply(tr)
+    }
+
+    /// Move caret one Unicode grapheme left or right across textblocks.
+    pub fn move_horizontal(&mut self, forward: bool, extend: bool) -> bool {
+        self.cancel_preedit();
+        if forward && !extend && self.try_exit_mark() {
+            return true;
+        }
+        let doc = self.state.doc();
+        let sel = self.state.selection();
+        let max = doc.content().size();
+        if !extend && !sel.empty() {
+            let edge = if forward { sel.to() } else { sel.from() };
+            return self.set_text_selection(edge, edge);
+        }
+        let head = sel.head();
+        let anchor = sel.anchor();
+        let next = if forward {
+            self.next_caret_pos(head, max)
+        } else {
+            self.prev_caret_pos(head)
+        };
+        if extend {
+            self.set_text_selection(anchor, next)
+        } else {
+            self.set_text_selection(next, next)
+        }
+    }
+
+    fn next_caret_pos(&self, pos: usize, max: usize) -> usize {
+        let doc = self.state.doc();
+        if pos >= max {
+            return max;
+        }
+        if let Ok(rpos) = doc.resolve(pos)
+            && rpos.parent().is_textblock()
+            && rpos.parent_offset < rpos.parent().content().size()
+        {
+            let parent_text = rpos.parent().text_content();
+            let block_start = rpos.start(rpos.depth);
+            let target_u16 = rpos.parent_offset;
+            let mut u16_acc = 0usize;
+            for g in parent_text.graphemes(true) {
+                let step = utf16_len(g);
+                if u16_acc + step > target_u16 {
+                    return (block_start + u16_acc + step).min(max);
+                }
+                u16_acc += step;
+            }
+        }
+        let mut probe = pos + 1;
+        while probe <= max {
+            if let Ok(rp) = doc.resolve(probe)
+                && rp.parent().is_textblock()
+            {
+                return probe;
+            }
+            probe += 1;
+        }
+        pos
+    }
+
+    fn prev_caret_pos(&self, pos: usize) -> usize {
+        if pos == 0 {
+            return 0;
+        }
+        let doc = self.state.doc();
+        if let Ok(rpos) = doc.resolve(pos)
+            && rpos.parent().is_textblock()
+            && rpos.parent_offset > 0
+        {
+            let parent_text = rpos.parent().text_content();
+            let block_start = rpos.start(rpos.depth);
+            let target_u16 = rpos.parent_offset;
+            let mut u16_acc = 0usize;
+            let mut prev_u16 = 0usize;
+            for g in parent_text.graphemes(true) {
+                let step = utf16_len(g);
+                if u16_acc + step >= target_u16 {
+                    prev_u16 = u16_acc;
+                    break;
+                }
+                u16_acc += step;
+            }
+            return block_start + prev_u16;
+        }
+        let mut probe = pos.saturating_sub(1);
+        while probe > 0 {
+            if let Ok(rp) = doc.resolve(probe)
+                && rp.parent().is_textblock()
+            {
+                return probe;
+            }
+            probe = probe.saturating_sub(1);
+        }
+        pos
+    }
+
+    /// Move to start or end of current textblock (Home / End).
+    pub fn move_line_edge(&mut self, end: bool, extend: bool) -> bool {
+        self.cancel_preedit();
+        let sel = self.state.selection();
+        let Ok(rpos) = self.state.doc().resolve(sel.head()) else {
+            return false;
+        };
+        let target = if end {
+            rpos.end(rpos.depth)
+        } else {
+            rpos.start(rpos.depth)
+        };
+        if extend {
+            self.set_text_selection(sel.anchor(), target)
+        } else {
+            self.set_text_selection(target, target)
+        }
+    }
+
+    /// Toggle a `taskItem`'s checked attribute at ProseMirror node position `node_pos`.
+    pub fn toggle_task_at(&mut self, node_pos: usize) -> bool {
+        let Some(node) = self.state.doc().node_at(node_pos) else {
+            return false;
+        };
+        if node.ty().name() != "taskItem" {
+            return false;
+        }
+        let checked = node
+            .attrs()
+            .get("checked")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut tr = self.state.tr();
+        let _ = tr.set_node_attribute(node_pos, "checked", Value::Bool(!checked));
+        self.apply(tr)
+    }
+
+    /// Toggle the `taskItem` ancestor enclosing the current selection (for `Ctrl+Enter`).
+    pub fn toggle_current_task(&mut self) -> bool {
+        let head = self.state.selection().head();
+        let Ok(rpos) = self.state.doc().resolve(head) else {
+            return false;
+        };
+        for depth in (1..=rpos.depth).rev() {
+            if rpos.node(depth).ty().name() == "taskItem" {
+                return self.toggle_task_at(rpos.before(depth));
+            }
+        }
+        false
+    }
+
+    /// True when typing `/` should open MarkGo's slash block menu (empty ordinary paragraph).
+    pub fn can_open_slash(&self) -> bool {
+        let sel = self.state.selection();
+        if !sel.empty() || self.preedit.is_some() {
+            return false;
+        }
+        let Ok(rpos) = self.state.doc().resolve(sel.head()) else {
+            return false;
+        };
+        rpos.parent().ty().name() == "paragraph" && rpos.parent().content().size() == 0
+    }
+
+    /// Extract active `/query` from the current paragraph up to the caret.
+    pub fn current_slash_query(&self) -> Option<String> {
+        let sel = self.state.selection();
+        if !sel.empty() {
+            return None;
+        }
+        let rpos = self.state.doc().resolve(sel.head()).ok()?;
+        if rpos.parent().ty().name() != "paragraph" {
+            return None;
+        }
+        let text = rpos.parent().text_content();
+        let byte_head = u16_offset_to_byte(&text, rpos.parent_offset);
+        text[..byte_head]
+            .strip_prefix('/')
+            .filter(|q| q.len() < 48 && !q.contains(' '))
+            .map(str::to_lowercase)
+    }
+
+    /// Delete the leading `/query` inside the current paragraph before applying a slash block command.
+    pub fn delete_slash_prefix(&mut self) -> bool {
+        let sel = self.state.selection();
+        if !sel.empty() {
+            return false;
+        }
+        let Ok(rpos) = self.state.doc().resolve(sel.head()) else {
+            return false;
+        };
+        if rpos.parent().ty().name() != "paragraph" {
+            return false;
+        }
+        let start = rpos.start(rpos.depth);
+        let head = sel.head();
+        if head <= start {
+            return false;
+        }
+        let mut tr = self.state.tr();
+        let _ = tr.delete(start, head);
+        self.apply(tr)
+    }
+
+    /// Move caret by one word left or right inside the current textblock (or step across blocks).
+    pub fn word_move(&mut self, forward: bool, extend: bool) -> bool {
+        self.cancel_preedit();
+        let sel = self.state.selection();
+        let head = sel.head();
+        let anchor = sel.anchor();
+        let Ok(rpos) = self.state.doc().resolve(head) else {
+            return false;
+        };
+        if !rpos.parent().is_textblock() {
+            return self.move_horizontal(forward, extend);
+        }
+        let block_start = rpos.start(rpos.depth);
+        let text = rpos.parent().text_content();
+        let byte_pos = u16_offset_to_byte(&text, rpos.parent_offset);
+        let next_byte = if forward {
+            if byte_pos >= text.len() {
+                return self.move_horizontal(true, extend);
+            }
+            let mut cur = byte_pos;
+            while cur < text.len() {
+                let ch = text[cur..].chars().next().unwrap();
+                if !ch.is_whitespace() {
+                    break;
+                }
+                cur += ch.len_utf8();
+            }
+            if cur < text.len() {
+                let cls = crate::editing::char_class(text[cur..].chars().next().unwrap());
+                while cur < text.len() {
+                    let ch = text[cur..].chars().next().unwrap();
+                    if crate::editing::char_class(ch) != cls {
+                        break;
+                    }
+                    cur += ch.len_utf8();
+                }
+            }
+            cur
+        } else {
+            if byte_pos == 0 {
+                return self.move_horizontal(false, extend);
+            }
+            let mut cur = byte_pos;
+            while cur > 0 {
+                let (prev, ch) = text[..cur].char_indices().next_back().unwrap();
+                if !ch.is_whitespace() {
+                    break;
+                }
+                cur = prev;
+            }
+            if cur > 0 {
+                let (_, ch0) = text[..cur].char_indices().next_back().unwrap();
+                let cls = crate::editing::char_class(ch0);
+                while cur > 0 {
+                    let (prev, ch) = text[..cur].char_indices().next_back().unwrap();
+                    if crate::editing::char_class(ch) != cls {
+                        break;
+                    }
+                    cur = prev;
+                }
+            }
+            cur
+        };
+        let target = block_start + utf16_len(&text[..next_byte]);
+        if extend {
+            self.set_text_selection(anchor, target)
+        } else {
+            self.set_text_selection(target, target)
+        }
+    }
+
+    /// Delete one word backward or forward (for Ctrl+Backspace / Ctrl+Delete).
+    pub fn delete_word(&mut self, forward: bool) -> bool {
+        if !self.state.selection().empty() {
+            return self.delete_selection();
+        }
+        let from = self.state.selection().head();
+        self.word_move(forward, true);
+        if self.state.selection().empty() || self.state.selection().head() == from {
+            return self.handle_key(if forward { "Delete" } else { "Backspace" });
+        }
+        self.delete_selection()
+    }
+
+    /// Select the word surrounding `pos` (for double-click).
+    pub fn select_word_at(&mut self, pos: usize) -> bool {
+        let Ok(rpos) = self.state.doc().resolve(pos) else {
+            return false;
+        };
+        if !rpos.parent().is_textblock() {
+            return false;
+        }
+        let block_start = rpos.start(rpos.depth);
+        let text = rpos.parent().text_content();
+        if text.is_empty() {
+            return self.set_text_selection(block_start, block_start);
+        }
+        let byte_idx = u16_offset_to_byte(&text, rpos.parent_offset).min(text.len());
+        let probe = if byte_idx == text.len() {
+            text.char_indices().next_back().map_or(0, |(i, _)| i)
+        } else {
+            byte_idx
+        };
+        let Some((at, ch)) = text
+            .char_indices()
+            .find(|(i, c)| *i <= probe && probe < i + c.len_utf8())
+        else {
+            return false;
+        };
+        let cls = crate::editing::char_class(ch);
+        let mut start = at;
+        while start > 0 {
+            let (prev, c) = text[..start].char_indices().next_back().unwrap();
+            if crate::editing::char_class(c) != cls {
+                break;
+            }
+            start = prev;
+        }
+        let mut end = at + ch.len_utf8();
+        while end < text.len() {
+            let c = text[end..].chars().next().unwrap();
+            if crate::editing::char_class(c) != cls {
+                break;
+            }
+            end += c.len_utf8();
+        }
+        self.set_text_selection(
+            block_start + utf16_len(&text[..start]),
+            block_start + utf16_len(&text[..end]),
+        )
+    }
+
+    /// Select the entire textblock surrounding `pos` (for triple-click).
+    pub fn select_block_at(&mut self, pos: usize) -> bool {
+        let Ok(rpos) = self.state.doc().resolve(pos) else {
+            return false;
+        };
+        if !rpos.parent().is_textblock() {
+            return false;
+        }
+        self.set_text_selection(rpos.start(rpos.depth), rpos.end(rpos.depth))
+    }
+
+    /// Select the first occurrence of `needle` inside the document (used by search jump).
+    pub fn select_text_match(&mut self, needle: &str, occurrence: usize) -> bool {
+        if needle.is_empty() {
+            return false;
+        }
+        let doc = self.state.doc().clone();
+        let mut seen = 0usize;
+        let mut found: Option<(usize, usize)> = None;
+        fn scan(
+            node: &Node,
+            base: usize,
+            needle: &str,
+            occurrence: usize,
+            seen: &mut usize,
+            found: &mut Option<(usize, usize)>,
+        ) {
+            if found.is_some() {
+                return;
+            }
+            if node.is_textblock() {
+                let text = node.text_content();
+                let mut offset = 0usize;
+                while let Some(rel) = text[offset..].find(needle) {
+                    let b_start = offset + rel;
+                    let b_end = b_start + needle.len();
+                    if *seen == occurrence {
+                        *found = Some((
+                            base + utf16_len(&text[..b_start]),
+                            base + utf16_len(&text[..b_end]),
+                        ));
+                        return;
+                    }
+                    *seen += 1;
+                    offset = b_start + needle.chars().next().map_or(1, char::len_utf8);
+                }
+                return;
+            }
+            let mut pos = base;
+            for i in 0..node.child_count() {
+                let child = node.child(i);
+                scan(child, pos + 1, needle, occurrence, seen, found);
+                if found.is_some() {
+                    return;
+                }
+                pos += child.node_size();
+            }
+        }
+        scan(&doc, 0, needle, occurrence, &mut seen, &mut found);
+        if let Some((from, to)) = found {
+            self.set_text_selection(from, to)
+        } else {
+            false
+        }
+    }
+
+    /// Get the language attribute of the `codeBlock` node at `node_pos`.
+    pub fn code_language_at(&self, node_pos: usize) -> Option<String> {
+        let node = self.state.doc().node_at(node_pos)?;
+        if node.ty().name() != "codeBlock" {
+            return None;
+        }
+        Some(
+            node.attrs()
+                .get("language")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        )
+    }
+
+    /// Return the current textblock's plain text and caret's UTF-16 offset within it (for IME).
+    pub fn active_textblock_snapshot(&self) -> Option<(usize, usize, String)> {
+        let sel = self.state.selection();
+        let rpos = self.state.doc().resolve(sel.head()).ok()?;
+        if !rpos.parent().is_textblock() {
+            return None;
+        }
+        let start = rpos.start(rpos.depth);
+        let end = rpos.end(rpos.depth);
+        Some((start, end, rpos.parent().text_content()))
+    }
+
+    /// Update a `codeBlock`'s language attribute at ProseMirror node position `node_pos`.
+    pub fn set_code_language(&mut self, node_pos: usize, language: &str) -> bool {
+        let Some(node) = self.state.doc().node_at(node_pos) else {
+            return false;
+        };
+        if node.ty().name() != "codeBlock" {
+            return false;
+        }
+        let value = if language.trim().is_empty() {
+            Value::Null
+        } else {
+            Value::String(language.trim().to_owned())
+        };
+        let mut tr = self.state.tr();
+        let _ = tr.set_node_attribute(node_pos, "language", value);
+        self.apply(tr)
+    }
+
+    /// Insert a fresh paragraph directly after the block at `node_pos` and focus it.
+    pub fn continue_after_block(&mut self, node_pos: usize) -> bool {
+        let Some(node) = self.state.doc().node_at(node_pos) else {
+            return false;
+        };
+        let after = node_pos + node.node_size();
+        let Some(para) = self
+            .state
+            .schema()
+            .node_type("paragraph")
+            .and_then(|ty| ty.create_and_fill(None, Fragment::empty(), vec![]))
+        else {
+            return false;
+        };
+        let mut tr = self.state.tr();
+        let _ = tr.insert(after, Fragment::from(para));
+        if let Ok(r) = tr.doc().resolve((after + 1).min(tr.doc().content().size())) {
+            tr.set_selection(Selection::near(&r, 1));
+        }
+        self.apply(tr)
+    }
+
+    /// Place the caret inside the first textblock of the block starting at `node_pos`.
+    pub fn focus_block(&mut self, node_pos: usize) -> bool {
+        let doc = self.state.doc();
+        let max = doc.content().size();
+        let mut probe = (node_pos + 1).min(max);
+        while probe <= max {
+            if let Ok(rp) = doc.resolve(probe)
+                && rp.parent().is_textblock()
+            {
+                return self.set_text_selection(probe, probe);
+            }
+            probe += 1;
+        }
+        false
+    }
+
+    /// Delete the top-level block at `node_pos`.
+    pub fn delete_block_at(&mut self, node_pos: usize) -> bool {
+        let Some(node) = self.state.doc().node_at(node_pos) else {
+            return false;
+        };
+        let end = node_pos + node.node_size();
+        let mut tr = self.state.tr();
+        let _ = tr.delete(node_pos, end);
+        if tr.doc().child_count() == 0
+            && let Some(para) = self
+                .state
+                .schema()
+                .node_type("paragraph")
+                .and_then(|ty| ty.create_and_fill(None, Fragment::empty(), vec![]))
+        {
+            let _ = tr.insert(0, Fragment::from(para));
+        }
+        let target = node_pos.min(tr.doc().content().size());
+        if let Ok(r) = tr.doc().resolve(target) {
+            tr.set_selection(Selection::near(&r, 1));
+        }
+        self.apply(tr)
+    }
+
+    /// Duplicate the top-level block at `node_pos` right below it.
+    pub fn duplicate_block_at(&mut self, node_pos: usize) -> bool {
+        let Some(node) = self.state.doc().node_at(node_pos) else {
+            return false;
+        };
+        let after = node_pos + node.node_size();
+        let mut tr = self.state.tr();
+        let _ = tr.insert(after, Fragment::from(node));
+        if let Ok(r) = tr.doc().resolve((after + 1).min(tr.doc().content().size())) {
+            tr.set_selection(Selection::near(&r, 1));
+        }
+        self.apply(tr)
+    }
+
+    /// Move top-level child `child_index` up or down by one slot.
+    pub fn move_top_block(&mut self, child_index: usize, up: bool) -> bool {
+        let doc = self.state.doc();
+        let count = doc.child_count();
+        if count < 2 || child_index >= count {
+            return false;
+        }
+        let target_index = if up {
+            if child_index == 0 {
+                return false;
+            }
+            child_index - 1
+        } else {
+            if child_index + 1 >= count {
+                return false;
+            }
+            child_index + 1
+        };
+        let mut children: Vec<Node> = (0..count).map(|i| doc.child(i).clone()).collect();
+        children.swap(child_index, target_index);
+        let mut new_pos = 0usize;
+        for node in children.iter().take(target_index) {
+            new_pos += node.node_size();
+        }
+        let mut tr = self.state.tr();
+        let _ = tr.replace_with(0, doc.content().size(), Fragment::from(children));
+        if let Ok(r) = tr
+            .doc()
+            .resolve((new_pos + 1).min(tr.doc().content().size()))
+        {
+            tr.set_selection(Selection::near(&r, 1));
+        }
+        self.apply(tr)
+    }
+
+    /// Move top-level block `from_index` to land right before slot `drop_before` (`0..=count`).
+    /// Used by left-margin `⋮⋮` drag-and-drop block reordering.
+    pub fn move_top_block_to(&mut self, from_index: usize, drop_before: usize) -> bool {
+        let doc = self.state.doc();
+        let count = doc.child_count();
+        if count < 2 || from_index >= count || drop_before > count {
+            return false;
+        }
+        // Dropping directly before itself or right after itself is a no-op
+        if drop_before == from_index || drop_before == from_index + 1 {
+            return false;
+        }
+        let mut children: Vec<Node> = (0..count).map(|i| doc.child(i).clone()).collect();
+        let moved = children.remove(from_index);
+        let insert_at = if drop_before > from_index {
+            drop_before - 1
+        } else {
+            drop_before
+        };
+        children.insert(insert_at, moved);
+        let mut new_pos = 0usize;
+        for node in children.iter().take(insert_at) {
+            new_pos += node.node_size();
+        }
+        let mut tr = self.state.tr();
+        let _ = tr.replace_with(0, doc.content().size(), Fragment::from(children));
+        if let Ok(r) = tr
+            .doc()
+            .resolve((new_pos + 1).min(tr.doc().content().size()))
+        {
+            tr.set_selection(Selection::near(&r, 1));
+        }
+        self.apply(tr)
+    }
+
+    /// Insert a new sibling unit directly after the draggable unit at `unit_pos`:
+    /// - After a `listItem`: inserts an empty `listItem` in the same list.
+    /// - After a `taskItem`: inserts an unchecked empty `taskItem` in the same task list.
+    /// - After any other top-level block: inserts an empty `paragraph` directly below it.
+    pub fn insert_after_unit(&mut self, unit_pos: usize) -> bool {
+        let Some(node) = self.state.doc().node_at(unit_pos) else {
+            return false;
+        };
+        let name = node.ty().name();
+        if name == "listItem" || name == "taskItem" {
+            let after = unit_pos + node.node_size();
+            let schema = self.state.schema();
+            let Some(para) = schema
+                .node_type("paragraph")
+                .and_then(|ty| ty.create_and_fill(None, Fragment::empty(), vec![]))
+            else {
+                return false;
+            };
+            let attrs = if name == "taskItem" {
+                let mut a = Attrs::new();
+                a.insert("checked".into(), Value::Bool(false));
+                Some(a)
+            } else {
+                None
+            };
+            let Some(item) = schema
+                .node_type(name)
+                .and_then(|ty| ty.create(attrs, Fragment::from(para), vec![]).ok())
+            else {
+                return false;
+            };
+            let mut tr = self.state.tr();
+            let _ = tr.insert(after, Fragment::from(item));
+            // `after + 2` lands inside the new item's opening paragraph.
+            let caret = (after + 2).min(tr.doc().content().size());
+            if let Ok(r) = tr.doc().resolve(caret) {
+                tr.set_selection(Selection::near(&r, 1));
+            }
+            return self.apply(tr);
+        }
+        self.continue_after_block(unit_pos)
+    }
+
+    /// Lift the current selection out of any enclosing list (`listItem` / `taskItem`),
+    /// used before converting a slash-inserted line into a heading, quote, code block, or table.
+    pub fn lift_out_of_list(&mut self) {
+        for _ in 0..4 {
+            let head = self.state.selection().head();
+            let Ok(rpos) = self.state.doc().resolve(head) else {
+                break;
+            };
+            let mut item_name: Option<&str> = None;
+            for depth in (1..=rpos.depth).rev() {
+                let n = rpos.node(depth).ty().name();
+                if n == "taskItem" || n == "listItem" {
+                    item_name = Some(n);
+                    break;
+                }
+            }
+            let Some(name) = item_name else {
+                break;
+            };
+            if !self.run_command("liftListItem", json!(name)) {
+                break;
+            }
+        }
+    }
+
+    /// Number of draggable visual units in the document (top-level non-list blocks +
+    /// each direct item of every top-level `bulletList`, `orderedList`, and `taskList`).
+    pub fn drag_unit_count(&self) -> usize {
+        let doc = self.state.doc();
+        let mut count = 0usize;
+        for i in 0..doc.child_count() {
+            let child = doc.child(i);
+            if matches!(child.ty().name(), "bulletList" | "orderedList" | "taskList") {
+                count += child.child_count();
+            } else {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Move draggable unit `from_unit` to land right before slot `drop_before` (`0..=drag_unit_count()`).
+    ///
+    /// Supports all multi-scenario Notion/NSH drag operations in one undoable transaction:
+    /// 1. Reorder top-level blocks (merging newly adjacent lists of the same kind).
+    /// 2. Reorder individual `listItem` / `taskItem` rows inside a list (carrying nested sub-lists).
+    /// 3. Move a list item into another list (auto-adapting `listItem` <-> `taskItem`).
+    /// 4. Drag a list item out into the document (preserving its list kind in a standalone list).
+    /// 5. Drop a top-level block between two items of a list (splitting the list cleanly at the drop line).
+    pub fn move_drag_unit_to(&mut self, from_unit: usize, drop_before: usize) -> bool {
+        let doc = self.state.doc();
+        let schema = self.state.schema().clone();
+        let mut units = flatten_drag_units(doc);
+        let total = units.len();
+        if total < 2 || from_unit >= total || drop_before > total {
+            return false;
+        }
+        if drop_before == from_unit || drop_before == from_unit + 1 {
+            return false;
+        }
+
+        let mut moved = units.remove(from_unit);
+        let insert_at = if drop_before > from_unit {
+            drop_before - 1
+        } else {
+            drop_before
+        };
+
+        // Scenario 3: If dragging a list item directly BETWEEN two items of a different list kind,
+        // seamlessly adapt `listItem` <-> `taskItem` so it joins that list instead of fragmenting it.
+        if let FlatUnit::ListItem {
+            list_type,
+            list_attrs,
+            item,
+        } = &mut moved
+            && insert_at > 0
+            && insert_at < units.len()
+            && let (
+                FlatUnit::ListItem {
+                    list_type: prev_lt,
+                    list_attrs: prev_attrs,
+                    ..
+                },
+                FlatUnit::ListItem {
+                    list_type: next_lt, ..
+                },
+            ) = (&units[insert_at - 1], &units[insert_at])
+            && prev_lt == next_lt
+            && prev_lt != list_type
+            && let Some(converted) = adapt_list_item(&schema, item, prev_lt)
+        {
+            *list_type = *prev_lt;
+            *list_attrs = prev_attrs.clone();
+            *item = converted;
+        }
+
+        units.insert(insert_at, moved);
+        let Some((repacked, moved_caret_pos)) = repack_drag_units(&schema, &units, insert_at)
+        else {
+            return false;
+        };
+
+        let mut tr = self.state.tr();
+        if tr
+            .replace_with(0, doc.content().size(), Fragment::from(repacked))
+            .is_err()
+        {
+            return false;
+        }
+        let target = moved_caret_pos.min(tr.doc().content().size());
+        if let Ok(r) = tr.doc().resolve(target) {
+            tr.set_selection(Selection::near(&r, 1));
+        }
+        self.apply(tr)
+    }
+
+    /// Concise single-line label for draggable unit `unit_index` (shown in the drag ghost pill).
+    pub fn drag_unit_preview(&self, unit_index: usize) -> String {
+        let doc = self.state.doc();
+        let mut cursor = 0usize;
+        for i in 0..doc.child_count() {
+            let child = doc.child(i);
+            let name = child.ty().name();
+            if matches!(name, "bulletList" | "orderedList" | "taskList") {
+                for j in 0..child.child_count() {
+                    if cursor == unit_index {
+                        return preview_label_for_node(child.child(j), Some(name));
+                    }
+                    cursor += 1;
+                }
+            } else {
+                if cursor == unit_index {
+                    return preview_label_for_node(child, None);
+                }
+                cursor += 1;
+            }
+        }
+        "内容块".into()
+    }
+
+    /// Concise single-line label for a top-level block (shown in the drag ghost pill).
+    pub fn top_block_preview(&self, child_index: usize) -> String {
+        let doc = self.state.doc();
+        if child_index >= doc.child_count() {
+            return "内容块".into();
+        }
+        preview_label_for_node(doc.child(child_index), None)
+    }
+
+    /// Insert a Markdown image node at the current selection.
+    pub fn insert_image(&mut self, src: &str, alt: &str) -> bool {
+        let Some(img_ty) = self.state.schema().node_type("image") else {
+            return false;
+        };
+        let mut attrs = Attrs::new();
+        attrs.insert("src".into(), Value::String(src.to_owned()));
+        attrs.insert("alt".into(), Value::String(alt.to_owned()));
+        let Ok(node) = img_ty.create(Some(attrs), Fragment::empty(), vec![]) else {
+            return false;
+        };
+        let mut tr = self.state.tr();
+        tr.replace_selection_with(node, true);
+        self.apply(tr)
+    }
+
+    /// Whether a mark (`"bold"`, `"italic"`, `"strike"`, `"code"`, `"highlight"`, `"link"`) is active.
+    pub fn is_mark_active(&self, mark_name: &str) -> bool {
+        let Some(ty) = self.state.schema().mark_type(mark_name) else {
+            return false;
+        };
+        let sel = self.state.selection();
+        if sel.empty() {
+            if let Some(stored) = self.state.stored_marks() {
+                return stored.iter().any(|m| m.ty().name() == ty.name());
+            }
+            if let Ok(rpos) = self.state.doc().resolve(sel.from()) {
+                return rpos.marks().iter().any(|m| m.ty().name() == ty.name());
+            }
+            return false;
+        }
+        self.state.doc().range_has_mark(sel.from(), sel.to(), &ty)
+    }
+
+    pub fn active_heading_level(&self) -> Option<u8> {
+        let rpos = self
+            .state
+            .doc()
+            .resolve(self.state.selection().head())
+            .ok()?;
+        for d in (1..=rpos.depth).rev() {
+            let n = rpos.node(d);
+            if n.ty().name() == "heading" {
+                return n
+                    .attrs()
+                    .get("level")
+                    .and_then(Value::as_u64)
+                    .map(|l| l as u8);
+            }
+        }
+        None
+    }
+
+    pub fn in_code_block(&self) -> bool {
+        self.state
+            .doc()
+            .resolve(self.state.selection().head())
+            .is_ok_and(|rpos| rpos.parent().ty().name() == "codeBlock")
+    }
+
+    pub fn in_table(&self) -> bool {
+        if self
+            .state
+            .selection()
+            .as_custom::<CellSelection>()
+            .is_some()
+        {
+            return true;
+        }
+        self.state
+            .doc()
+            .resolve(self.state.selection().head())
+            .ok()
+            .and_then(|rpos| cell_around(&rpos))
+            .is_some()
+    }
+
+    /// Document position of the enclosing `table` node, if the caret is inside one.
+    pub fn active_table_pos(&self) -> Option<usize> {
+        let rpos = self
+            .state
+            .doc()
+            .resolve(self.state.selection().head())
+            .ok()?;
+        for d in (1..=rpos.depth).rev() {
+            if table_role(rpos.node(d).ty()) == Some(TableRole::Table) {
+                return Some(rpos.before(d));
+            }
+        }
+        None
+    }
+
+    /// Top-level child index containing the current caret (used for Paragraph Focus Mode).
+    pub fn active_top_block_index(&self) -> usize {
+        self.state
+            .doc()
+            .resolve(self.state.selection().head())
+            .ok()
+            .filter(|rpos| rpos.depth >= 1)
+            .map_or(0, |rpos| rpos.index(0))
+    }
+
+    /// Headings list `(doc_pos, level, text)` for Outline & Command Palette.
+    pub fn headings(&self) -> Vec<(usize, u8, String)> {
+        let mut out = Vec::new();
+        let doc = self.state.doc();
+        let mut pos = 0usize;
+        for i in 0..doc.child_count() {
+            let child = doc.child(i);
+            if child.ty().name() == "heading" {
+                let level = child
+                    .attrs()
+                    .get("level")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1) as u8;
+                out.push((pos + 1, level, child.text_content()));
+            }
+            pos += child.node_size();
+        }
+        out
+    }
+
+    /// Active link href at current selection, if any.
+    pub fn active_link_href(&self) -> Option<String> {
+        let rpos = self
+            .state
+            .doc()
+            .resolve(self.state.selection().from())
+            .ok()?;
+        rpos.marks()
+            .into_iter()
+            .find(|m| m.ty().name() == "link")
+            .and_then(|m| m.attrs().get("href").cloned())
+            .and_then(|v| v.as_str().map(str::to_owned))
+    }
+
+    /// Character count across all text nodes (for footer statistics).
+    pub fn char_count(&self) -> usize {
+        self.state.doc().text_content().chars().count()
+    }
+
+    /// Whether the document is visually empty (single empty paragraph).
+    pub fn is_empty(&self) -> bool {
+        let doc = self.state.doc();
+        doc.child_count() == 1
+            && doc.child(0).ty().name() == "paragraph"
+            && doc.child(0).content().size() == 0
+    }
+}
+
+fn u16_offset_to_byte(text: &str, u16_offset: usize) -> usize {
+    let mut acc = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if acc >= u16_offset {
+            return idx;
+        }
+        acc += ch.len_utf16();
+    }
+    text.len()
+}
+
+#[derive(Clone)]
+enum FlatUnit {
+    Block(Node),
+    ListItem {
+        list_type: &'static str,
+        list_attrs: Attrs,
+        item: Node,
+    },
+}
+
+fn canonical_list_kind(name: &str) -> Option<&'static str> {
+    match name {
+        "bulletList" => Some("bulletList"),
+        "orderedList" => Some("orderedList"),
+        "taskList" => Some("taskList"),
+        _ => None,
+    }
+}
+
+fn flatten_drag_units(doc: &Node) -> Vec<FlatUnit> {
+    let mut out = Vec::new();
+    for i in 0..doc.child_count() {
+        let child = doc.child(i);
+        if let Some(lt) = canonical_list_kind(child.ty().name()) {
+            let list_attrs = child.attrs().clone();
+            for j in 0..child.child_count() {
+                out.push(FlatUnit::ListItem {
+                    list_type: lt,
+                    list_attrs: list_attrs.clone(),
+                    item: child.child(j).clone(),
+                });
+            }
+        } else {
+            out.push(FlatUnit::Block(child.clone()));
+        }
+    }
+    out
+}
+
+fn adapt_list_item(schema: &Schema, item: &Node, target_list_type: &str) -> Option<Node> {
+    let target_item_name = if target_list_type == "taskList" {
+        "taskItem"
+    } else {
+        "listItem"
+    };
+    if item.ty().name() == target_item_name {
+        return Some(item.clone());
+    }
+    let ty = schema.node_type(target_item_name)?;
+    let attrs = if target_item_name == "taskItem" {
+        let mut a = Attrs::new();
+        a.insert("checked".into(), Value::Bool(false));
+        Some(a)
+    } else {
+        None
+    };
+    ty.create(attrs, item.content().clone(), item.marks().to_vec())
+        .ok()
+}
+
+fn repack_drag_units(
+    schema: &Schema,
+    units: &[FlatUnit],
+    moved_unit_idx: usize,
+) -> Option<(Vec<Node>, usize)> {
+    let mut blocks: Vec<Node> = Vec::new();
+    let mut doc_pos = 0usize;
+    let mut moved_caret = 1usize;
+    let mut i = 0usize;
+    while i < units.len() {
+        match &units[i] {
+            FlatUnit::Block(node) => {
+                if i == moved_unit_idx {
+                    moved_caret = doc_pos + 1;
+                }
+                doc_pos += node.node_size();
+                blocks.push(node.clone());
+                i += 1;
+            }
+            FlatUnit::ListItem {
+                list_type,
+                list_attrs,
+                ..
+            } => {
+                let lt = *list_type;
+                let attrs = if list_attrs.is_empty() {
+                    None
+                } else {
+                    Some(list_attrs.clone())
+                };
+                let mut items: Vec<Node> = Vec::new();
+                let mut item_offset = 1usize; // +1 for opening the list container
+                while i < units.len() {
+                    let FlatUnit::ListItem {
+                        list_type: cur_lt,
+                        item,
+                        ..
+                    } = &units[i]
+                    else {
+                        break;
+                    };
+                    if *cur_lt != lt {
+                        break;
+                    }
+                    if i == moved_unit_idx {
+                        moved_caret = doc_pos + item_offset + 2;
+                    }
+                    item_offset += item.node_size();
+                    items.push(item.clone());
+                    i += 1;
+                }
+                let list_ty = schema.node_type(lt)?;
+                let list_node = list_ty.create(attrs, Fragment::from(items), vec![]).ok()?;
+                doc_pos += list_node.node_size();
+                blocks.push(list_node);
+            }
+        }
+    }
+    Some((blocks, moved_caret))
+}
+
+fn preview_label_for_node(node: &Node, list_kind: Option<&str>) -> String {
+    let text = node.text_content();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return match list_kind.unwrap_or_else(|| node.ty().name()) {
+            "heading" => "标题",
+            "table" => "表格",
+            "codeBlock" => "代码块",
+            "horizontalRule" => "分割线",
+            "blockquote" => "引用块",
+            "bulletList" => "无序列表项",
+            "orderedList" => "有序列表项",
+            "taskList" => "待办任务",
+            "image" => "图片",
+            _ => "空段落",
+        }
+        .into();
+    }
+    let mut out = String::new();
+    for (i, ch) in trimmed.chars().enumerate() {
+        if i >= 28 {
+            out.push('…');
+            break;
+        }
+        out.push(if ch == '\n' { ' ' } else { ch });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markdown_roundtrip_preserves_tables_tasks_code_and_headings() {
+        let src = "# MarkGo\n\n**bold** and `code`\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n- [x] done\n- [ ] todo\n\n```rust\nlet x = 1;\n```\n";
+        let mut engine = ProseEngine::from_markdown(src);
+        assert_eq!(engine.headings().len(), 1);
+        assert_eq!(engine.headings()[0].2, "MarkGo");
+        let md = engine.to_markdown();
+        assert!(md.contains("# MarkGo"));
+        assert!(md.contains("**bold**"));
+        assert!(md.contains("| A | B |"));
+        assert!(md.contains("let x = 1;"));
+    }
+
+    #[test]
+    fn input_rules_convert_heading_and_bold_and_undo() {
+        let mut engine = ProseEngine::from_markdown("");
+        assert!(engine.insert_text("#"));
+        assert!(engine.insert_text(" "));
+        assert_eq!(engine.active_heading_level(), Some(1));
+        assert!(engine.insert_text("Hello"));
+        assert!(engine.to_markdown().starts_with("# Hello"));
+        assert!(engine.undo());
+    }
+
+    #[test]
+    fn table_cell_tab_and_row_commands_work_in_prosemirror() {
+        let mut engine = ProseEngine::from_markdown("| H1 | H2 |\n| --- | --- |\n| C1 | C2 |\n");
+        let first_cell_pos = 4;
+        engine.set_text_selection(first_cell_pos, first_cell_pos);
+        assert!(engine.in_table());
+        assert!(engine.handle_key("Tab"));
+        assert!(engine.run_command("addRowAfter", Value::Null));
+        let md = engine.to_markdown();
+        assert!(md.contains("| H1 | H2 |"));
+        assert!(md.contains("| C1 | C2 |"));
+    }
+
+    #[test]
+    fn smart_wrap_and_url_paste_work() {
+        let mut engine = ProseEngine::from_markdown("hello world");
+        engine.set_text_selection(1, 6);
+        assert_eq!(engine.selected_text(), "hello");
+        assert!(engine.insert_text("*"));
+        assert!(engine.is_mark_active("italic"));
+        assert!(engine.paste_text("https://markgo.dev"));
+        assert!(engine.is_mark_active("link"));
+        assert!(engine.to_markdown().contains("https://markgo.dev"));
+    }
+
+    #[test]
+    fn backspace_and_delete_remove_graphemes_inside_textblocks_and_join_blocks() {
+        let mut engine = ProseEngine::from_markdown("你好👩‍💻ab");
+        // Put caret at end of paragraph
+        let end = engine.doc().child(0).content().size() + 1;
+        engine.set_text_selection(end, end);
+        assert!(engine.delete_backward());
+        assert_eq!(engine.doc().text_content(), "你好👩‍💻a");
+        assert!(engine.delete_backward());
+        assert_eq!(engine.doc().text_content(), "你好👩‍💻");
+        // Deletes the entire multi-codepoint emoji grapheme in one press!
+        assert!(engine.delete_backward());
+        assert_eq!(engine.doc().text_content(), "你好");
+        // Move to start and forward-delete one Chinese character
+        engine.set_text_selection(1, 1);
+        assert!(engine.delete_forward());
+        assert_eq!(engine.doc().text_content(), "好");
+    }
+
+    #[test]
+    fn right_arrow_at_end_exits_inline_code_mark() {
+        let mut engine = ProseEngine::from_markdown("`code`");
+        let end = engine.doc().child(0).content().size() + 1;
+        engine.set_text_selection(end, end);
+        assert!(engine.is_mark_active("code"));
+        assert!(engine.move_horizontal(true, false));
+        assert!(!engine.is_mark_active("code"));
+        assert!(engine.insert_text(" plain"));
+        assert!(engine.to_markdown().contains("`code` plain"));
+    }
+
+    #[test]
+    fn move_top_block_to_reorders_blocks_and_undoes_cleanly() {
+        let mut engine = ProseEngine::from_markdown("111\n\n222\n\n333\n");
+        assert_eq!(engine.top_block_preview(0), "111");
+        assert!(engine.move_top_block_to(0, 2));
+        assert_eq!(engine.doc().child(0).text_content(), "222");
+        assert_eq!(engine.doc().child(1).text_content(), "111");
+        assert_eq!(engine.doc().child(2).text_content(), "333");
+        assert!(engine.undo());
+        assert_eq!(engine.doc().child(0).text_content(), "111");
+    }
+
+    #[test]
+    fn copy_and_paste_preserve_full_markdown_formatting_and_crlf() {
+        let src = "# 主标题\r\n\r\n包含**加粗**、*斜体*、`行内代码` 与 [链接](https://markgo.dev)。\r\n\r\n- [x] 已完成\r\n- [ ] 待办\r\n\r\n| 列A | 列B |\r\n| --- | --- |\r\n| 一 | 二 |\r\n\r\n```rust\r\nlet x = 1;\r\n```\r\n";
+        let mut src_doc = ProseEngine::from_markdown(src);
+        src_doc.select_all();
+        let copied = src_doc.selected_markdown();
+        assert!(copied.contains("# 主标题"), "copied={copied:?}");
+        assert!(copied.contains("**加粗**"), "copied={copied:?}");
+        assert!(copied.contains("| 列A | 列B |"), "copied={copied:?}");
+        assert!(copied.contains("```rust"), "copied={copied:?}");
+
+        // Paste into a brand-new empty document
+        let mut dst = ProseEngine::from_markdown("");
+        assert!(dst.paste_text(&copied));
+        let out = dst.to_markdown();
+        assert!(out.contains("# 主标题"), "out={out:?}");
+        assert!(out.contains("**加粗**"), "out={out:?}");
+        assert!(out.contains("`行内代码`"), "out={out:?}");
+        assert!(out.contains("[链接](https://markgo.dev)"), "out={out:?}");
+        assert!(out.contains("- [x] 已完成"), "out={out:?}");
+        assert!(out.contains("| 列A | 列B |"), "out={out:?}");
+        assert!(out.contains("```rust"), "out={out:?}");
+
+        // Also test pasting raw Windows CRLF Markdown directly into an empty document
+        let mut dst_crlf = ProseEngine::from_markdown("");
+        assert!(dst_crlf.paste_text(src));
+        assert_eq!(dst_crlf.headings().len(), 1);
+        assert!(dst_crlf.to_markdown().contains("**加粗**"));
+
+        // Partial inline selection copy -> paste into another paragraph preserves marks
+        let mut partial = ProseEngine::from_markdown("前缀 **重要** 后缀");
+        partial.set_text_selection(4, 6); // "重要"
+        let inline_copied = partial.selected_markdown();
+        assert_eq!(inline_copied, "**重要**");
+        let mut target = ProseEngine::from_markdown("你好");
+        let end = target.doc().child(0).content().size() + 1;
+        target.set_text_selection(end, end);
+        assert!(target.insert_text(" "));
+        assert!(target.paste_text(&inline_copied));
+        let merged = target.to_markdown();
+        assert!(merged.contains("你好 **重要**"), "merged={merged:?}");
+    }
+
+    #[test]
+    fn move_drag_unit_handles_lists_cross_lists_and_splits() {
+        // Units: 0="Intro", 1="- A", 2="- B", 3="- C", 4="- [x] T1", 5="- [ ] T2"
+        let src = "Intro\n\n- A\n- B\n- C\n\n- [x] T1\n- [ ] T2\n";
+        let mut engine = ProseEngine::from_markdown(src);
+        assert_eq!(engine.drag_unit_count(), 6);
+        assert_eq!(engine.drag_unit_preview(1), "A");
+        assert_eq!(engine.drag_unit_preview(4), "T1");
+
+        // Scenario 2: Reorder individual bullet item `- C` (unit 3) before `- A` (unit 1)
+        assert!(engine.move_drag_unit_to(3, 1));
+        assert_eq!(engine.drag_unit_preview(1), "C");
+        assert_eq!(engine.drag_unit_preview(2), "A");
+        assert_eq!(engine.drag_unit_preview(3), "B");
+        assert!(engine.undo());
+        assert_eq!(engine.drag_unit_preview(1), "A");
+
+        // Scenario 3: Drag bullet `- B` (unit 2) directly between task items T1 (4) and T2 (5)
+        // -> adapts seamlessly into an unchecked taskItem inside the taskList!
+        assert!(engine.move_drag_unit_to(2, 5));
+        let md_cross = engine.to_markdown();
+        assert!(
+            md_cross.contains("- [x] T1\n- [ ] B\n- [ ] T2"),
+            "cross-list adapt failed: {md_cross:?}"
+        );
+        assert!(engine.undo());
+
+        // Scenario 4: Drag bullet `- B` (unit 2) out to very top (before "Intro", unit 0)
+        assert!(engine.move_drag_unit_to(2, 0));
+        let md_out = engine.to_markdown();
+        assert!(md_out.starts_with("- B\n\nIntro"), "md_out={md_out:?}");
+        assert!(engine.undo());
+
+        // Scenario 5: Drag paragraph "Intro" (unit 0) between `- A` (1) and `- B` (2) -> splits list!
+        assert!(engine.move_drag_unit_to(0, 2));
+        let md_split = engine.to_markdown();
+        assert!(
+            md_split.contains("- A\n\nIntro\n\n- B"),
+            "split failed: {md_split:?}"
+        );
+        assert!(engine.undo());
+        assert!(engine.to_markdown().starts_with("Intro"));
+    }
+}

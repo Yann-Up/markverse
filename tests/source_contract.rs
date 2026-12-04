@@ -316,6 +316,93 @@ fn invalid_post_edit_selection_does_not_partially_apply_a_transaction() {
 }
 
 #[test]
+fn bare_quote_marker_waits_for_space_or_quote_context() {
+    use markgo::markdown::Block;
+    let quote_lines = |source: &str| {
+        markgo::projection::Projection::new(&markgo::document::Document::new(source))
+            .lines()
+            .iter()
+            .map(|l| matches!(l.block, Block::Quote { .. }))
+            .collect::<Vec<_>>()
+    };
+    // An isolated bare marker stays literal while typed, like `#` waiting
+    // for its space; a trailing space or an adjacent quote converts it.
+    assert_eq!(quote_lines(">"), [false]);
+    assert_eq!(quote_lines("普通\n>"), [false, false]);
+    assert_eq!(quote_lines("> "), [true]);
+    assert_eq!(quote_lines("> 引用"), [true]);
+    assert_eq!(quote_lines("> 一\n>\n> 二"), [true, true, true]);
+    assert_eq!(quote_lines("> 一\n>"), [true, true]);
+}
+
+#[test]
+fn math_spans_hide_delimiters_and_currency_stays_literal() {
+    use markgo::markdown::Syntax;
+    let math = |source: &str| {
+        Syntax::parse(source)
+            .inlines
+            .into_iter()
+            .filter(|i| i.style.math)
+            .map(|i| source[i.body].to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(math("面积 $x^2$ 计算"), vec!["x^2"]);
+    assert_eq!(
+        math("$$\n\\int_0^1 x\\,dx\n$$"),
+        vec!["\n\\int_0^1 x\\,dx\n"]
+    );
+    assert!(math("价格 $5 and $6 美元").is_empty());
+    let doc = markgo::document::Document::new("面积 $x^2$ 计算");
+    let view = markgo::projection::Projection::new(&doc);
+    assert_eq!(view.text(), "面积 x^2 计算");
+}
+
+#[test]
+fn bare_urls_link_and_cjk_prose_ends_them() {
+    use markgo::markdown::Syntax;
+    let link = |source: &str| {
+        Syntax::parse(source)
+            .inlines
+            .into_iter()
+            .filter(|i| i.style.link.is_some())
+            .map(|i| (source[i.body].to_owned(), i.style.link.unwrap()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        link("访问 https://example.com。下一句"),
+        vec![(
+            "https://example.com".to_owned(),
+            "https://example.com".to_owned()
+        )]
+    );
+    assert_eq!(
+        link("见 www.example.com，详情"),
+        vec![(
+            "www.example.com".to_owned(),
+            "http://www.example.com".to_owned()
+        )]
+    );
+    assert_eq!(
+        link("链接 <https://example.com/a(b)>。"),
+        vec![(
+            "https://example.com/a(b)".to_owned(),
+            "https://example.com/a(b)".to_owned()
+        )]
+    );
+    assert_eq!(
+        link("https://example.com/path(带括号)"),
+        vec![(
+            "https://example.com/path".to_owned(),
+            "https://example.com/path".to_owned()
+        )]
+    );
+    // Marked-up links stay the parser's own; URLs in code stay literal.
+    assert_eq!(link("[文本](https://example.com)普通").len(), 1);
+    assert!(link("`代码 https://example.com`").is_empty());
+    assert!(link("```\nhttps://example.com\n```").is_empty());
+}
+
+#[test]
 fn typing_into_empty_headings_keeps_both_marker_boundaries() {
     for (source, expected) in [
         ("# ", "# 字"),

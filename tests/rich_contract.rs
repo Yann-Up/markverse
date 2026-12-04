@@ -54,6 +54,163 @@ fn rich_ranges_preserve_source_and_unicode_mappings() {
     assert_eq!(e.document.source(), source);
 }
 #[test]
+fn table_row_column_align_operations_are_single_undoable_transactions() {
+    use markgo::markdown::Align;
+    let source = "| 名称 | 数量 |\n|:-----|-----:|\n| 苹果 | 3 |\n| 梨 | 10 |\n";
+    let mut e = Editor::new(source);
+    let table = e.table_at(5).unwrap();
+
+    e.table_insert_row(table, Some(0)).unwrap();
+    assert_eq!(
+        e.document.source(),
+        "| 名称 | 数量 |\n|:-----|-----:|\n| 苹果 | 3 |\n| | |\n| 梨 | 10 |\n"
+    );
+    e.undo();
+    assert_eq!(e.document.source(), source);
+
+    e.table_delete_row(table, 1).unwrap();
+    assert_eq!(
+        e.document.source(),
+        "| 名称 | 数量 |\n|:-----|-----:|\n| 苹果 | 3 |\n"
+    );
+    e.undo();
+    assert_eq!(e.document.source(), source);
+
+    e.table_insert_column(table, 1).unwrap();
+    assert_eq!(
+        e.document.source(),
+        "| 名称 | | 数量 |\n|:-----| --- |-----:|\n| 苹果 | | 3 |\n| 梨 | | 10 |\n"
+    );
+    e.undo();
+    assert_eq!(e.document.source(), source);
+
+    e.table_delete_column(table, 0).unwrap();
+    assert_eq!(e.document.source(), "| 数量 |\n|-----:|\n| 3 |\n| 10 |\n");
+    e.undo();
+    assert_eq!(e.document.source(), source);
+
+    e.table_align(table, 0, Align::Center).unwrap();
+    assert_eq!(
+        e.document.source(),
+        "| 名称 | 数量 |\n| :-----: |-----:|\n| 苹果 | 3 |\n| 梨 | 10 |\n"
+    );
+    e.undo();
+    assert_eq!(e.document.source(), source);
+    assert!(!e.document.can_undo());
+}
+
+#[test]
+fn table_operations_preserve_crlf_and_eof_without_newline() {
+    let source = "| a |\n| - |\n| 1 |";
+    let mut e = Editor::new(source);
+    let table = e.table_at(2).unwrap();
+    e.table_insert_row(table, Some(0)).unwrap();
+    assert_eq!(e.document.source(), "| a |\n| - |\n| 1 |\n| |");
+    e.undo();
+    assert_eq!(e.document.source(), source);
+
+    let source = "| a |\r\n| - |\r\n| 1 |\r\n";
+    let mut e = Editor::new(source);
+    let table = e.table_at(2).unwrap();
+    e.table_insert_row(table, None).unwrap();
+    assert_eq!(e.document.source(), "| a |\r\n| - |\r\n| |\r\n| 1 |\r\n");
+}
+
+#[test]
+fn enter_in_table_adds_a_row_below_without_splitting() {
+    let mut e = Editor::new("| a | b |\n| - | - |\n| 1 | 2 |");
+    let at = e.text().find('1').unwrap();
+    e.select(Selection::caret(at)).unwrap();
+    e.enter().unwrap();
+    assert_eq!(
+        e.document.source(),
+        "| a | b |\n| - | - |\n| 1 | 2 |\n| | |"
+    );
+    e.undo();
+    assert_eq!(e.document.source(), "| a | b |\n| - | - |\n| 1 | 2 |");
+    assert!(!e.document.can_undo());
+}
+
+#[test]
+fn backspace_at_quote_and_nested_item_start_peels_one_level() {
+    for (source, caret, expected) in [
+        ("> 引用", 0, "引用"),
+        ("> > 嵌套", 0, "> 嵌套"),
+        ("- 一\n  - 二", "一\n".len(), "- 一\n- 二"),
+        ("- 一\n    - 二", "一\n".len(), "- 一\n  - 二"),
+    ] {
+        let mut e = Editor::new(source);
+        e.select(Selection::caret(caret)).unwrap();
+        e.delete(false);
+        assert_eq!(e.document.source(), expected, "source: {source:?}");
+        e.undo();
+        assert_eq!(e.document.source(), source, "undo: {source:?}");
+        assert!(!e.document.can_undo());
+    }
+}
+
+#[test]
+fn backspace_at_code_body_start_consumes_the_fence_pair() {
+    // Deleting the newline above a code block crosses its opening fence, so
+    // the pair repair consumes both fences and the body becomes plain text,
+    // as heading prefixes are consumed by the same rule.
+    let mut e = Editor::new("上文\n```rust\nlet x = 1;\n```");
+    let at = e.text().find("let").unwrap();
+    e.select(Selection::caret(at)).unwrap();
+    e.delete(false);
+    assert_eq!(e.document.source(), "上文let x = 1;\n");
+    e.undo();
+    assert_eq!(e.document.source(), "上文\n```rust\nlet x = 1;\n```");
+    assert!(!e.document.can_undo());
+}
+
+#[test]
+fn word_moves_edges_and_deletes_whole_runs() {
+    use markgo::editing::word_edge;
+    assert_eq!(word_edge("hello world", 0, true), 6);
+    assert_eq!(word_edge("hello world", 11, false), 6);
+    assert_eq!(word_edge("中文 test", 0, true), "中文 ".len());
+    assert_eq!(
+        word_edge("中文 test", "中文 test".len(), false),
+        "中文 ".len()
+    );
+    assert_eq!(word_edge("hello 世界", 0, true), "hello ".len());
+
+    let mut e = Editor::new("hello world");
+    e.select(Selection::caret(11)).unwrap();
+    e.delete_word(false);
+    assert_eq!(e.document.source(), "hello ");
+    e.undo();
+    assert_eq!(e.document.source(), "hello world");
+    let mut e = Editor::new("你好 世界");
+    e.select(Selection::caret(0)).unwrap();
+    e.delete_word(true);
+    assert_eq!(e.document.source(), "世界");
+}
+
+#[test]
+fn backspace_at_list_item_start_strips_the_hidden_marker_once() {
+    for (source, caret, expected) in [
+        ("- 项", 0, "项"),
+        ("* 项", 0, "项"),
+        ("+ 项", 0, "项"),
+        ("1. 项", 0, "项"),
+        ("12) 项", 0, "项"),
+        ("- [ ] 任务", 0, "任务"),
+        ("- [x] 任务", 0, "任务"),
+        ("一\n- 项", "一\n".len(), "一\n项"),
+    ] {
+        let mut e = Editor::new(source);
+        e.select(Selection::caret(caret)).unwrap();
+        e.delete(false);
+        assert_eq!(e.document.source(), expected, "source: {source:?}");
+        e.undo();
+        assert_eq!(e.document.source(), source, "undo: {source:?}");
+        assert!(!e.document.can_undo());
+    }
+}
+
+#[test]
 fn inline_cross_boundary_edits_repair_pairs_and_undo_once() {
     for (source, start, end, expected) in [
         ("a **bold** z", 0, 4, "!ld z"),
@@ -357,4 +514,47 @@ fn block_conversion_and_indentation_preserve_crlf_and_selection_endpoints() {
     e.select(Selection::caret(0)).unwrap();
     e.enter().unwrap();
     assert_eq!(e.document.source(), "> ");
+}
+
+#[test]
+fn table_tab_navigates_cells_and_appends_row_at_end() {
+    let mut e = Editor::new("| A | B |\n| --- | --- |\n| 1 | 2 |\n");
+    assert!(e.table_select_cell(0, None, 0));
+    let selected = |e: &Editor| {
+        let r = e.document.selection().range();
+        e.document.source()[r].to_owned()
+    };
+    assert_eq!(selected(&e), "A");
+    assert!(e.table_tab(false));
+    assert_eq!(selected(&e), "B");
+    assert!(e.table_tab(false));
+    assert_eq!(selected(&e), "1");
+    assert!(e.table_tab(false));
+    assert_eq!(selected(&e), "2");
+    // Tab on the final cell inserts a fresh body row and focuses its first cell.
+    assert!(e.table_tab(false));
+    assert_eq!(e.projection().syntax.tables[0].rows.len(), 2);
+    // Shift+Tab steps backward cleanly.
+    assert!(e.table_tab(true));
+    assert_eq!(selected(&e), "2");
+}
+
+#[test]
+fn themed_html_export_renders_toc_tables_and_sanitizes_links() {
+    let src = "# 主标题\n\n## 表格章节\n\n| 列1 | 列2 |\n| :--- | ---: |\n| 左 | 右 |\n\n[危险](javascript:alert(1))\n";
+    let html = markgo::export::to_html("演示.md", src, markgo::export::ExportTheme::default());
+    assert!(html.contains("<title>演示</title>"));
+    assert!(html.contains("class=\"toc\""));
+    assert!(html.contains("<table>"));
+    assert!(html.contains("text-align:right"));
+    assert!(!html.contains("javascript:alert"));
+    assert!(html.contains("--paper: #fdfcfa"));
+}
+
+#[test]
+fn standalone_image_ast_extracts_alt_and_url() {
+    let syntax = markgo::markdown::Syntax::parse("![架构图](assets/diagram.png)\n");
+    assert_eq!(syntax.images.len(), 1);
+    assert_eq!(syntax.images[0].alt, "架构图");
+    assert_eq!(syntax.images[0].url, "assets/diagram.png");
 }

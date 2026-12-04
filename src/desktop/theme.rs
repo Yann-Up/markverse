@@ -1,7 +1,254 @@
 use gpui_kit::{
+    App, Hsla, SharedString, Window,
     component::{Theme, ThemeMode},
-    *,
+    px, rgb, transparent_black,
 };
+use std::sync::OnceLock;
+
+/// Cached, deduplicated list of horizontal font families installed on this machine.
+/// Filtering out Windows `@...` vertical CJK variants keeps the picker clean.
+pub fn installed_fonts(cx: &App) -> &'static [String] {
+    static FONTS: OnceLock<Vec<String>> = OnceLock::new();
+    FONTS.get_or_init(|| {
+        let mut names: Vec<String> = cx
+            .text_system()
+            .all_font_names()
+            .into_iter()
+            .filter(|n| !n.is_empty() && !n.starts_with('@'))
+            .collect();
+        names.sort_by_key(|a| a.to_lowercase());
+        names.dedup();
+        names
+    })
+}
+
+pub fn is_font_installed(name: &str, cx: &App) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    installed_fonts(cx).iter().any(|n| n == name)
+}
+
+fn first_installed_font(candidates: &[&str], fallback: &str, cx: &App) -> SharedString {
+    let installed = installed_fonts(cx);
+    for &candidate in candidates {
+        if installed.iter().any(|n| n == candidate) {
+            return SharedString::from(candidate.to_owned());
+        }
+    }
+    SharedString::from(fallback.to_owned())
+}
+
+pub fn default_ui_font(cx: &App) -> SharedString {
+    if cfg!(target_os = "windows") {
+        first_installed_font(
+            &["Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI"],
+            ".SystemUIFont",
+            cx,
+        )
+    } else {
+        ".SystemUIFont".into()
+    }
+}
+
+pub fn default_mono_font(cx: &App) -> SharedString {
+    if cfg!(target_os = "macos") {
+        first_installed_font(
+            &[
+                "SF Mono",
+                "JetBrains Mono",
+                "Menlo",
+                "Monaco",
+                "Courier New",
+            ],
+            ".SystemUIFont",
+            cx,
+        )
+    } else if cfg!(target_os = "windows") {
+        first_installed_font(
+            &[
+                "Cascadia Mono",
+                "Cascadia Code",
+                "JetBrains Mono",
+                "Fira Code",
+                "Consolas",
+                "Courier New",
+            ],
+            ".SystemUIFont",
+            cx,
+        )
+    } else {
+        first_installed_font(
+            &[
+                "JetBrains Mono",
+                "Fira Code",
+                "Noto Sans Mono",
+                "DejaVu Sans Mono",
+                "Liberation Mono",
+                "Ubuntu Mono",
+            ],
+            ".SystemUIFont",
+            cx,
+        )
+    }
+}
+
+pub fn default_serif_font(cx: &App) -> SharedString {
+    let fallback = default_ui_font(cx);
+    if cfg!(target_os = "macos") {
+        first_installed_font(
+            &["Songti SC", "STSong", "New York", "Georgia"],
+            fallback.as_ref(),
+            cx,
+        )
+    } else if cfg!(target_os = "windows") {
+        first_installed_font(
+            &[
+                "Source Han Serif SC",
+                "Noto Serif CJK SC",
+                "STZhongsong",
+                "STSong",
+                "FangSong",
+                "Georgia",
+                "SimSun",
+            ],
+            fallback.as_ref(),
+            cx,
+        )
+    } else {
+        first_installed_font(
+            &[
+                "Noto Serif CJK SC",
+                "Source Han Serif SC",
+                "Noto Serif",
+                "DejaVu Serif",
+            ],
+            fallback.as_ref(),
+            cx,
+        )
+    }
+}
+
+pub fn resolve_ui_font(preferred: &str, cx: &App) -> SharedString {
+    if is_font_installed(preferred, cx) {
+        SharedString::from(preferred.to_owned())
+    } else {
+        default_ui_font(cx)
+    }
+}
+
+pub fn resolve_code_font(preferred: &str, cx: &App) -> SharedString {
+    if is_font_installed(preferred, cx) {
+        SharedString::from(preferred.to_owned())
+    } else {
+        default_mono_font(cx)
+    }
+}
+
+pub fn resolve_prose_font(
+    preset: crate::preferences::ProseFont,
+    explicit: &str,
+    code_preferred: &str,
+    cx: &App,
+) -> SharedString {
+    if is_font_installed(explicit, cx) {
+        return SharedString::from(explicit.to_owned());
+    }
+    match preset {
+        crate::preferences::ProseFont::System => default_ui_font(cx),
+        crate::preferences::ProseFont::Serif => default_serif_font(cx),
+        crate::preferences::ProseFont::Mono => resolve_code_font(code_preferred, cx),
+    }
+}
+
+/// Popular UI fonts available on this machine (international Latin + CJK).
+pub fn curated_ui_fonts(cx: &App) -> Vec<&'static str> {
+    const CANDIDATES: &[&str] = &[
+        "Microsoft YaHei UI",
+        "Segoe UI Variable",
+        "Segoe UI",
+        "PingFang SC",
+        "Inter",
+        "MiSans",
+        "HarmonyOS Sans SC",
+        "Source Han Sans SC",
+        "Noto Sans CJK SC",
+        "Noto Sans",
+        "Yu Gothic UI",
+        "Malgun Gothic",
+        "Helvetica Neue",
+        "Arial",
+    ];
+    let installed = installed_fonts(cx);
+    CANDIDATES
+        .iter()
+        .copied()
+        .filter(|name| installed.iter().any(|n| n == name))
+        .collect()
+}
+
+/// Popular reading & writing fonts available on this machine (sans + editorial serif + CJK).
+pub fn curated_prose_fonts(cx: &App) -> Vec<&'static str> {
+    const CANDIDATES: &[&str] = &[
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "DengXian",
+        "PingFang SC",
+        "Segoe UI Variable",
+        "Segoe UI",
+        "Inter",
+        "Source Han Sans SC",
+        "Noto Sans CJK SC",
+        "Source Han Serif SC",
+        "Noto Serif CJK SC",
+        "Songti SC",
+        "STZhongsong",
+        "STSong",
+        "FangSong",
+        "KaiTi",
+        "Georgia",
+        "Palatino Linotype",
+        "Yu Mincho",
+        "Yu Gothic",
+        "Malgun Gothic",
+        "SimSun",
+    ];
+    let installed = installed_fonts(cx);
+    CANDIDATES
+        .iter()
+        .copied()
+        .filter(|name| installed.iter().any(|n| n == name))
+        .collect()
+}
+
+/// Popular coding / monospace fonts available on this machine.
+pub fn curated_code_fonts(cx: &App) -> Vec<&'static str> {
+    const CANDIDATES: &[&str] = &[
+        "Cascadia Mono",
+        "Cascadia Code",
+        "JetBrains Mono",
+        "Fira Code",
+        "Source Code Pro",
+        "SF Mono",
+        "Menlo",
+        "Monaco",
+        "Consolas",
+        "Sarasa Mono SC",
+        "Maple Mono",
+        "Iosevka",
+        "Hack",
+        "Noto Sans Mono",
+        "DejaVu Sans Mono",
+        "Ubuntu Mono",
+        "Courier New",
+    ];
+    let installed = installed_fonts(cx);
+    CANDIDATES
+        .iter()
+        .copied()
+        .filter(|name| installed.iter().any(|n| n == name))
+        .collect()
+}
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -17,6 +264,7 @@ pub struct Palette {
     pub accent: u32,
     pub dark: bool,
 }
+
 macro_rules! palette {
     ($id:literal,$name:literal,$paper:literal,$rail:literal,$hover:literal,$pressed:literal,$edge:literal,$ink:literal,$muted:literal,$accent:literal,$dark:literal) => {
         Palette {
@@ -34,77 +282,317 @@ macro_rules! palette {
         }
     };
 }
-pub const PALETTES: [Palette; 12] = [
-    palette!(
-        "paper", "素纸", 0xffffff, 0xf7f8fa, 0xeef0f3, 0xe2e5eb, 0xe7e9ee, 0x252932, 0x5d6571,
-        0x414b5a, false
-    ),
-    palette!(
-        "warm", "暖纸", 0xfbf8f2, 0xf3eee5, 0xeee8dd, 0xe4dccd, 0xe5ddcf, 0x38342e, 0x675e52,
-        0x77603f, false
-    ),
-    palette!(
-        "sakura", "樱花", 0xfff8fa, 0xf7edf1, 0xf0e1e7, 0xe8d3dc, 0xead8e0, 0x42343c, 0x715460,
-        0x965471, false
-    ),
-    palette!(
-        "sage",
-        "鼠尾草",
-        0xf7faf6,
-        0xedf2eb,
-        0xe3ecdf,
-        0xd4e0d0,
-        0xdce6d8,
-        0x303c32,
-        0x536553,
-        0x526e50,
-        false
-    ),
-    palette!(
-        "mist", "晨雾", 0xf6f9fc, 0xedf2f7, 0xe1eaf3, 0xd1deeb, 0xd9e3ee, 0x2d3948, 0x536274,
-        0x506e91, false
-    ),
-    palette!(
-        "lavender",
-        "薰衣草",
-        0xfaf8fd,
-        0xf1edf7,
-        0xe9e2f2,
-        0xdcd2e9,
-        0xe4ddee,
-        0x3c3547,
-        0x665771,
-        0x79628e,
-        false
-    ),
-    palette!(
-        "sand", "沙丘", 0xfaf7ef, 0xf1edde, 0xe9e2ce, 0xded3b6, 0xe4dcc7, 0x3e392b, 0x625a42,
-        0x796638, false
-    ),
-    palette!(
-        "pearl", "珍珠", 0xf6f7f7, 0xedefef, 0xe3e6e6, 0xd5dada, 0xdce1e1, 0x323b3c, 0x556163,
-        0x536e70, false
-    ),
-    palette!(
-        "graphite", "石墨", 0x191b20, 0x15171b, 0x252830, 0x303540, 0x343943, 0xe9ecf1, 0xa6adba,
-        0xbcc6d7, true
-    ),
-    palette!(
-        "ink", "夜墨", 0x18212c, 0x141b25, 0x253345, 0x304258, 0x35465b, 0xe4ecf5, 0xa4b5ca,
-        0xa8c3e6, true
-    ),
-    palette!(
-        "pine", "松林", 0x1b2521, 0x161f1b, 0x2a3830, 0x35483d, 0x394b40, 0xe4eee6, 0xa7baab,
-        0xafcbb1, true
-    ),
-    palette!(
-        "plum", "暮紫", 0x26202b, 0x201a25, 0x362c3e, 0x45384f, 0x4a3c54, 0xeee6f2, 0xbeabc8,
-        0xcdb2da, true
-    ),
+
+#[derive(Clone, Copy)]
+pub struct ThemeFamily {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub name_en: &'static str,
+    pub light: Palette,
+    pub dark: Palette,
+}
+
+impl ThemeFamily {
+    pub const fn resolve(self, dark: bool) -> Palette {
+        if dark { self.dark } else { self.light }
+    }
+}
+
+/// Eight curated editorial theme families — each hand-crafted as a paired
+/// Light + Dark twin tailored for long-form Markdown reading and writing.
+///
+/// Design invariants inspired by calm modern workspaces:
+/// - Light editions keep the reading canvas ultra-clean and crisp (`#ffffff`..`#fffdf7`),
+///   confining subtle hue tints to the sidebar (`rail`) and interactive surfaces.
+/// - Dark editions pair a low-fatigue charcoal canvas with a slightly *elevated* sidebar
+///   (`rail` lighter than `paper`), soft off-white ink (never harsh pure white), and
+///   luminous pastel accents.
+pub const THEME_FAMILIES: [ThemeFamily; 8] = [
+    // 1. 素白 (Paper — Signature default: pure crisp paper + ink charcoal)
+    ThemeFamily {
+        id: "paper",
+        name: "素白",
+        name_en: "Paper",
+        light: palette!(
+            "paper", "素白", 0xffffff, 0xf7f7f8, 0xededf0, 0xe2e2e7, 0xe4e4e7, 0x18181b, 0x676770,
+            0x27272a, false
+        ),
+        dark: palette!(
+            "paper", "素白", 0x151619, 0x1b1c20, 0x26282e, 0x31343c, 0x30323a, 0xdcdce0, 0x9799a3,
+            0xd4d4dc, true
+        ),
+    },
+    // 2. 暖陶 (Warm — Warm bookroom paper & terracotta editorial accent)
+    ThemeFamily {
+        id: "warm",
+        name: "暖陶",
+        name_en: "Warm",
+        light: palette!(
+            "warm", "暖陶", 0xfffdf8, 0xf4ede3, 0xeae0d2, 0xdfd1be, 0xe2d5c3, 0x332b23, 0x6f5e4e,
+            0x9e5328, false
+        ),
+        dark: palette!(
+            "warm", "暖陶", 0x211f1c, 0x2a2723, 0x36312b, 0x423b34, 0x433c34, 0xd8d0c4, 0xa39686,
+            0xd89268, true
+        ),
+    },
+    // 3. 晨雾 (Mist — Cool airy slate-blue for crisp focused reading)
+    ThemeFamily {
+        id: "mist",
+        name: "晨雾",
+        name_en: "Mist",
+        light: palette!(
+            "mist", "晨雾", 0xfcfdff, 0xeef3f9, 0xe2eaf5, 0xd4e0ef, 0xd7e1ee, 0x202b3a, 0x556478,
+            0x2b62ad, false
+        ),
+        dark: palette!(
+            "mist", "晨雾", 0x181e28, 0x1f2633, 0x2a3344, 0x354054, 0x344054, 0xcfd8e6, 0x93a1b5,
+            0x7fb0ee, true
+        ),
+    },
+    // 4. 青松 (Sage — Restful low-saturation botanical green for long sessions)
+    ThemeFamily {
+        id: "sage",
+        name: "青松",
+        name_en: "Sage",
+        light: palette!(
+            "sage", "青松", 0xfcfefc, 0xedf4f0, 0xe1ece6, 0xd2e2d9, 0xd5e2db, 0x23302b, 0x53665e,
+            0x2f6f5c, false
+        ),
+        dark: palette!(
+            "sage", "青松", 0x1a221f, 0x212b27, 0x2b3833, 0x364640, 0x35453f, 0xccd8d3, 0x94a69f,
+            0x86bda9, true
+        ),
+    },
+    // 5. 石墨 (Graphite — Calm neutral cool gray, zero hue distraction)
+    ThemeFamily {
+        id: "graphite",
+        name: "石墨",
+        name_en: "Graphite",
+        light: palette!(
+            "graphite", "石墨", 0xfdfdfe, 0xeff1f5, 0xe3e6ec, 0xd6dbe3, 0xd8dde6, 0x272b33,
+            0x5d6470, 0x454f5e, false
+        ),
+        dark: palette!(
+            "graphite", "石墨", 0x1d1f24, 0x24272d, 0x2f333b, 0x3a3f49, 0x3a3f4a, 0xcfd3db,
+            0x969ca8, 0xaeb7c8, true
+        ),
+    },
+    // 6. 樱雾 (Sakura — Soft dusty rose-blush, restrained and refined)
+    ThemeFamily {
+        id: "sakura",
+        name: "樱雾",
+        name_en: "Sakura",
+        light: palette!(
+            "sakura", "樱雾", 0xfffcfd, 0xf7edf2, 0xefe0e8, 0xe5d0db, 0xe6d4de, 0x3b2d35, 0x735968,
+            0xa8456c, false
+        ),
+        dark: palette!(
+            "sakura", "樱雾", 0x251e23, 0x2f262d, 0x3d313a, 0x4a3b46, 0x493b45, 0xdfd0d8, 0xab94a2,
+            0xe0a0b8, true
+        ),
+    },
+    // 7. 暮紫 (Lavender — Subtle editorial violet-indigo)
+    ThemeFamily {
+        id: "lavender",
+        name: "暮紫",
+        name_en: "Lavender",
+        light: palette!(
+            "lavender", "暮紫", 0xfdfcff, 0xf2eff9, 0xe7e1f4, 0xdad2ec, 0xddd6ee, 0x2f293d,
+            0x625778, 0x674fb3, false
+        ),
+        dark: palette!(
+            "lavender", "暮紫", 0x1f1c28, 0x272332, 0x332e42, 0x403952, 0x3f3950, 0xd8d2e6,
+            0x9f95b5, 0xaf9eeb, true
+        ),
+    },
+    // 8. 琥珀 (Amber — Gentle sunlit parchment gold, warm & eye-friendly)
+    ThemeFamily {
+        id: "amber",
+        name: "琥珀",
+        name_en: "Amber",
+        light: palette!(
+            "amber", "琥珀", 0xfffdf7, 0xf6eedc, 0xede2c9, 0xe2d3b2, 0xe3d6b9, 0x383020, 0x6e5f44,
+            0x8c5918, false
+        ),
+        dark: palette!(
+            "amber", "琥珀", 0x232019, 0x2c281f, 0x393326, 0x463e2e, 0x453e2e, 0xdcd2be, 0xa89b82,
+            0xd9ae58, true
+        ),
+    },
 ];
 
+pub fn family_index(id: &str) -> usize {
+    THEME_FAMILIES.iter().position(|f| f.id == id).unwrap_or(0)
+}
+
+pub fn resolve_palette(family: usize, dark: bool) -> Palette {
+    THEME_FAMILIES
+        .get(family)
+        .copied()
+        .unwrap_or(THEME_FAMILIES[0])
+        .resolve(dark)
+}
+
+/// Linear sRGB channel blend between two `0xRRGGBB` colors (`t` in `0.0..=1.0`).
+#[inline]
+pub fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix_ch = |shift: u32| -> u32 {
+        let ca = ((a >> shift) & 0xff) as f32;
+        let cb = ((b >> shift) & 0xff) as f32;
+        (ca + (cb - ca) * t).round().clamp(0.0, 255.0) as u32
+    };
+    (mix_ch(16) << 16) | (mix_ch(8) << 8) | mix_ch(0)
+}
+
 impl Palette {
+    /// Elevated surface color for popovers, menus, tooltips, floating TOC cards,
+    /// and bubble toolbars. Light themes lift to crisp white; dark themes lift
+    /// one clear step above `rail` so floating layers sit cleanly above both
+    /// the reading canvas and the sidebar.
+    pub fn elevated(self) -> u32 {
+        if self.dark {
+            mix_rgb(self.rail, self.hover, 0.55)
+        } else {
+            mix_rgb(self.paper, 0xffffff, 0.85)
+        }
+    }
+
+    /// Complete stepped sub-palette for any elevated floating surface so buttons,
+    /// hover states, pressed states, and hairline borders inside popovers never
+    /// flatten into the surface background.
+    pub fn floating(self) -> Palette {
+        let surface = self.elevated();
+        if self.dark {
+            Palette {
+                paper: surface,
+                rail: self.rail,
+                hover: mix_rgb(surface, self.ink, 0.085),
+                pressed: mix_rgb(surface, self.ink, 0.15),
+                edge: mix_rgb(self.edge, self.ink, 0.08),
+                ..self
+            }
+        } else {
+            Palette {
+                paper: surface,
+                hover: mix_rgb(surface, self.ink, 0.055),
+                pressed: mix_rgb(surface, self.ink, 0.105),
+                edge: mix_rgb(self.edge, self.ink, 0.04),
+                ..self
+            }
+        }
+    }
+
+    /// Legible foreground ink painted on top of solid `accent` fills (primary buttons,
+    /// checked checkboxes, badges).
+    pub fn on_accent(self) -> u32 {
+        if self.dark { self.paper } else { 0xffffff }
+    }
+
+    pub fn accent_hover(self) -> u32 {
+        if self.dark {
+            mix_rgb(self.accent, 0xffffff, 0.14)
+        } else {
+            mix_rgb(self.accent, self.ink, 0.15)
+        }
+    }
+
+    pub fn accent_pressed(self) -> u32 {
+        if self.dark {
+            mix_rgb(self.accent, 0xffffff, 0.24)
+        } else {
+            mix_rgb(self.accent, self.ink, 0.26)
+        }
+    }
+
+    pub fn accent_soft(self, alpha: f32) -> Hsla {
+        Hsla {
+            a: alpha,
+            ..rgb(self.accent).into()
+        }
+    }
+
+    /// Calibrated text selection tint (keeps ink, bold, links, and inline code legible).
+    pub fn selection_bg(self) -> Hsla {
+        self.accent_soft(if self.dark { 0.28 } else { 0.18 })
+    }
+
+    /// Calibrated inline code pill wash harmonized with each theme's paper hue.
+    pub fn code_bg(self, dimmed: bool) -> Hsla {
+        let base = if self.dark {
+            mix_rgb(self.paper, self.ink, 0.14)
+        } else {
+            mix_rgb(self.paper, self.ink, 0.065)
+        };
+        Hsla {
+            a: if dimmed { 0.35 } else { 0.92 },
+            ..rgb(base).into()
+        }
+    }
+
+    /// Calibrated `==highlight==` marker wash (warm sunlit paper on light; soft amber on dark).
+    pub fn highlight_bg(self, dimmed: bool) -> Hsla {
+        if self.dark {
+            Hsla {
+                h: 0.12,
+                s: 0.68,
+                l: 0.34,
+                a: if dimmed { 0.18 } else { 0.46 },
+            }
+        } else {
+            Hsla {
+                h: 0.135,
+                s: 0.88,
+                l: 0.85,
+                a: if dimmed { 0.22 } else { 0.66 },
+            }
+        }
+    }
+
+    // ── Harmonized semantic state colors (tuned for Light & Dark readability) ──
+    pub fn danger(self) -> u32 {
+        if self.dark { 0xf07575 } else { 0xc53939 }
+    }
+    pub fn danger_hover(self) -> u32 {
+        if self.dark {
+            mix_rgb(self.danger(), 0xffffff, 0.14)
+        } else {
+            mix_rgb(self.danger(), self.ink, 0.14)
+        }
+    }
+    pub fn danger_pressed(self) -> u32 {
+        if self.dark {
+            mix_rgb(self.danger(), 0xffffff, 0.24)
+        } else {
+            mix_rgb(self.danger(), self.ink, 0.24)
+        }
+    }
+    pub fn warning(self) -> u32 {
+        if self.dark { 0xe6ad5c } else { 0xb56b16 }
+    }
+    pub fn success(self) -> u32 {
+        if self.dark { 0x6bc494 } else { 0x267a52 }
+    }
+    pub fn info(self) -> u32 {
+        if self.dark { 0x76aef2 } else { 0x2b6cb0 }
+    }
+    pub fn important(self) -> u32 {
+        if self.dark { 0xb491ee } else { 0x6d47b0 }
+    }
+
     pub fn apply(self, window: Option<&mut Window>, cx: &mut App) {
+        self.apply_with_typography(window, 13., "", "", cx);
+    }
+
+    pub fn apply_with_typography(
+        self,
+        window: Option<&mut Window>,
+        ui_scale: f32,
+        ui_font_pref: &str,
+        code_font_pref: &str,
+        cx: &mut App,
+    ) {
         Theme::change(
             if self.dark {
                 ThemeMode::Dark
@@ -114,66 +602,311 @@ impl Palette {
             window,
             cx,
         );
-        #[cfg(target_os = "windows")]
-        let ui_font: SharedString = if cx
-            .text_system()
-            .all_font_names()
-            .iter()
-            .any(|name| name == "Microsoft YaHei UI")
-        {
-            "Microsoft YaHei UI".into()
-        } else {
-            "Segoe UI".into()
+        let ui_font = resolve_ui_font(ui_font_pref, cx);
+        let mono_font = resolve_code_font(code_font_pref, cx);
+        let floating = self.floating();
+        let on_accent = rgb(self.on_accent()).into();
+        let accent_hover: Hsla = rgb(self.accent_hover()).into();
+        let accent_pressed: Hsla = rgb(self.accent_pressed()).into();
+        let danger: Hsla = rgb(self.danger()).into();
+        let danger_hover: Hsla = rgb(self.danger_hover()).into();
+        let danger_pressed: Hsla = rgb(self.danger_pressed()).into();
+        let warning: Hsla = rgb(self.warning()).into();
+        let warning_hover: Hsla = rgb(mix_rgb(
+            self.warning(),
+            if self.dark { 0xffffff } else { self.ink },
+            0.14,
+        ))
+        .into();
+        let warning_active: Hsla = rgb(mix_rgb(
+            self.warning(),
+            if self.dark { 0xffffff } else { self.ink },
+            0.24,
+        ))
+        .into();
+        let success: Hsla = rgb(self.success()).into();
+        let success_hover: Hsla = rgb(mix_rgb(
+            self.success(),
+            if self.dark { 0xffffff } else { self.ink },
+            0.14,
+        ))
+        .into();
+        let success_active: Hsla = rgb(mix_rgb(
+            self.success(),
+            if self.dark { 0xffffff } else { self.ink },
+            0.24,
+        ))
+        .into();
+        let info: Hsla = rgb(self.info()).into();
+        let info_hover: Hsla = rgb(mix_rgb(
+            self.info(),
+            if self.dark { 0xffffff } else { self.ink },
+            0.14,
+        ))
+        .into();
+        let info_active: Hsla = rgb(mix_rgb(
+            self.info(),
+            if self.dark { 0xffffff } else { self.ink },
+            0.24,
+        ))
+        .into();
+        let scrollbar_thumb = Hsla {
+            a: if self.dark { 0.26 } else { 0.20 },
+            ..rgb(self.muted).into()
         };
+        let scrollbar_thumb_hover = Hsla {
+            a: if self.dark { 0.44 } else { 0.36 },
+            ..rgb(self.muted).into()
+        };
+
         Theme::update(cx, |t| {
-            t.font_size = px(13.);
-            #[cfg(target_os = "windows")]
-            {
-                t.font_family = ui_font;
-            }
+            t.font_size = px(ui_scale.clamp(12., 14.));
+            t.font_family = ui_font;
+            t.mono_font_family = mono_font;
+            t.mono_font_size = px((ui_scale - 0.5).clamp(11., 14.));
             t.radius = px(8.);
             t.radius_lg = px(16.);
             t.window_radius = px(0.);
             t.focus_ring = false;
             let c = &mut t.colors;
+
+            // Core surfaces & text
             c.background = rgb(self.paper).into();
             c.foreground = rgb(self.ink).into();
-            c.title_bar = rgb(self.rail).into();
-            c.title_bar_border = rgb(self.edge).into();
-            c.sidebar = rgb(self.rail).into();
-            c.sidebar_foreground = rgb(self.ink).into();
             c.border = rgb(self.edge).into();
-            c.input = rgb(self.paper).into();
+            c.input = rgb(self.edge).into();
+            c.window_border = rgb(self.edge).into();
             c.muted = rgb(self.rail).into();
             c.muted_foreground = rgb(self.muted).into();
             c.accent = rgb(self.hover).into();
             c.accent_foreground = rgb(self.ink).into();
+            c.caret = rgb(self.accent).into();
+            c.ring = rgb(self.accent).into();
+            c.selection = self.selection_bg();
+            c.drag_border = rgb(self.accent).into();
+            c.drop_target = self.accent_soft(if self.dark { 0.16 } else { 0.10 });
+            c.progress_bar = rgb(self.accent).into();
+            c.skeleton = rgb(self.hover).into();
+
+            // Chrome bars & sidebar
+            c.title_bar = rgb(self.rail).into();
+            c.title_bar_border = rgb(self.edge).into();
+            c.status_bar = rgb(self.paper).into();
+            c.status_bar_border = rgb(self.edge).into();
+            c.sidebar = rgb(self.rail).into();
+            c.sidebar_foreground = rgb(self.ink).into();
+            c.sidebar_border = rgb(self.edge).into();
+            c.sidebar_accent = rgb(self.hover).into();
+            c.sidebar_accent_foreground = rgb(self.ink).into();
+            c.sidebar_primary = rgb(self.accent).into();
+            c.sidebar_primary_foreground = on_accent;
+
+            // Floating surfaces & backdrop
+            c.popover = rgb(floating.paper).into();
+            c.popover_foreground = rgb(floating.ink).into();
+            c.overlay = Hsla {
+                a: if self.dark { 0.48 } else { 0.16 },
+                ..rgb(0x000000).into()
+            };
+
+            // Primary buttons
             c.primary = rgb(self.accent).into();
-            c.primary_foreground = rgb(if self.dark { self.rail } else { self.paper }).into();
-            c.primary_hover = rgb(self.muted).into();
-            c.primary_active = rgb(self.ink).into();
+            c.primary_foreground = on_accent;
+            c.primary_hover = accent_hover;
+            c.primary_active = accent_pressed;
             c.button_primary = c.primary;
-            c.button_primary_foreground = c.primary_foreground;
-            c.button_primary_hover = c.primary_hover;
-            c.button_primary_active = c.primary_active;
+            c.button_primary_foreground = on_accent;
+            c.button_primary_hover = accent_hover;
+            c.button_primary_active = accent_pressed;
+
+            // Standard & secondary buttons
             c.button = rgb(self.paper).into();
             c.button_foreground = rgb(self.ink).into();
             c.button_hover = rgb(self.hover).into();
             c.button_active = rgb(self.pressed).into();
-            c.secondary = rgb(self.hover).into();
+            c.secondary = rgb(self.rail).into();
             c.secondary_foreground = rgb(self.ink).into();
-            c.secondary_hover = rgb(self.pressed).into();
+            c.secondary_hover = rgb(self.hover).into();
             c.secondary_active = rgb(self.pressed).into();
-            c.popover = rgb(self.paper).into();
-            c.popover_foreground = rgb(self.ink).into();
-            c.list = rgb(self.paper).into();
-            c.list_hover = rgb(self.hover).into();
-            c.selection = Hsla {
-                a: 0.2,
-                ..rgb(self.accent).into()
-            };
-            c.caret = rgb(self.accent).into();
-            c.ring = rgb(self.accent).into();
+            c.button_secondary = c.secondary;
+            c.button_secondary_foreground = c.secondary_foreground;
+            c.button_secondary_hover = c.secondary_hover;
+            c.button_secondary_active = c.secondary_active;
+
+            // Semantic states & buttons
+            c.danger = danger;
+            c.danger_foreground = on_accent;
+            c.danger_hover = danger_hover;
+            c.danger_active = danger_pressed;
+            c.button_danger = danger;
+            c.button_danger_foreground = on_accent;
+            c.button_danger_hover = danger_hover;
+            c.button_danger_active = danger_pressed;
+
+            c.warning = warning;
+            c.warning_foreground = on_accent;
+            c.warning_hover = warning_hover;
+            c.warning_active = warning_active;
+            c.button_warning = warning;
+            c.button_warning_foreground = on_accent;
+            c.button_warning_hover = warning_hover;
+            c.button_warning_active = warning_active;
+
+            c.success = success;
+            c.success_foreground = on_accent;
+            c.success_hover = success_hover;
+            c.success_active = success_active;
+            c.button_success = success;
+            c.button_success_foreground = on_accent;
+            c.button_success_hover = success_hover;
+            c.button_success_active = success_active;
+
+            c.info = info;
+            c.info_foreground = on_accent;
+            c.info_hover = info_hover;
+            c.info_active = info_active;
+            c.button_info = info;
+            c.button_info_foreground = on_accent;
+            c.button_info_hover = info_hover;
+            c.button_info_active = info_active;
+
+            // Links
+            c.link = rgb(self.accent).into();
+            c.link_hover = accent_hover;
+            c.link_active = accent_pressed;
+
+            // Lists, tables, tabs & controls
+            c.list = rgb(floating.paper).into();
+            c.list_head = rgb(self.rail).into();
+            c.list_even = rgb(self.paper).into();
+            c.list_hover = rgb(floating.hover).into();
+            c.list_active = self.accent_soft(if self.dark { 0.20 } else { 0.12 });
+            c.list_active_border = rgb(self.accent).into();
+            c.list_highlight_foreground = rgb(self.accent).into();
+
+            c.table = rgb(self.paper).into();
+            c.table_even = rgb(self.paper).into();
+            c.table_head = rgb(self.rail).into();
+            c.table_head_foreground = rgb(self.ink).into();
+            c.table_hover = rgb(self.hover).into();
+            c.table_active = self.accent_soft(if self.dark { 0.18 } else { 0.10 });
+            c.table_active_border = rgb(self.accent).into();
+            c.table_row_border = rgb(self.edge).into();
+
+            c.tab = rgb(self.rail).into();
+            c.tab_bar = rgb(self.rail).into();
+            c.tab_bar_segmented = rgb(self.hover).into();
+            c.tab_active = rgb(self.paper).into();
+            c.tab_foreground = rgb(self.muted).into();
+            c.tab_active_foreground = rgb(self.ink).into();
+
+            c.scrollbar = transparent_black();
+            c.scrollbar_thumb = scrollbar_thumb;
+            c.scrollbar_thumb_hover = scrollbar_thumb_hover;
+
+            c.switch = rgb(self.edge).into();
+            c.switch_thumb = rgb(floating.paper).into();
+            c.slider_bar = rgb(self.accent).into();
+            c.slider_thumb = rgb(floating.paper).into();
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn relative_luminance(hex: u32) -> f64 {
+        let ch = |shift: u32| -> f64 {
+            let v = (((hex >> shift) & 0xff) as f64) / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0)
+    }
+
+    fn contrast_ratio(a: u32, b: u32) -> f64 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn all_paired_themes_satisfy_readability_and_elevation_invariants() {
+        for family in THEME_FAMILIES {
+            for p in [family.light, family.dark] {
+                let fp = p.floating();
+                let mode = if p.dark { "dark" } else { "light" };
+                let ink_paper = contrast_ratio(p.ink, p.paper);
+                let ink_rail = contrast_ratio(p.ink, p.rail);
+                let ink_float = contrast_ratio(fp.ink, fp.paper);
+                let muted_paper = contrast_ratio(p.muted, p.paper);
+                let muted_rail = contrast_ratio(p.muted, p.rail);
+                let accent_paper = contrast_ratio(p.accent, p.paper);
+                let on_accent = contrast_ratio(p.on_accent(), p.accent);
+
+                assert!(ink_paper >= 9.5, "{}.{mode} ink/paper={ink_paper:.2}", p.id);
+                assert!(ink_rail >= 8.5, "{}.{mode} ink/rail={ink_rail:.2}", p.id);
+                assert!(ink_float >= 8.0, "{}.{mode} ink/float={ink_float:.2}", p.id);
+                assert!(
+                    muted_paper >= 4.5,
+                    "{}.{mode} muted/paper={muted_paper:.2}",
+                    p.id
+                );
+                assert!(
+                    muted_rail >= 4.5,
+                    "{}.{mode} muted/rail={muted_rail:.2}",
+                    p.id
+                );
+                assert!(
+                    accent_paper >= 4.5,
+                    "{}.{mode} accent/paper={accent_paper:.2}",
+                    p.id
+                );
+                assert!(
+                    on_accent >= 4.5,
+                    "{}.{mode} on_accent/accent={on_accent:.2}",
+                    p.id
+                );
+
+                // DBX-inspired surface elevation:
+                // - Light: reading paper brighter than sidebar (`paper > rail`)
+                // - Dark: canvas < sidebar < floating surface (`paper < rail < floating`)
+                if p.dark {
+                    assert!(
+                        relative_luminance(p.rail) > relative_luminance(p.paper),
+                        "{}.dark sidebar must elevate above canvas",
+                        p.id
+                    );
+                    assert!(
+                        relative_luminance(fp.paper) > relative_luminance(p.rail),
+                        "{}.dark floating surface must elevate above sidebar",
+                        p.id
+                    );
+                } else {
+                    assert!(
+                        relative_luminance(p.paper) > relative_luminance(p.rail),
+                        "{}.light paper must stay brighter than sidebar",
+                        p.id
+                    );
+                }
+                assert_ne!(
+                    p.accent,
+                    p.accent_hover(),
+                    "{}.{mode} accent hover differs",
+                    p.id
+                );
+                assert_ne!(
+                    p.accent_hover(),
+                    p.accent_pressed(),
+                    "{}.{mode} accent press differs",
+                    p.id
+                );
+            }
+        }
     }
 }

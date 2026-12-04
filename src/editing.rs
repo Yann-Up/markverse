@@ -154,6 +154,7 @@ impl Editor {
                         style.italic |= s.italic;
                         style.strike |= s.strike;
                         style.code |= s.code;
+                        style.math |= s.math;
                         if s.link.is_some() {
                             style.link = s.link.clone();
                         }
@@ -539,32 +540,89 @@ impl Editor {
             head: next,
         });
     }
+    /// Word classes for selection and word-wise moves: CJK characters group
+    /// with their own run, so 双击选中整段中文而不是单个字。
+    pub fn word_move(&mut self, forward: bool, extend: bool) {
+        self.cancel_composition();
+        let selection = self.selection();
+        let text = self.committed_text().to_owned();
+        let next = word_edge(&text, selection.head, forward);
+        let _ = self.select(Selection {
+            anchor: if extend { selection.anchor } else { next },
+            head: next,
+        });
+    }
+    pub fn delete_word(&mut self, forward: bool) {
+        if self.cancel_composition() {
+            return;
+        }
+        if self.selection().range().is_empty() {
+            let text = self.committed_text().to_owned();
+            let edge = word_edge(&text, self.selection().head, forward);
+            let anchor = self.selection().anchor;
+            let _ = self.select(Selection {
+                anchor: if forward { anchor } else { edge },
+                head: if forward { edge } else { anchor },
+            });
+        }
+        let _ = self.insert("");
+    }
     pub fn delete(&mut self, forward: bool) {
         if self.cancel_composition() {
             return;
         }
         if !forward && !self.source_mode && self.selection().range().is_empty() {
             let caret = self.selection().head;
+            let source = self.document.source();
             if let Some(line) = self
                 .projection
                 .lines()
                 .iter()
-                .find(|line| line.heading > 0 && line.visible.start == caret)
+                .find(|line| {
+                    let structured = line.heading > 0
+                        || matches!(
+                            line.block,
+                            crate::markdown::Block::List { .. }
+                                | crate::markdown::Block::Quote { .. }
+                        );
+                    structured
+                        && line.visible.start == caret
+                        && line.content.start > line.source_start
+                })
                 .cloned()
             {
-                // Backspace at the start of a heading removes its hidden
-                // structure in one step, rather than trapping the caret there.
-                let source = self.document.source();
-                let body = source[line.content.clone()].to_owned();
+                // Backspace at the start of a structured block peels one level
+                // of hidden structure instead of trapping the caret: a nested
+                // item outdents, a nested quote drops one marker, and a
+                // top-level block becomes an ordinary paragraph.
+                let prefix = &source[line.source_start..line.content.start];
+                let remove = match &line.block {
+                    crate::markdown::Block::List { .. } if prefix.starts_with([' ', '\t']) => {
+                        if prefix.starts_with('\t') {
+                            1
+                        } else {
+                            prefix.chars().take_while(|ch| *ch == ' ').count().min(2)
+                        }
+                    }
+                    crate::markdown::Block::Quote { .. } if prefix.matches('>').count() > 1 => {
+                        let after = prefix.find('>').unwrap() + 1;
+                        after + usize::from(prefix[after..].starts_with(' '))
+                    }
+                    _ => prefix.len(),
+                };
+                let caret = line.source_start + prefix.len() - remove;
                 let _ = self.document.replace_and_select(
-                    line.source_start..line.source_end,
-                    &body,
-                    Selection::caret(line.source_start),
+                    line.source_start..line.source_start + remove,
+                    "",
+                    Selection::caret(caret),
                 );
                 self.reproject();
                 return;
             }
         }
+        // At the start of a code body, Backspace takes the generic path: it
+        // consumes the newline above and the fence becomes literal text, as
+        // in Typora. No special-casing is needed.
         if self.selection().range().is_empty() {
             self.horizontal(forward, true);
         }
@@ -655,6 +713,248 @@ impl Editor {
         self.reproject();
     }
 
+    /// The table containing source offset `at`, as an index into
+    /// `syntax.tables`. Table operations are ordinary source transactions.
+    pub fn table_at(&self, at: usize) -> Option<usize> {
+        self.projection
+            .syntax
+            .tables
+            .iter()
+            .position(|t| t.full.start <= at && at <= t.full.end)
+    }
+    /// The body row (`None` on the header or delimiter line) and column of
+    /// the table cell holding source offset `at`.
+    pub fn table_cell_at(&self, index: usize, at: usize) -> Option<(Option<usize>, usize)> {
+        let table = self.projection.syntax.tables.get(index)?;
+        let source = self.document.source();
+        let column = |line: &Range<usize>| {
+            let raw = &source[line.start..at.clamp(line.start, line.end)];
+            let leading = raw.trim_start_matches([' ', '\t']).starts_with('|');
+            let mut pipes: usize = 0;
+            let mut escape = false;
+            for ch in raw.chars() {
+                if escape {
+                    escape = false;
+                } else if ch == '\\' {
+                    escape = true;
+                } else if ch == '|' {
+                    pipes += 1;
+                }
+            }
+            pipes.saturating_sub(usize::from(leading))
+        };
+        if table.head.start <= at && at < table.head.end {
+            return Some((None, column(&table.head)));
+        }
+        if table.delimiter.start <= at && at < table.delimiter.end {
+            return Some((None, column(&table.delimiter)));
+        }
+        for (row, range) in table.rows.iter().enumerate() {
+            if range.start <= at && at <= range.end {
+                return Some((Some(row), column(range)));
+            }
+        }
+        None
+    }
+    /// Insert an empty body row after `after` (`None`: as the first body row).
+    pub fn table_insert_row(
+        &mut self,
+        index: usize,
+        after: Option<usize>,
+    ) -> Result<bool, EditError> {
+        self.cancel_composition();
+        let table = &self.projection.syntax.tables[index];
+        let source = self.document.source();
+        let reference = match after {
+            Some(row) => table.rows[row].clone(),
+            None => table.rows.first().unwrap_or(&table.head).clone(),
+        };
+        let raw = &source[reference.clone()];
+        let (body, ending) = split_ending(raw);
+        let (leading, cells, trailing) = split_row(body);
+        let empty: Vec<String> = cells.iter().map(|_| " ".to_owned()).collect();
+        let line = if ending.is_empty() {
+            format!("\n{}", join_row(&leading, &empty, &trailing))
+        } else {
+            format!("{}{ending}", join_row(&leading, &empty, &trailing))
+        };
+        let at = match after {
+            Some(row) => table.rows[row].end,
+            None => table.delimiter.end,
+        };
+        let result = self.document.replace(at..at, &line);
+        self.reproject();
+        result
+    }
+    pub fn table_delete_row(&mut self, index: usize, row: usize) -> Result<bool, EditError> {
+        self.cancel_composition();
+        let table = &self.projection.syntax.tables[index];
+        let Some(range) = table.rows.get(row).cloned() else {
+            return Ok(false);
+        };
+        let result = self.document.replace(range, "");
+        self.reproject();
+        result
+    }
+    /// Insert a column so it becomes index `at` (`at == columns` appends).
+    pub fn table_insert_column(&mut self, index: usize, at: usize) -> Result<bool, EditError> {
+        self.cancel_composition();
+        let table = self.projection.syntax.tables[index].clone();
+        let source = self.document.source().to_owned();
+        let mut lines = vec![(table.head.clone(), " ".to_owned())];
+        lines.push((table.delimiter.clone(), " --- ".to_owned()));
+        lines.extend(table.rows.iter().map(|r| (r.clone(), " ".to_owned())));
+        let replacement = splice_columns(&source, &lines, |cells, cell| {
+            cells.insert(at.min(cells.len()), cell);
+        });
+        let result = self.replace_table(&table.full, &replacement);
+        self.reproject();
+        result
+    }
+    pub fn table_delete_column(&mut self, index: usize, column: usize) -> Result<bool, EditError> {
+        self.cancel_composition();
+        let table = self.projection.syntax.tables[index].clone();
+        if table.alignments.len() <= 1 {
+            return Ok(false);
+        }
+        let source = self.document.source().to_owned();
+        let lines: Vec<_> = [(table.head.clone(), ())]
+            .into_iter()
+            .chain([(table.delimiter.clone(), ())])
+            .chain(table.rows.iter().map(|r| (r.clone(), ())))
+            .collect();
+        let replacement = splice_columns(&source, &lines, |cells, ()| {
+            if cells.len() > column {
+                cells.remove(column);
+            }
+        });
+        let result = self.replace_table(&table.full, &replacement);
+        self.reproject();
+        result
+    }
+    pub fn table_align(
+        &mut self,
+        index: usize,
+        column: usize,
+        align: crate::markdown::Align,
+    ) -> Result<bool, EditError> {
+        self.cancel_composition();
+        let table = self.projection.syntax.tables[index].clone();
+        if column >= table.alignments.len() {
+            return Ok(false);
+        }
+        let source = self.document.source().to_owned();
+        let raw = &source[table.delimiter.clone()];
+        let (body, ending) = split_ending(raw);
+        let (leading, mut cells, trailing) = split_row(body);
+        while cells.len() < table.alignments.len() {
+            cells.push(" --- ".to_owned());
+        }
+        let dashes = cells[column].matches('-').count().max(3);
+        let rule = match align {
+            crate::markdown::Align::Left => format!(":{}", "-".repeat(dashes)),
+            crate::markdown::Align::Right => format!("{}:", "-".repeat(dashes)),
+            crate::markdown::Align::Center => format!(":{}:", "-".repeat(dashes)),
+            crate::markdown::Align::None => "-".repeat(dashes),
+        };
+        cells[column] = format!(" {rule} ");
+        let line = format!("{}{ending}", join_row(&leading, &cells, &trailing));
+        let result = self.replace_table(&table.delimiter, &line);
+        self.reproject();
+        result
+    }
+    /// Replace a table part, keeping a caret inside it on a boundary.
+    fn replace_table(&mut self, range: &Range<usize>, text: &str) -> Result<bool, EditError> {
+        let selection = self.document.selection();
+        let map = |at: usize| {
+            if at <= range.start {
+                at
+            } else if at >= range.end {
+                at + text.len() - range.len()
+            } else {
+                let mut at = range.start + (at - range.start).min(text.len());
+                while at > range.start && !text.is_char_boundary(at - range.start) {
+                    at -= 1;
+                }
+                at
+            }
+        };
+        self.document.replace_and_select(
+            range.clone(),
+            text,
+            Selection {
+                anchor: map(selection.anchor),
+                head: map(selection.head),
+            },
+        )
+    }
+
+    /// Move selection to a specific cell of `table` (`row == None` is the header).
+    pub fn table_select_cell(&mut self, table: usize, row: Option<usize>, column: usize) -> bool {
+        let Some(t) = self.projection.syntax.tables.get(table).cloned() else {
+            return false;
+        };
+        let line_range = match row {
+            None => t.head,
+            Some(i) => match t.rows.get(i) {
+                Some(r) => r.clone(),
+                None => return false,
+            },
+        };
+        let line = &self.document.source()[line_range.clone()];
+        let cells = crate::markdown::table_cells(line);
+        let Some((cell_range, _)) = cells.get(column).or_else(|| cells.last()) else {
+            return false;
+        };
+        let abs = line_range.start + cell_range.start..line_range.start + cell_range.end;
+        let _ = self.document.select(Selection {
+            anchor: abs.start,
+            head: abs.end,
+        });
+        true
+    }
+    /// Typora-style `Tab` / `Shift+Tab` cell navigation inside a pipe table.
+    /// Pressing `Tab` on the very last cell inserts a new row below and focuses
+    /// its first cell.
+    pub fn table_tab(&mut self, reverse: bool) -> bool {
+        let head = self.document.selection().head;
+        let Some(table) = self.table_at(head) else {
+            return false;
+        };
+        let Some(t) = self.projection.syntax.tables.get(table).cloned() else {
+            return false;
+        };
+        let cols = t.alignments.len().max(1);
+        let (row, col) = self.table_cell_at(table, head).unwrap_or((None, 0));
+        if reverse {
+            if col > 0 {
+                return self.table_select_cell(table, row, col - 1);
+            }
+            match row {
+                None => return false,
+                Some(0) => return self.table_select_cell(table, None, cols - 1),
+                Some(r) => return self.table_select_cell(table, Some(r - 1), cols - 1),
+            }
+        }
+        if col + 1 < cols {
+            return self.table_select_cell(table, row, col + 1);
+        }
+        match row {
+            None => {
+                if t.rows.is_empty() {
+                    let _ = self.table_insert_row(table, None);
+                    self.table_select_cell(table, Some(0), 0)
+                } else {
+                    self.table_select_cell(table, Some(0), 0)
+                }
+            }
+            Some(r) if r + 1 < t.rows.len() => self.table_select_cell(table, Some(r + 1), 0),
+            Some(r) => {
+                let _ = self.table_insert_row(table, Some(r));
+                self.table_select_cell(table, Some(r + 1), 0)
+            }
+        }
+    }
     pub fn enter(&mut self) -> Result<bool, EditError> {
         self.cancel_composition();
         let source = self.document.source();
@@ -667,6 +967,26 @@ impl Editor {
             return self.insert(eol);
         }
         let head = self.document.selection().head;
+        // Enter inside a table never splits a row: it appends a row below and
+        // lands the caret in its first cell.
+        if !self.source_mode
+            && let Some(index) = self.table_at(head)
+            && let Some((row, _)) = self.table_cell_at(index, head)
+        {
+            self.table_insert_row(index, row)?;
+            let created = row.map_or(0, |row| row + 1);
+            let table = &self.projection.syntax.tables[index];
+            let start = table.rows[created].start;
+            let raw = &self.document.source()[start..];
+            // Land after the leading pipe and its padding space.
+            let caret = raw
+                .find('|')
+                .map(|i| start + i + 1 + usize::from(raw[i + 1..].starts_with(' ')))
+                .unwrap_or(start);
+            let _ = self.document.select(Selection::caret(caret));
+            self.reproject();
+            return Ok(true);
+        }
         let line = self
             .projection
             .lines()
@@ -776,4 +1096,137 @@ fn continuation(line: &str) -> Option<(String, &str)> {
             ("", body)
         };
     Some((format!("{indent}{marker}{task}"), body))
+}
+
+/// Word classes for selection and word-wise moves: CJK characters group with
+/// their own run, alphanumerics with theirs, so 双击选中整段中文而不是单个字。
+pub fn char_class(ch: char) -> u8 {
+    if ch.is_whitespace() {
+        0
+    } else if matches!(
+        ch,
+        '\u{3000}'..='\u{303F}'
+            | '\u{FF00}'..='\u{FFEF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{AC00}'..='\u{D7AF}'
+    ) {
+        1
+    } else if ch.is_alphanumeric() {
+        2
+    } else {
+        3
+    }
+}
+
+/// The caret position a word-wise move lands on: past the current run and
+/// any whitespace ahead, or before the run and whitespace behind.
+pub fn word_edge(text: &str, at: usize, forward: bool) -> usize {
+    let mut end = at;
+    if forward {
+        let class = text[end..].chars().next().map(char_class);
+        if let Some(class) = class {
+            while end < text.len() {
+                let ch = text[end..].chars().next().unwrap();
+                if char_class(ch) != class {
+                    break;
+                }
+                end += ch.len_utf8();
+            }
+        }
+        while end < text.len() {
+            let ch = text[end..].chars().next().unwrap();
+            if char_class(ch) != 0 {
+                break;
+            }
+            end += ch.len_utf8();
+        }
+        end
+    } else {
+        while end > 0 {
+            let (start, ch) = text[..end].char_indices().next_back().unwrap();
+            if char_class(ch) != 0 {
+                break;
+            }
+            end = start;
+        }
+        let class = text[..end].char_indices().next_back().map(|(_, ch)| ch);
+        if let Some(class) = class {
+            while end > 0 {
+                let (start, ch) = text[..end].char_indices().next_back().unwrap();
+                if char_class(ch) != char_class(class) {
+                    break;
+                }
+                end = start;
+            }
+        }
+        end
+    }
+}
+
+/// Split off a line's ending; a table at end of file may have none.
+fn split_ending(raw: &str) -> (&str, &str) {
+    if let Some(body) = raw.strip_suffix("\r\n") {
+        (body, "\r\n")
+    } else if let Some(body) = raw.strip_suffix('\n') {
+        (body, "\n")
+    } else {
+        (raw, "")
+    }
+}
+
+/// Split a pipe-table row into its leading pipe, raw cells (padding kept) and
+/// trailing pipe, so column operations rebuild it without changing the
+/// spelling of untouched cells. Escaped pipes stay inside their cell.
+fn split_row(line: &str) -> (String, Vec<String>, String) {
+    let (leading, rest) = match line.find('|') {
+        Some(i) if line[..i].trim().is_empty() => (&line[..=i], &line[i + 1..]),
+        _ => ("", line),
+    };
+    let trimmed = rest.trim_end();
+    let (rest, trailing) = if trimmed.ends_with('|') && !trimmed.ends_with("\\|") {
+        (&rest[..trimmed.len() - 1], "|")
+    } else {
+        (rest, "")
+    };
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    let mut escape = false;
+    for ch in rest.chars() {
+        if escape {
+            cell.push(ch);
+            escape = false;
+        } else if ch == '\\' {
+            cell.push(ch);
+            escape = true;
+        } else if ch == '|' {
+            cells.push(std::mem::take(&mut cell));
+        } else {
+            cell.push(ch);
+        }
+    }
+    cells.push(cell);
+    (leading.to_string(), cells, trailing.to_string())
+}
+
+fn join_row(leading: &str, cells: &[String], trailing: &str) -> String {
+    format!("{leading}{}{trailing}", cells.join("|"))
+}
+
+/// Rebuild a table line by line, running `splice` on each line's cells.
+fn splice_columns<T: Clone>(
+    source: &str,
+    lines: &[(Range<usize>, T)],
+    mut splice: impl FnMut(&mut Vec<String>, T),
+) -> String {
+    let mut replacement = String::new();
+    for (range, value) in lines {
+        let (body, ending) = split_ending(&source[range.clone()]);
+        let (leading, mut cells, trailing) = split_row(body);
+        splice(&mut cells, value.clone());
+        replacement.push_str(&join_row(&leading, &cells, &trailing));
+        replacement.push_str(ending);
+    }
+    replacement
 }

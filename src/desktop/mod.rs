@@ -1,20 +1,27 @@
 pub mod assets;
 mod controls;
+mod highlight;
 mod navigation;
+mod panels;
+pub(super) mod platform;
+mod prose_view;
 mod recovery;
+mod settings_view;
 pub mod theme;
+mod ui;
 mod views;
 mod workbench;
 pub mod writer;
 
 use gpui_kit::{component::TitleBar, *};
-use theme::PALETTES;
+use theme::THEME_FAMILIES;
 pub use workbench::Workbench;
 
 actions!(
     markgo,
     [
         NewDocument,
+        NewWindow,
         OpenDocument,
         OpenFolder,
         SaveDocument,
@@ -28,15 +35,30 @@ actions!(
         Dismiss,
         Quit,
         EditLink,
-        ToggleSource
+        ToggleSource,
+        ToggleToolbar,
+        CommandPalette,
+        ToggleParagraphFocus,
+        ToggleTypewriter,
+        ExportHtml
     ]
 );
 
-pub const SAMPLE: &str = "# 让想法，慢慢成为文字\n\n写作需要的，是一张安静的纸。\n\nMarkGo 把注意力留给内容，让文件、格式与工具各就其位。打开几份文档，思路可以随时切换，光标和修改也会留在原处。\n\n## 从一句话开始\n\n中文、English 和 emoji 🌱 可以写在同一段里。选中文字后设置格式，或者在空段落输入 /，继续你的思路。\n\n## 一点自己的颜色\n\n素纸、暖纸、樱花、鼠尾草，直到夜里的石墨。十二种克制的配色，为不同的写作时刻留一点余地。\n\n## 保留文字本来的样子\n\n每一份文档都是本地 Markdown 文件。修改可以撤销，保存不会默默覆盖外部变更。\n";
+pub const SAMPLE: &str = "# MarkGo — 一张安静而趁手的纸\n\n写作需要的，不是堆满按钮的控制台，而是一张安静、克制、随时响应思路的纸。选中任意文字即可浮现**快捷格式条**，在空行输入 `/` 即可插入块，按 `Ctrl+P` 打开全局命令面板。\n\n> [!TIP]\n> 选中任意文字后输入 `*`、`~`、`=` 或 `` ` `` 可一键包裹样式；粘贴网页链接到选中文字上会自动转为超链接。\n\n## 所见即所得，依然保留纯文本\n\n每一份文档都是标准本地 Markdown，支持**加粗**、_斜体_、~~删除线~~、`行内代码` 与嵌套块结构。点击下方任意表格单元格即可**原地直接编辑**，表格始终保持清晰网格，按 `Tab` 键在格间流转：\n\n| 能力 | 快捷方式 | 说明 |\n| --- | --- | --- |\n| 全局命令面板 | Ctrl+P | 切文档、跳大纲、换主题、导出 |\n| 段落聚焦模式 | F8 | 当前段落清晰，上下文柔和淡化 |\n| 打字机模式 | F9 | 光标始终停留在屏幕黄金中线 |\n| 主题化导出 | Ctrl+Shift+E | 导出带目录与配色的独立 HTML |\n\n---\n\n## 写作清单与结构块\n\n- [x] 纯 Rust + GPUI 原生渲染，零 WebView 与 Electron 负担\n- [x] 真正的 ProseMirror 文档树内核：表格原地编辑、行号代码卡片、Callout 与 8 套明暗双生主题\n- [ ] 在这里写下你的下一段想法\n\n> 好的写作工具应当退到文字背后——平时隐身，需要时触手可及。\n\n```rust\nfn write_calmly(thought: &str) -> String {\n    format!(\"# {thought}\\n\\n保留文字本来的样子。\")\n}\n```\n";
+
+pub fn sample_document() -> String {
+    if cfg!(target_os = "macos") {
+        SAMPLE
+            .replace("Ctrl+Shift+E", "⇧⌘E")
+            .replace("Ctrl+P", "⌘P")
+    } else {
+        SAMPLE.to_owned()
+    }
+}
 
 pub fn init(cx: &mut App) {
     gpui_kit::init(cx);
-    PALETTES[0].apply(None, cx);
+    THEME_FAMILIES[0].light.apply(None, cx);
     writer::bind(cx);
     for modifier in ["cmd", "ctrl"] {
         cx.bind_keys([
@@ -100,8 +122,18 @@ pub fn init(cx: &mut App) {
         ]);
     }
     cx.bind_keys([
+        KeyBinding::new("cmd-shift-n", NewWindow, Some("MarkGo")),
+        KeyBinding::new("ctrl-shift-n", NewWindow, Some("MarkGo")),
         KeyBinding::new("cmd-k", EditLink, Some("MarkGo")),
         KeyBinding::new("ctrl-k", EditLink, Some("MarkGo")),
+        KeyBinding::new("cmd-p", CommandPalette, Some("MarkGo")),
+        KeyBinding::new("ctrl-p", CommandPalette, Some("MarkGo")),
+        KeyBinding::new("cmd-shift-p", CommandPalette, Some("MarkGo")),
+        KeyBinding::new("ctrl-shift-p", CommandPalette, Some("MarkGo")),
+        KeyBinding::new("cmd-shift-e", ExportHtml, Some("MarkGo")),
+        KeyBinding::new("ctrl-shift-e", ExportHtml, Some("MarkGo")),
+        KeyBinding::new("f8", ToggleParagraphFocus, Some("MarkGo")),
+        KeyBinding::new("f9", ToggleTypewriter, Some("MarkGo")),
         KeyBinding::new("cmd-shift-m", ToggleSource, Some("MarkGo")),
         KeyBinding::new("ctrl-shift-m", ToggleSource, Some("MarkGo")),
         KeyBinding::new("cmd-q", Quit, Some("MarkGo")),
@@ -111,6 +143,75 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("escape", Dismiss, Some("MarkGo")),
     ]);
 }
+#[cfg(not(target_os = "windows"))]
+pub(super) fn dock_menu_items() -> Vec<MenuItem> {
+    vec![MenuItem::action("新建窗口", NewWindow)]
+}
+
+pub(super) fn normalize_recent_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    crate::storage::display_path(std::path::Path::new(trimmed))
+}
+
+pub(super) fn recent_path_key(raw: &str) -> String {
+    let clean = normalize_recent_path(raw);
+    if cfg!(target_os = "windows") {
+        clean.replace('/', "\\").to_ascii_lowercase()
+    } else {
+        clean
+    }
+}
+
+pub(super) fn dedup_recent_paths(entries: Vec<String>, limit: usize) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(entries.len().min(limit));
+    for raw in entries {
+        let clean = normalize_recent_path(&raw);
+        if clean.is_empty() {
+            continue;
+        }
+        let key = recent_path_key(&clean);
+        if seen.insert(key) {
+            out.push(clean);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn sync_os_jump_list(recent: &[String], cx: &App) {
+    #[cfg(target_os = "windows")]
+    {
+        let files: Vec<std::path::PathBuf> = dedup_recent_paths(recent.to_vec(), 10)
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .collect();
+        let tasks = vec![markgo_win_jumplist::JumpTask {
+            title: "新建窗口".into(),
+            description: "打开一个新的 MarkGo 窗口".into(),
+            args: "--new-window".into(),
+        }];
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(err) =
+                    markgo_win_jumplist::update_jump_list("dev.markgo.app", "最近", &files, &tasks)
+                {
+                    log::warn!("failed to update Windows Jump List: {err}");
+                }
+            })
+            .detach();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (recent, cx);
+    }
+}
+
 pub fn options(cx: &App) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -123,7 +224,10 @@ pub fn options(cx: &App) -> WindowOptions {
         titlebar: Some(TitlebarOptions {
             title: Some("MarkGo".into()),
             appears_transparent: true,
-            traffic_light_position: Some(point(px(16.), px(17.))),
+            traffic_light_position: Some(point(
+                px(platform::MACOS_TRAFFIC_LIGHT_ORIGIN.0),
+                px(platform::MACOS_TRAFFIC_LIGHT_ORIGIN.1),
+            )),
         }),
         ..TitleBar::window_options()
     }
@@ -145,27 +249,79 @@ pub fn run() {
             queued.borrow_mut().extend(urls);
         }
     });
-    let paths = std::env::args_os()
-        .skip(1)
-        .filter(|arg| !arg.to_string_lossy().starts_with('-'))
-        .map(std::path::PathBuf::from)
-        .collect::<Vec<_>>();
+    application.on_reopen(move |cx| {
+        if cx.windows().is_empty() {
+            let mut opts = options(cx);
+            if preview {
+                opts.app_id = Some("dev.markgo.writing-preview".into());
+            }
+            let _ = gpui_kit::open_window(opts, cx, |window, cx| {
+                cx.new(|cx| Workbench::new(preview, window, cx))
+            });
+        }
+        cx.activate(true);
+    });
+    let mut paths = Vec::new();
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        let lossy = arg.to_string_lossy();
+        if lossy == "--dock-action" {
+            // Consume the numeric dock action index so it is never treated as a file path.
+            let _ = args.next();
+            continue;
+        }
+        if lossy.starts_with('-') {
+            continue;
+        }
+        paths.push(std::path::PathBuf::from(arg));
+    }
     application.run(move |cx| {
         init(cx);
-        cx.set_quit_mode(QuitMode::LastWindowClosed);
+        cx.set_app_identity(
+            if preview {
+                "dev.markgo.writing-preview"
+            } else {
+                "dev.markgo.app"
+            },
+            "MarkGo",
+        );
+        cx.on_action(move |_: &NewWindow, cx| {
+            let mut opts = options(cx);
+            if preview {
+                opts.app_id = Some("dev.markgo.writing-preview".into());
+            }
+            let _ = gpui_kit::open_window(opts, cx, |window, cx| {
+                cx.new(|cx| Workbench::new(preview, window, cx))
+            });
+            cx.activate(true);
+        });
+        if !preview {
+            #[cfg(not(target_os = "windows"))]
+            cx.set_dock_menu(dock_menu_items());
+            #[cfg(target_os = "windows")]
+            sync_os_jump_list(&[], cx);
+        }
+        cx.set_quit_mode(if cfg!(target_os = "macos") {
+            QuitMode::Explicit
+        } else {
+            QuitMode::LastWindowClosed
+        });
         cx.set_menus([
             Menu::new("MarkGo").items([
-                MenuItem::action("外观…", Appearance),
+                MenuItem::action("设置…", Appearance),
                 MenuItem::separator(),
                 MenuItem::action("退出 MarkGo", Quit),
             ]),
             Menu::new("文件").items([
                 MenuItem::action("新建文档", NewDocument),
+                MenuItem::action("新建窗口", NewWindow),
+                MenuItem::separator(),
                 MenuItem::action("打开文档…", OpenDocument),
                 MenuItem::action("打开文件夹…", OpenFolder),
                 MenuItem::separator(),
                 MenuItem::action("保存", SaveDocument),
                 MenuItem::action("另存为…", SaveAsDocument),
+                MenuItem::action("导出为 HTML…", ExportHtml),
                 MenuItem::separator(),
                 MenuItem::action("关闭文档", CloseDocument),
             ]),
@@ -179,6 +335,15 @@ pub fn run() {
                 MenuItem::action("全选", writer::SelectAll),
                 MenuItem::separator(),
                 MenuItem::action("查找与替换", Search),
+            ]),
+            Menu::new("视图").items([
+                MenuItem::action("切换文件栏", ToggleSidebar),
+                MenuItem::action("切换 Markdown 源码", ToggleSource),
+                MenuItem::separator(),
+                MenuItem::action("段落聚焦模式", ToggleParagraphFocus),
+                MenuItem::action("打字机模式", ToggleTypewriter),
+                MenuItem::separator(),
+                MenuItem::action("全局命令面板…", CommandPalette),
             ]),
         ]);
         let mut options = options(cx);

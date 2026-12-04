@@ -3,11 +3,16 @@
 
 pub mod document;
 pub mod editing;
+pub mod export;
 pub mod markdown;
+pub(crate) mod mdast_tree;
 pub mod preferences;
 pub mod projection;
+pub mod prose_engine;
+pub mod rich_editor;
 pub mod search;
 pub mod session;
+pub(crate) mod sort;
 pub mod storage;
 
 #[cfg(feature = "desktop")]

@@ -159,46 +159,141 @@ pub struct FolderEntry {
     pub name: String,
     pub depth: usize,
     pub directory: bool,
+    pub doc_count: usize,
 }
+
+fn is_ignored_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "node_modules" | "target" | "dist" | "build" | "__pycache__" | ".git"
+        )
+}
+
+fn is_markdown_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("md") || s.eq_ignore_ascii_case("markdown"))
+}
+
+/// Lists a folder recursively for MarkGo's file shelf:
+/// - Folders first, then Markdown files, sorted naturally (case-insensitive).
+/// - Automatically prunes hidden/build folders and any subdirectory subtree
+///   containing zero Markdown documents so the shelf stays clean and every
+///   shown folder expands to real notes.
 pub fn list_folder(folder: &Path) -> io::Result<Vec<FolderEntry>> {
-    fn walk(path: &Path, depth: usize, result: &mut Vec<FolderEntry>) -> io::Result<()> {
+    list_folder_with_options(folder, true)
+}
+
+pub fn list_folder_with_options(folder: &Path, prune_empty: bool) -> io::Result<Vec<FolderEntry>> {
+    fn walk(
+        path: &Path,
+        depth: usize,
+        prune_empty: bool,
+        result: &mut Vec<FolderEntry>,
+    ) -> io::Result<usize> {
         if depth > 8 || result.len() >= 2000 {
-            return Ok(());
+            return Ok(0);
         }
-        let mut entries = fs::read_dir(path)?.collect::<Result<Vec<_>, _>>()?;
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let kind = entry.file_type()?;
-            if entry.file_name().to_string_lossy().starts_with('.') {
+        let read_dir = match fs::read_dir(path) {
+            Ok(rd) => rd,
+            Err(_) if depth > 0 => return Ok(0),
+            Err(e) => return Err(e),
+        };
+        let mut dirs: Vec<(String, PathBuf)> = Vec::new();
+        let mut files: Vec<(String, PathBuf)> = Vec::new();
+        for entry in read_dir.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
                 continue;
             }
+            let entry_path = entry.path();
             if kind.is_dir() {
-                result.push(FolderEntry {
-                    path: entry.path(),
-                    name: entry.file_name().to_string_lossy().into_owned(),
-                    depth,
-                    directory: true,
-                });
-                walk(&entry.path(), depth + 1, result)?;
-            } else if kind.is_file()
-                && entry.path().extension().is_some_and(|s| {
-                    s.eq_ignore_ascii_case("md") || s.eq_ignore_ascii_case("markdown")
-                })
-            {
-                result.push(FolderEntry {
-                    path: entry.path(),
-                    name: entry.file_name().to_string_lossy().into_owned(),
-                    depth,
-                    directory: false,
-                });
+                if !is_ignored_dir(&name) {
+                    dirs.push((name, entry_path));
+                }
+            } else if kind.is_file() && is_markdown_file(&entry_path) {
+                files.push((name, entry_path));
             }
+        }
+        dirs.sort_by_key(|a| a.0.to_lowercase());
+        files.sort_by_key(|a| a.0.to_lowercase());
+
+        let mut total_docs = 0usize;
+        for (name, dir_path) in dirs {
             if result.len() >= 2000 {
                 break;
             }
+            let insert_at = result.len();
+            result.push(FolderEntry {
+                path: dir_path.clone(),
+                name,
+                depth,
+                directory: true,
+                doc_count: 0,
+            });
+            let sub_docs = walk(&dir_path, depth + 1, prune_empty, result)?;
+            if prune_empty && sub_docs == 0 {
+                // Prune directories that contain no Markdown files anywhere inside
+                result.truncate(insert_at);
+            } else {
+                result[insert_at].doc_count = sub_docs;
+                total_docs += sub_docs;
+            }
         }
-        Ok(())
+        for (name, file_path) in files {
+            if result.len() >= 2000 {
+                break;
+            }
+            result.push(FolderEntry {
+                path: file_path,
+                name,
+                depth,
+                directory: false,
+                doc_count: 0,
+            });
+            total_docs += 1;
+        }
+        Ok(total_docs)
     }
     let mut result = vec![];
-    walk(folder, 0, &mut result)?;
+    walk(folder, 0, prune_empty, &mut result)?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_folder_sorts_dirs_first_and_prunes_non_markdown_subdirs() {
+        let root = std::env::temp_dir().join(format!(
+            "markgo-folder-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("z-notes")).unwrap();
+        fs::create_dir_all(root.join("a-openvpn-empty")).unwrap();
+        fs::write(root.join("a-openvpn-empty/client.ovpn"), "cfg").unwrap();
+        fs::write(root.join("z-notes/guide.md"), "# Guide").unwrap();
+        fs::write(root.join("alpha.md"), "# Alpha").unwrap();
+
+        let entries = list_folder(&root).unwrap();
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(entries.len(), 3);
+        assert!(entries[0].directory);
+        assert_eq!(entries[0].name, "z-notes");
+        assert_eq!(entries[0].doc_count, 1);
+        assert!(!entries[1].directory);
+        assert_eq!(entries[1].name, "guide.md");
+        assert_eq!(entries[1].depth, 1);
+        assert!(!entries[2].directory);
+        assert_eq!(entries[2].name, "alpha.md");
+        assert_eq!(entries[2].depth, 0);
+    }
 }

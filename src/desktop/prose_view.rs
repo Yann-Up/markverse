@@ -1,0 +1,3270 @@
+//! Native GPUI recursive block-tree renderer for MarkGo's ProseMirror engine.
+//!
+//! Renders the live [`crate::rich_editor::model::Node`] tree directly into
+//! GPUI elements (real persistent table grids with in-cell editing, rounded
+//! syntax-highlighted code cards with line numbers, GitHub Callouts, nested
+//! lists & interactive task checkboxes, inline images, horizontal rules, and
+//! hover block controls) while sharing one unified [`ProseLayout`] for
+//! cross-block selection, caret placement, IME geometry, and vertical navigation.
+
+use super::assets::icon;
+use super::controls::IconButton;
+use super::theme::Palette;
+use super::writer::{Changed, Writer};
+use crate::rich_editor::model::{Node, utf16_len};
+use gpui_kit::{
+    base::motion::{Presence, Transition},
+    component::{
+        ActiveTheme, Sizable,
+        button::{Button, ButtonVariants},
+    },
+    prelude::*,
+    *,
+};
+use serde_json::{Value, json};
+use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
+
+/// Measured layout entry for one rendered ProseMirror textblock (paragraph,
+/// heading, code block, or paragraph inside a table cell / list item).
+#[derive(Clone)]
+pub(super) struct TextBlockLayout {
+    /// ProseMirror document position of the first character inside this textblock.
+    pub content_start: usize,
+    /// ProseMirror document position just after the last character inside this textblock.
+    pub content_end: usize,
+    /// Rendered plain UTF-8 text of this textblock.
+    pub text: String,
+    /// Shaped wrapped lines from GPUI's text system (one entry per `\n`-separated line).
+    pub lines: Vec<ShapedSegment>,
+    pub bounds: Bounds<Pixels>,
+    pub font_size: Pixels,
+    pub line_height: Pixels,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PillKind {
+    Code,
+    Highlight,
+}
+
+#[derive(Clone)]
+pub(super) struct ShapedSegment {
+    /// Byte range inside `TextBlockLayout::text`.
+    pub byte_range: Range<usize>,
+    /// UTF-16 offset range relative to `content_start`.
+    pub u16_range: Range<usize>,
+    /// Inline code / highlight pill byte ranges relative to this segment's text.
+    pub pills: Vec<(Range<usize>, PillKind)>,
+    pub shape: Rc<WrappedLine>,
+    pub origin: Point<Pixels>,
+    pub height: Pixels,
+}
+
+/// Active drag-and-drop state for reordering top-level blocks via the `⋮⋮` grip.
+#[derive(Clone, Debug)]
+pub(super) struct BlockDrag {
+    pub from_index: usize,
+    pub start_pos: Point<Pixels>,
+    pub current_pos: Point<Pixels>,
+    pub dragging: bool,
+    pub preview: String,
+    pub drop_before: usize,
+}
+
+/// Shared layout geometry collected during `prepaint` across all rendered
+/// `TextBlockElement`s in the current frame.
+#[derive(Default)]
+pub(super) struct ProseLayout {
+    pub blocks: Vec<TextBlockLayout>,
+    pub top_blocks: Vec<(usize, Bounds<Pixels>)>,
+}
+
+impl ProseLayout {
+    pub fn clear(&mut self) {
+        self.blocks.clear();
+        self.top_blocks.clear();
+    }
+
+    pub fn push(&mut self, block: TextBlockLayout) {
+        self.blocks.push(block);
+    }
+
+    pub fn push_top_block(&mut self, index: usize, bounds: Bounds<Pixels>) {
+        self.top_blocks.push((index, bounds));
+    }
+
+    /// Find the top-level block index under vertical coordinate `y` (flicker-free hover tracking).
+    pub fn top_block_at_y(&self, y: Pixels) -> Option<usize> {
+        self.top_blocks
+            .iter()
+            .find(|(_, b)| y >= b.top() && y <= b.bottom())
+            .map(|(idx, _)| *idx)
+    }
+
+    /// Compute the top-level insertion slot (`0..=count`) for pointer `y` during drag-reorder.
+    pub fn drop_before_for_y(&self, y: Pixels, total_blocks: usize) -> usize {
+        for &(idx, bounds) in &self.top_blocks {
+            if y < bounds.origin.y + bounds.size.height / 2. {
+                return idx;
+            }
+        }
+        total_blocks
+    }
+
+    /// Map a window-space pointer coordinate to the nearest ProseMirror UTF-16 position.
+    pub fn pos_at(&self, pt: Point<Pixels>) -> Option<usize> {
+        if self.blocks.is_empty() {
+            return None;
+        }
+        // Prefer an exact bounding-box hit (crucial for multi-column table cells!)
+        let best = self
+            .blocks
+            .iter()
+            .find(|b| b.bounds.contains(&pt))
+            .or_else(|| {
+                self.blocks.iter().min_by(|a, b| {
+                    let da = dist_to_bounds(pt, a.bounds);
+                    let db = dist_to_bounds(pt, b.bounds);
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                })
+            })?;
+        // Pick the closest wrapped line inside that textblock
+        let seg = best
+            .lines
+            .iter()
+            .find(|s| pt.y >= s.origin.y && pt.y <= s.origin.y + s.height)
+            .or_else(|| {
+                best.lines.iter().min_by(|a, b| {
+                    let ya = (pt.y - (a.origin.y + a.height / 2.)).abs();
+                    let yb = (pt.y - (b.origin.y + b.height / 2.)).abs();
+                    ya.partial_cmp(&yb).unwrap_or(std::cmp::Ordering::Equal)
+                })
+            })?;
+        let local = point(
+            (pt.x - seg.origin.x).max(px(0.)),
+            (pt.y - seg.origin.y)
+                .max(px(0.))
+                .min((seg.height - px(1.)).max(px(0.))),
+        );
+        let seg_text = &best.text[seg.byte_range.clone()];
+        let byte_idx = if seg_text.is_empty() {
+            0
+        } else {
+            seg.shape
+                .closest_index_for_position(local, best.line_height)
+                .unwrap_or_else(|i| i)
+                .min(seg_text.len())
+        };
+        let mut safe_byte = byte_idx;
+        while safe_byte > 0 && !seg_text.is_char_boundary(safe_byte) {
+            safe_byte -= 1;
+        }
+        let u16_off = utf16_len(&seg_text[..safe_byte]);
+        Some((best.content_start + seg.u16_range.start + u16_off).min(best.content_end))
+    }
+
+    /// Caret screen rectangle for ProseMirror document position `pos`.
+    pub fn caret_bounds(&self, pos: usize) -> Option<Bounds<Pixels>> {
+        let block = self
+            .blocks
+            .iter()
+            .find(|b| pos >= b.content_start && pos <= b.content_end)?;
+        let rel_u16 = pos.saturating_sub(block.content_start);
+        let seg = block
+            .lines
+            .iter()
+            .find(|s| rel_u16 >= s.u16_range.start && rel_u16 <= s.u16_range.end)
+            .or_else(|| block.lines.last())?;
+        let seg_text = &block.text[seg.byte_range.clone()];
+        let local_u16 = rel_u16.saturating_sub(seg.u16_range.start);
+        let byte_idx = u16_to_byte(seg_text, local_u16);
+        let local_pt = if seg_text.is_empty() {
+            point(px(0.), px(0.))
+        } else {
+            seg.shape
+                .position_for_index(byte_idx, block.line_height)
+                .unwrap_or_default()
+        };
+        let height = (block.font_size * 1.25).min(block.line_height);
+        let top = seg.origin.y + local_pt.y + (block.line_height - height) / 2.;
+        Some(Bounds::new(
+            point(seg.origin.x + local_pt.x, top),
+            size(px(1.5), height),
+        ))
+    }
+
+    /// Selection highlight rectangles spanning `from..to` (supports cross-block selections).
+    pub fn selection_rects(&self, from: usize, to: usize) -> Vec<Bounds<Pixels>> {
+        if from >= to {
+            return Vec::new();
+        }
+        let mut rects = Vec::new();
+        for block in &self.blocks {
+            if to <= block.content_start || from >= block.content_end {
+                continue;
+            }
+            let b_from = from.max(block.content_start) - block.content_start;
+            let b_to = to.min(block.content_end) - block.content_start;
+            for seg in &block.lines {
+                if b_to <= seg.u16_range.start || b_from >= seg.u16_range.end {
+                    continue;
+                }
+                let seg_text = &block.text[seg.byte_range.clone()];
+                let s_u16 = b_from.max(seg.u16_range.start) - seg.u16_range.start;
+                let e_u16 = b_to.min(seg.u16_range.end) - seg.u16_range.start;
+                let a = if seg_text.is_empty() {
+                    point(px(0.), px(0.))
+                } else {
+                    seg.shape
+                        .position_for_index(u16_to_byte(seg_text, s_u16), block.line_height)
+                        .unwrap_or_default()
+                };
+                let b = if seg_text.is_empty() {
+                    point(px(4.), px(0.))
+                } else {
+                    seg.shape
+                        .position_for_index(u16_to_byte(seg_text, e_u16), block.line_height)
+                        .unwrap_or_default()
+                };
+                let mut y = a.y;
+                while y <= b.y {
+                    let x = if y == a.y { a.x } else { px(0.) };
+                    let right = if y == b.y {
+                        b.x
+                    } else {
+                        seg.shape.width().max(px(6.))
+                    };
+                    rects.push(Bounds::new(
+                        seg.origin + point(x, y),
+                        size((right - x).max(px(3.)), block.line_height),
+                    ));
+                    y += block.line_height;
+                }
+            }
+        }
+        rects
+    }
+
+    /// Vertical caret movement across blocks with column memory.
+    pub fn move_vertical(&self, pos: usize, down: bool, preferred_x: Pixels) -> Option<usize> {
+        let caret = self.caret_bounds(pos)?;
+        let step = caret.size.height.max(px(18.));
+        // Probe vertically in small increments to smoothly cross block margins
+        for mult in 1..=12 {
+            let dy = step * (mult as f32 * 0.85);
+            let probe_y = if down {
+                caret.bottom() + dy * 0.65
+            } else {
+                caret.top() - dy * 0.65
+            };
+            if let Some(candidate) = self.pos_at(point(preferred_x, probe_y))
+                && candidate != pos
+                && let Some(c_bounds) = self.caret_bounds(candidate)
+            {
+                let moved = if down {
+                    c_bounds.top() > caret.top() + px(2.)
+                } else {
+                    c_bounds.top() + px(2.) < caret.top()
+                };
+                if moved {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+}
+
+fn dist_to_bounds(pt: Point<Pixels>, b: Bounds<Pixels>) -> f32 {
+    let dx = if pt.x < b.left() {
+        f32::from(b.left() - pt.x)
+    } else if pt.x > b.right() {
+        f32::from(pt.x - b.right())
+    } else {
+        0.
+    };
+    let dy = if pt.y < b.top() {
+        f32::from(b.top() - pt.y)
+    } else if pt.y > b.bottom() {
+        f32::from(pt.y - b.bottom())
+    } else {
+        0.
+    };
+    // Weight vertical distance strongly so clicking in side margins lands on the right line
+    dy * 8. + dx
+}
+
+fn u16_to_byte(text: &str, u16_offset: usize) -> usize {
+    let mut acc = 0usize;
+    for (byte_i, ch) in text.char_indices() {
+        if acc >= u16_offset {
+            return byte_i;
+        }
+        acc += ch.len_utf16();
+    }
+    text.len()
+}
+
+/// Custom GPUI Element that shapes, lays out, and paints a single ProseMirror
+/// textblock (paragraph, heading, code block, or cell paragraph) with exact
+/// mark styling, syntect code tokens, selection highlights, IME underline, and caret.
+struct TextBlockElement {
+    writer: Entity<Writer>,
+    layout: Rc<RefCell<ProseLayout>>,
+    content_start: usize,
+    content_end: usize,
+    text: String,
+    runs_spec: Vec<StyledSpan>,
+    placeholder: Option<SharedString>,
+    font_size: Pixels,
+    line_height: Pixels,
+    base_weight: FontWeight,
+    is_code: bool,
+    dimmed: bool,
+    align: TextAlign,
+    text_color: Hsla,
+}
+
+#[derive(Clone)]
+struct StyledSpan {
+    len: usize,
+    bold: bool,
+    italic: bool,
+    strike: bool,
+    underline: bool,
+    code: bool,
+    highlight: bool,
+    link: bool,
+    color_override: Option<u32>,
+}
+
+impl Element for TextBlockElement {
+    type RequestLayoutState = Rc<RefCell<Vec<ShapedSegment>>>;
+    type PrepaintState = Vec<ShapedSegment>;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(("pm-tb", self.content_start).into())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let segs_out = Rc::new(RefCell::new(Vec::new()));
+        let out_clone = segs_out.clone();
+        let text = self.text.clone();
+        let runs_spec = self.runs_spec.clone();
+        let placeholder = self.placeholder.clone();
+        let font_size = self.font_size;
+        let line_height = self.line_height;
+        let base_weight = self.base_weight;
+        let is_code = self.is_code;
+        let dimmed = self.dimmed;
+        let text_color = self.text_color;
+        let view = self.writer.read(cx);
+        let p = view.palette;
+        let prose_font = view.prose_font;
+        let prose_family = super::theme::resolve_prose_font(
+            if view.serif && prose_font == crate::preferences::ProseFont::System {
+                crate::preferences::ProseFont::Serif
+            } else {
+                prose_font
+            },
+            &view.prose_font_family,
+            &view.code_font_family,
+            cx,
+        );
+        let mono_font = super::theme::resolve_code_font(&view.code_font_family, cx);
+
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        style.min_size.width = px(0.).into();
+
+        let id = window.request_measured_layout(style, move |known, available, window, _| {
+            let width = known
+                .width
+                .unwrap_or_else(|| match available.width {
+                    AvailableSpace::Definite(w) => w,
+                    AvailableSpace::MinContent => px(24.),
+                    AvailableSpace::MaxContent => px(640.),
+                })
+                .max(px(24.));
+            let wrap_width = if is_code { None } else { Some(width) };
+
+            let base_family = if is_code {
+                mono_font.clone()
+            } else {
+                prose_family.clone()
+            };
+            let mut base_font = font(base_family);
+            base_font.weight = base_weight;
+
+            let mut segments = Vec::new();
+            let mut top = px(0.);
+            let mut max_line_w = width;
+
+            if text.is_empty() {
+                let shown = placeholder.clone().unwrap_or_else(|| " ".into());
+                let mut ph_color: Hsla = rgb(p.muted).into();
+                ph_color.a = if dimmed { 0.18 } else { 0.45 };
+                let run = TextRun {
+                    len: shown.len(),
+                    font: base_font,
+                    color: ph_color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                if let Ok(lines) =
+                    window
+                        .text_system()
+                        .shape_text(shown, font_size, &[run], wrap_width, None)
+                    && let Some(shape) = lines.into_iter().next()
+                {
+                    let h = shape.size(line_height).height.max(line_height);
+                    segments.push(ShapedSegment {
+                        byte_range: 0..0,
+                        u16_range: 0..0,
+                        pills: Vec::new(),
+                        shape: Rc::new(shape),
+                        origin: point(px(0.), top),
+                        height: h,
+                    });
+                    top += h;
+                }
+            } else {
+                // Split by hard newlines (important for codeBlock lines & hardBreaks)
+                let mut byte_cursor = 0usize;
+                let mut u16_cursor = 0usize;
+                let mut span_idx = 0usize;
+                let mut span_consumed = 0usize;
+
+                for line in text.split('\n') {
+                    let line_bytes = line.len();
+                    let line_u16 = utf16_len(line);
+                    let mut line_runs = Vec::new();
+                    let mut line_pills: Vec<(Range<usize>, PillKind)> = Vec::new();
+                    let mut remaining = line_bytes;
+                    let mut line_off = 0usize;
+
+                    while remaining > 0 && span_idx < runs_spec.len() {
+                        let sp = &runs_spec[span_idx];
+                        let avail = sp.len.saturating_sub(span_consumed);
+                        if avail == 0 {
+                            span_idx += 1;
+                            span_consumed = 0;
+                            continue;
+                        }
+                        let take = remaining.min(avail);
+                        let mut r_font = if sp.code {
+                            font(mono_font.clone())
+                        } else {
+                            base_font.clone()
+                        };
+                        if sp.bold {
+                            r_font.weight = FontWeight::BOLD;
+                        }
+                        if sp.italic {
+                            r_font.style = FontStyle::Italic;
+                        }
+                        let mut color = if let Some(rgb_val) = sp.color_override {
+                            rgb(rgb_val).into()
+                        } else if sp.link {
+                            rgb(p.accent).into()
+                        } else if sp.code {
+                            rgb(p.ink).into()
+                        } else {
+                            text_color
+                        };
+                        if dimmed {
+                            color.a *= 0.26;
+                        }
+                        // Record compact rounded pill ranges (painted at glyph height in `paint()`,
+                        // avoiding ugly full-line-height rectangles from TextRun::background_color)
+                        if sp.highlight {
+                            if let Some((last_r, kind)) = line_pills.last_mut()
+                                && *kind == PillKind::Highlight
+                                && last_r.end == line_off
+                            {
+                                last_r.end = line_off + take;
+                            } else {
+                                line_pills.push((line_off..line_off + take, PillKind::Highlight));
+                            }
+                        } else if sp.code {
+                            if let Some((last_r, kind)) = line_pills.last_mut()
+                                && *kind == PillKind::Code
+                                && last_r.end == line_off
+                            {
+                                last_r.end = line_off + take;
+                            } else {
+                                line_pills.push((line_off..line_off + take, PillKind::Code));
+                            }
+                        }
+                        let underline = if sp.link {
+                            Some(UnderlineStyle {
+                                thickness: px(1.),
+                                color: Some(Hsla {
+                                    a: if dimmed { 0.18 } else { 0.55 },
+                                    ..rgb(p.accent).into()
+                                }),
+                                wavy: false,
+                            })
+                        } else if sp.underline {
+                            Some(UnderlineStyle {
+                                thickness: px(1.),
+                                color: Some(color),
+                                wavy: false,
+                            })
+                        } else {
+                            None
+                        };
+                        let strikethrough = if sp.strike {
+                            Some(StrikethroughStyle {
+                                thickness: px(1.),
+                                color: Some(color),
+                            })
+                        } else {
+                            None
+                        };
+                        line_runs.push(TextRun {
+                            len: take,
+                            font: r_font,
+                            color,
+                            background_color: None,
+                            underline,
+                            strikethrough,
+                        });
+                        remaining -= take;
+                        line_off += take;
+                        span_consumed += take;
+                        if span_consumed >= sp.len {
+                            span_idx += 1;
+                            span_consumed = 0;
+                        }
+                    }
+
+                    // Advance past the '\n' byte in runs_spec if present
+                    let shown: SharedString = if line.is_empty() {
+                        let mut c = text_color;
+                        if dimmed {
+                            c.a *= 0.26;
+                        }
+                        line_runs.clear();
+                        line_runs.push(TextRun {
+                            len: 1,
+                            font: base_font.clone(),
+                            color: c,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        });
+                        " ".into()
+                    } else {
+                        line.to_owned().into()
+                    };
+
+                    if let Ok(shaped_lines) = window
+                        .text_system()
+                        .shape_text(shown, font_size, &line_runs, wrap_width, None)
+                    {
+                        for shape in shaped_lines {
+                            let sz = shape.size(line_height);
+                            let h = sz.height.max(line_height);
+                            if is_code {
+                                max_line_w = max_line_w.max(sz.width + px(16.));
+                            }
+                            segments.push(ShapedSegment {
+                                byte_range: byte_cursor..byte_cursor + line_bytes,
+                                u16_range: u16_cursor..u16_cursor + line_u16,
+                                pills: std::mem::take(&mut line_pills),
+                                shape: Rc::new(shape),
+                                origin: point(px(0.), top),
+                                height: h,
+                            });
+                            top += h;
+                        }
+                    }
+
+                    // Consume the '\n' in runs_spec
+                    let mut nl_skip = 1usize;
+                    while nl_skip > 0 && span_idx < runs_spec.len() {
+                        let avail = runs_spec[span_idx].len.saturating_sub(span_consumed);
+                        if avail == 0 {
+                            span_idx += 1;
+                            span_consumed = 0;
+                        } else {
+                            let take = nl_skip.min(avail);
+                            nl_skip -= take;
+                            span_consumed += take;
+                            if span_consumed >= runs_spec[span_idx].len {
+                                span_idx += 1;
+                                span_consumed = 0;
+                            }
+                        }
+                    }
+                    byte_cursor += line_bytes + 1;
+                    u16_cursor += line_u16 + 1;
+                }
+            }
+
+            *out_clone.borrow_mut() = segments;
+            size(
+                if is_code { max_line_w } else { width },
+                top.max(line_height),
+            )
+        });
+        (id, segs_out)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Vec<ShapedSegment> {
+        let mut segs = state.borrow().clone();
+        for seg in &mut segs {
+            seg.origin += bounds.origin;
+        }
+        self.layout.borrow_mut().push(TextBlockLayout {
+            content_start: self.content_start,
+            content_end: self.content_end,
+            text: self.text.clone(),
+            lines: segs.clone(),
+            bounds,
+            font_size: self.font_size,
+            line_height: self.line_height,
+        });
+        segs
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        segs: &mut Vec<ShapedSegment>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let writer = self.writer.read(cx);
+        let p = writer.palette;
+        let sel = writer.prose.selection();
+        let (sel_from, sel_to) = (sel.from(), sel.to());
+        let sel_head = sel.head();
+        let focus = writer.focus_handle_clone();
+        let caret_visible =
+            sel.empty() && writer.blink_on && !writer.read_only && focus.is_focused(window);
+        let preedit = writer.prose.preedit().cloned();
+
+        // 1. Paint subtle, feather-light inline code / highlight pills BEFORE selection & text
+        let pill_h = (self.font_size * 1.24).min(self.line_height - px(2.));
+        let pill_vpad = (self.line_height - pill_h) / 2.;
+        for seg in segs.iter() {
+            if seg.pills.is_empty() {
+                continue;
+            }
+            for (byte_r, kind) in &seg.pills {
+                let a = seg
+                    .shape
+                    .position_for_index(byte_r.start, self.line_height)
+                    .unwrap_or_default();
+                let b = seg
+                    .shape
+                    .position_for_index(byte_r.end, self.line_height)
+                    .unwrap_or_default();
+                let bg = match kind {
+                    PillKind::Code => p.code_bg(self.dimmed),
+                    PillKind::Highlight => p.highlight_bg(self.dimmed),
+                };
+                let mut y = a.y;
+                while y <= b.y {
+                    let x = if y == a.y { a.x } else { px(0.) };
+                    let right = if y == b.y {
+                        b.x
+                    } else {
+                        seg.shape.width().max(px(6.))
+                    };
+                    let rect = Bounds::new(
+                        seg.origin + point(x - px(2.5), y + pill_vpad),
+                        size((right - x + px(5.)).max(px(6.)), pill_h),
+                    );
+                    window.paint_quad(quad(
+                        rect,
+                        Corners::all(px(3.5)),
+                        bg,
+                        Edges::default(),
+                        transparent_black(),
+                        BorderStyle::Solid,
+                    ));
+                    y += self.line_height;
+                }
+            }
+        }
+
+        // 2. Paint selection highlights intersecting this textblock (clean glyph-centered height)
+        let sel_h = (self.font_size * 1.34).min(self.line_height);
+        let sel_vpad = (self.line_height - sel_h) / 2.;
+        if sel_from < sel_to && sel_to > self.content_start && sel_from < self.content_end {
+            let b_from = sel_from.max(self.content_start) - self.content_start;
+            let b_to = sel_to.min(self.content_end) - self.content_start;
+            for seg in segs.iter() {
+                if b_to <= seg.u16_range.start || b_from >= seg.u16_range.end {
+                    continue;
+                }
+                let seg_text = &self.text[seg.byte_range.clone()];
+                let s_u16 = b_from.max(seg.u16_range.start) - seg.u16_range.start;
+                let e_u16 = b_to.min(seg.u16_range.end) - seg.u16_range.start;
+                let a = if seg_text.is_empty() {
+                    point(px(0.), px(0.))
+                } else {
+                    seg.shape
+                        .position_for_index(u16_to_byte(seg_text, s_u16), self.line_height)
+                        .unwrap_or_default()
+                };
+                let b = if seg_text.is_empty() {
+                    point(px(6.), px(0.))
+                } else {
+                    seg.shape
+                        .position_for_index(u16_to_byte(seg_text, e_u16), self.line_height)
+                        .unwrap_or_default()
+                };
+                let mut y = a.y;
+                while y <= b.y {
+                    let x = if y == a.y { a.x } else { px(0.) };
+                    let right = if y == b.y {
+                        b.x
+                    } else {
+                        seg.shape.width().max(px(6.))
+                    };
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            seg.origin + point(x, y + sel_vpad),
+                            size((right - x).max(px(3.)), sel_h),
+                        ),
+                        p.selection_bg(),
+                    ));
+                    y += self.line_height;
+                }
+            }
+        }
+
+        // 3. Paint text lines
+        for seg in segs.iter() {
+            let _ = seg
+                .shape
+                .paint(seg.origin, self.line_height, self.align, None, window, cx);
+        }
+
+        // 3. Paint IME preedit underline if active inside this block
+        if let Some(pre) = preedit
+            && pre.to > self.content_start
+            && pre.from < self.content_end
+        {
+            let b_from = pre.from.max(self.content_start) - self.content_start;
+            let b_to = pre.to.min(self.content_end) - self.content_start;
+            for seg in segs.iter() {
+                if b_to <= seg.u16_range.start || b_from >= seg.u16_range.end {
+                    continue;
+                }
+                let seg_text = &self.text[seg.byte_range.clone()];
+                let s_u16 = b_from.max(seg.u16_range.start) - seg.u16_range.start;
+                let e_u16 = b_to.min(seg.u16_range.end) - seg.u16_range.start;
+                let a = seg
+                    .shape
+                    .position_for_index(u16_to_byte(seg_text, s_u16), self.line_height)
+                    .unwrap_or_default();
+                let b = seg
+                    .shape
+                    .position_for_index(u16_to_byte(seg_text, e_u16), self.line_height)
+                    .unwrap_or_default();
+                window.paint_quad(fill(
+                    Bounds::new(
+                        seg.origin + point(a.x, a.y + self.line_height - px(2.)),
+                        size((b.x - a.x).max(px(4.)), px(1.5)),
+                    ),
+                    rgb(p.accent),
+                ));
+            }
+        }
+
+        // 4. Paint blinking caret if inside this textblock
+        if caret_visible && sel_head >= self.content_start && sel_head <= self.content_end {
+            let rel_u16 = sel_head - self.content_start;
+            if let Some(seg) = segs
+                .iter()
+                .find(|s| rel_u16 >= s.u16_range.start && rel_u16 <= s.u16_range.end)
+                .or_else(|| segs.last())
+            {
+                let seg_text = &self.text[seg.byte_range.clone()];
+                let local_u16 = rel_u16.saturating_sub(seg.u16_range.start);
+                let local_pt = if seg_text.is_empty() {
+                    point(px(0.), px(0.))
+                } else {
+                    seg.shape
+                        .position_for_index(u16_to_byte(seg_text, local_u16), self.line_height)
+                        .unwrap_or_default()
+                };
+                let height = (self.font_size * 1.25).min(self.line_height);
+                let top = seg.origin.y + local_pt.y + (self.line_height - height) / 2.;
+                window.paint_quad(fill(
+                    Bounds::new(point(seg.origin.x + local_pt.x, top), size(px(1.5), height)),
+                    rgb(p.accent),
+                ));
+            }
+        }
+    }
+}
+
+/// Zero-interaction bounds recorder placed inside each top-level block row so
+/// drag-and-drop knows the exact vertical span of every block (including tables,
+/// images, code cards, and horizontal rules).
+struct BlockBoundsProbe {
+    index: usize,
+    layout: Rc<RefCell<ProseLayout>>,
+}
+
+impl Element for BlockBoundsProbe {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(("pm-top-probe", self.index).into())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let style = Style {
+            position: Position::Absolute,
+            inset: Edges::all(px(0.).into()),
+            ..Default::default()
+        };
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+        self.layout.borrow_mut().push_top_block(self.index, bounds);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+}
+
+/// Transparent wrapper that clears `ProseLayout` before children prepaint and
+/// hooks GPUI's native `ElementInputHandler` for IME & OS text services.
+struct ProseRootHook {
+    writer: Entity<Writer>,
+    layout: Rc<RefCell<ProseLayout>>,
+}
+
+impl Element for ProseRootHook {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some("prose-root-hook".into())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let mut style = Style::default();
+        style.size.width = px(0.).into();
+        style.size.height = px(0.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+        self.layout.borrow_mut().clear();
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let writer = self.writer.read(cx);
+        if !writer.read_only {
+            let focus = writer.focus_handle_clone();
+            window.handle_input(
+                &focus,
+                ElementInputHandler::new(bounds, self.writer.clone()),
+                cx,
+            );
+        }
+    }
+}
+
+/// Transparent tail element appended at the end of `render_prose_canvas`.
+/// Runs `prepaint` AFTER every `TextBlockElement` has recorded its bounds into
+/// `ProseLayout`, so autoscroll / Typewriter centering and floating overlays
+/// (Bubble Menu / Slash Menu) always see up-to-date coordinates.
+struct ProseTailHook {
+    writer: Entity<Writer>,
+    layout: Rc<RefCell<ProseLayout>>,
+}
+
+impl Element for ProseTailHook {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some("prose-tail-hook".into())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let mut style = Style::default();
+        style.size.width = px(0.).into();
+        style.size.height = px(0.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut Window,
+        cx: &mut App,
+    ) {
+        let layout_count = self.layout.borrow().blocks.len();
+        self.writer.update(cx, |writer, cx| {
+            let need_overlay_refresh = writer.prose_overlay_dirty;
+            writer.prose_overlay_dirty = false;
+            if writer.reveal {
+                let head = writer.prose.selection().head();
+                if let Some(caret) = self.layout.borrow().caret_bounds(head) {
+                    let viewport = writer.scroll.bounds();
+                    let current_offset = writer.scroll.offset();
+                    let max_y = f32::from(writer.scroll.max_offset().y).abs();
+                    let caret_content_y =
+                        f32::from(caret.top() - viewport.top() - current_offset.y);
+                    let view_h = f32::from(viewport.size.height);
+                    if writer.jump_to_top {
+                        let target_y = (caret_content_y - 36.0).clamp(0.0, max_y);
+                        writer.start_smooth_scroll(target_y, cx);
+                    } else if writer.typewriter {
+                        let target_y = (caret_content_y - view_h * 0.42).clamp(0.0, max_y);
+                        writer.scroll.set_offset(point(px(0.), px(-target_y)));
+                    } else if view_h > 40.0 {
+                        let margin_top = 36.0_f32;
+                        let margin_bottom = 48.0_f32;
+                        let cur_scroll = f32::from(-current_offset.y).max(0.0);
+                        let caret_h = f32::from(caret.size.height);
+                        if caret_content_y < cur_scroll + margin_top {
+                            let target_y = (caret_content_y - margin_top).clamp(0.0, max_y);
+                            writer.scroll.set_offset(point(px(0.), px(-target_y)));
+                        } else if caret_content_y + caret_h > cur_scroll + view_h - margin_bottom {
+                            let target_y = (caret_content_y + caret_h - view_h + margin_bottom)
+                                .clamp(0.0, max_y);
+                            writer.scroll.set_offset(point(px(0.), px(-target_y)));
+                        }
+                    }
+                }
+                writer.jump_to_top = false;
+                writer.reveal = false;
+            }
+            if need_overlay_refresh && layout_count > 0 {
+                cx.notify();
+            }
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+}
+
+/// Flatten a ProseMirror textblock node's inline children into plain UTF-8 text
+/// and matching `StyledSpan`s (handling hardBreak as `\n`).
+fn collect_inline_spans(node: &Node) -> (String, Vec<StyledSpan>) {
+    let mut text = String::new();
+    let mut spans = Vec::new();
+    for i in 0..node.child_count() {
+        let child = node.child(i);
+        if child.is_text() {
+            let s = child.text().unwrap_or("");
+            if s.is_empty() {
+                continue;
+            }
+            text.push_str(s);
+            let mut sp = StyledSpan {
+                len: s.len(),
+                bold: false,
+                italic: false,
+                strike: false,
+                underline: false,
+                code: false,
+                highlight: false,
+                link: false,
+                color_override: None,
+            };
+            for mark in child.marks() {
+                match mark.ty().name() {
+                    "bold" | "strong" => sp.bold = true,
+                    "italic" | "em" => sp.italic = true,
+                    "strike" => sp.strike = true,
+                    "underline" => sp.underline = true,
+                    "code" => sp.code = true,
+                    "highlight" => sp.highlight = true,
+                    "link" => sp.link = true,
+                    _ => {}
+                }
+            }
+            spans.push(sp);
+        } else if child.ty().name() == "hardBreak" {
+            text.push('\n');
+            spans.push(StyledSpan {
+                len: 1,
+                bold: false,
+                italic: false,
+                strike: false,
+                underline: false,
+                code: false,
+                highlight: false,
+                link: false,
+                color_override: None,
+            });
+        }
+    }
+    (text, spans)
+}
+
+/// Build `StyledSpan`s from `syntect` syntax highlighting for a code block.
+fn collect_code_spans(writer: &Writer, block_id: usize, lang: &str, text: &str) -> Vec<StyledSpan> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let Some(tokens) = writer
+        .highlights
+        .tokens(block_id, lang, text, writer.palette.dark)
+    else {
+        return vec![StyledSpan {
+            len: text.len(),
+            bold: false,
+            italic: false,
+            strike: false,
+            underline: false,
+            code: false,
+            highlight: false,
+            link: false,
+            color_override: None,
+        }];
+    };
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    for tok in tokens.iter() {
+        if tok.range.start > cursor {
+            out.push(StyledSpan {
+                len: tok.range.start - cursor,
+                bold: false,
+                italic: false,
+                strike: false,
+                underline: false,
+                code: false,
+                highlight: false,
+                link: false,
+                color_override: None,
+            });
+        }
+        if tok.range.end > tok.range.start {
+            out.push(StyledSpan {
+                len: tok.range.end - tok.range.start,
+                bold: tok.bold,
+                italic: tok.italic,
+                strike: false,
+                underline: false,
+                code: false,
+                highlight: false,
+                link: false,
+                color_override: Some(tok.rgb),
+            });
+        }
+        cursor = tok.range.end;
+    }
+    if cursor < text.len() {
+        out.push(StyledSpan {
+            len: text.len() - cursor,
+            bold: false,
+            italic: false,
+            strike: false,
+            underline: false,
+            code: false,
+            highlight: false,
+            link: false,
+            color_override: None,
+        });
+    }
+    out
+}
+
+/// Detect GitHub-style Callout prefix inside a blockquote (`[!NOTE]`, `[!TIP]`, `[!WARNING]`, `[!CAUTION]`, `[!IMPORTANT]`).
+fn detect_callout(node: &Node, p: Palette) -> Option<(&'static str, u32)> {
+    let first = node.child_count().gt(&0).then(|| node.child(0))?;
+    let txt = first.text_content();
+    let trimmed = txt.trim_start();
+    if trimmed.starts_with("[!NOTE]") {
+        Some(("说明 · NOTE", p.info()))
+    } else if trimmed.starts_with("[!TIP]") {
+        Some(("提示 · TIP", p.success()))
+    } else if trimmed.starts_with("[!IMPORTANT]") {
+        Some(("重要 · IMPORTANT", p.important()))
+    } else if trimmed.starts_with("[!WARNING]") {
+        Some(("注意 · WARNING", p.warning()))
+    } else if trimmed.starts_with("[!CAUTION]") {
+        Some(("警示 · CAUTION", p.danger()))
+    } else {
+        None
+    }
+}
+
+/// Render the entire ProseMirror document tree into native GPUI elements.
+pub(super) fn render_prose_canvas(writer: &Writer, cx: &mut Context<Writer>) -> AnyElement {
+    let p = writer.palette;
+    let doc = writer.prose.doc().clone();
+    let active_top = writer.prose.active_top_block_index();
+    let active_table_pos = writer.prose.active_table_pos();
+    let is_empty = writer.prose.is_empty();
+    let hovered_block = writer.hovered_block;
+    let block_drag = writer.block_drag.clone();
+    let sel = writer.prose.selection();
+    let sel_empty = sel.empty();
+    let sel_head = sel.head();
+    let total_blocks = doc.child_count();
+    let total_units = writer.prose.drag_unit_count();
+    let prose_size = writer.prose_size;
+    let lh_ratio = writer.line_height_ratio;
+    let first_line_h = px(prose_size * lh_ratio);
+    let grab_active = block_drag.is_some();
+    let heading_flash = writer.heading_flash.and_then(|(fpos, started)| {
+        let elapsed = cx
+            .background_executor()
+            .now()
+            .saturating_duration_since(started)
+            .as_secs_f32();
+        if elapsed >= 0.78 {
+            None
+        } else {
+            let peak = if p.dark { 0.16 } else { 0.10 };
+            let factor = if elapsed < 0.14 {
+                (elapsed / 0.14).clamp(0.0, 1.0)
+            } else {
+                let fade = ((elapsed - 0.14) / 0.64).clamp(0.0, 1.0);
+                (1.0 - fade) * (1.0 - fade)
+            };
+            Some((fpos, peak * factor))
+        }
+    });
+
+    // Use `gap(0)` + per-unit padding so adjacent draggable-unit bounds touch edge-to-edge
+    // with zero dead zones when moving the mouse vertically across blocks and list items.
+    let mut column = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(0.))
+        .child(ProseRootHook {
+            writer: cx.entity(),
+            layout: writer.prose_layout.clone(),
+        });
+
+    #[allow(clippy::too_many_arguments)]
+    let wrap_unit = |unit_idx: usize,
+                     unit_pos: usize,
+                     outer_mt: Pixels,
+                     outer_mb: Pixels,
+                     pad_y: Pixels,
+                     handle_top: Pixels,
+                     handle_h: Pixels,
+                     content_el: AnyElement,
+                     cx: &mut Context<Writer>|
+     -> AnyElement {
+        let is_grabbed = block_drag
+            .as_ref()
+            .is_some_and(|d| d.from_index == unit_idx);
+        let is_being_dragged = block_drag
+            .as_ref()
+            .is_some_and(|d| d.dragging && d.from_index == unit_idx);
+        let show_drop_before = block_drag.as_ref().is_some_and(|d| {
+            d.dragging
+                && d.drop_before == unit_idx
+                && d.drop_before != d.from_index
+                && d.drop_before != d.from_index + 1
+        });
+        let show_drop_after_last = unit_idx + 1 == total_units
+            && block_drag.as_ref().is_some_and(|d| {
+                d.dragging && d.drop_before == total_units && d.from_index + 1 != total_units
+            });
+        // While dragging a unit, keep its `+` and `⋮⋮` visible (just like Notion / NSH);
+        // otherwise show handles on the hovered unit.
+        let show_handle = !writer.read_only
+            && writer.slash.is_none()
+            && sel_empty
+            && if grab_active {
+                is_grabbed
+            } else {
+                hovered_block == Some(unit_idx)
+            };
+
+        let drop_line = |at_bottom: bool| {
+            div()
+                .absolute()
+                .left(px(-4.))
+                .right(px(-4.))
+                .when(!at_bottom, |d| d.top(px(-2.)))
+                .when(at_bottom, |d| d.bottom(px(-2.)))
+                .h(px(2.))
+                .rounded_full()
+                .bg(rgb(p.accent))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(-3.))
+                        .top(px(-2.))
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(rgb(p.accent)),
+                )
+        };
+
+        div()
+            .id(("drag-unit", unit_idx))
+            .relative()
+            .w_full()
+            .mt(outer_mt)
+            .mb(outer_mb)
+            .py(pad_y)
+            .flex()
+            .items_start()
+            .child(BlockBoundsProbe {
+                index: unit_idx,
+                layout: writer.prose_layout.clone(),
+            })
+            .child(
+                div()
+                    .id(("block-handle", unit_idx))
+                    .w(px(74.))
+                    .h(handle_h)
+                    .mt(handle_top)
+                    .pr(px(16.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(2.))
+                    .when(show_handle, |d| {
+                        d.on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+                            .child(
+                                div()
+                                    .id(("blk-add", unit_idx))
+                                    .role(Role::Button)
+                                    .aria_label("在下方插入块")
+                                    .size(px(28.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(Hsla {
+                                        a: 0.72,
+                                        ..rgb(p.muted).into()
+                                    })
+                                    .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.ink)))
+                                    .tooltip(move |w, c| {
+                                        gpui_kit::component::tooltip::Tooltip::new("插入块 (/)")
+                                            .build(w, c)
+                                    })
+                                    .child(icon("plus").with_size(px(17.)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |s, _, w, c| {
+                                            c.stop_propagation();
+                                            s.block_drag = None;
+                                            if !s.read_only && s.prose.insert_after_unit(unit_pos) {
+                                                s.prose.insert_text("/");
+                                                s.slash = Some(0);
+                                                s.after_prose_edit(w, c);
+                                            }
+                                            s.focus(w, c);
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(("blk-grip", unit_idx))
+                                    .role(Role::Button)
+                                    .aria_label("拖动排序")
+                                    .size(px(28.))
+                                    .rounded(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(is_grabbed, |b| {
+                                        #[cfg(target_os = "windows")]
+                                        let b = b.cursor_pointer();
+                                        #[cfg(not(target_os = "windows"))]
+                                        let b = b.cursor_grabbing();
+                                        b.bg(Hsla {
+                                            a: if p.dark { 0.24 } else { 0.14 },
+                                            ..rgb(p.accent).into()
+                                        })
+                                        .text_color(rgb(p.accent))
+                                    })
+                                    .when(!is_grabbed, |b| {
+                                        #[cfg(target_os = "windows")]
+                                        let b = b.cursor_pointer();
+                                        #[cfg(not(target_os = "windows"))]
+                                        let b = b.cursor_grab();
+                                        b.text_color(Hsla {
+                                            a: 0.72,
+                                            ..rgb(p.muted).into()
+                                        })
+                                        .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.ink)))
+                                    })
+                                    .tooltip(move |w, c| {
+                                        gpui_kit::component::tooltip::Tooltip::new("拖动排序")
+                                            .build(w, c)
+                                    })
+                                    .child(icon("grip").with_size(px(17.)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |s, event: &MouseDownEvent, _, c| {
+                                            c.stop_propagation();
+                                            s.slash = None;
+                                            s.block_drag = Some(BlockDrag {
+                                                from_index: unit_idx,
+                                                start_pos: event.position,
+                                                current_pos: event.position,
+                                                dragging: false,
+                                                preview: s.prose.drag_unit_preview(unit_idx),
+                                                drop_before: unit_idx,
+                                            });
+                                            c.notify();
+                                        }),
+                                    ),
+                            )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .relative()
+                    .when_some(
+                        heading_flash.and_then(|(fpos, alpha)| {
+                            (fpos >= unit_pos && fpos <= unit_pos + 1 && alpha > 0.002)
+                                .then_some(alpha)
+                        }),
+                        |d, alpha| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .top(px(-3.))
+                                    .bottom(px(-3.))
+                                    .left(px(-8.))
+                                    .right(px(-8.))
+                                    .rounded(px(8.))
+                                    .bg(p.accent_soft(alpha)),
+                            )
+                        },
+                    )
+                    .when(is_grabbed, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(-2.))
+                                .bottom(px(-2.))
+                                .left(px(-6.))
+                                .right(px(-6.))
+                                .rounded(px(6.))
+                                .bg(Hsla {
+                                    a: if p.dark {
+                                        if is_being_dragged { 0.18 } else { 0.12 }
+                                    } else if is_being_dragged {
+                                        0.11
+                                    } else {
+                                        0.07
+                                    },
+                                    ..rgb(p.accent).into()
+                                }),
+                        )
+                    })
+                    .when(show_drop_before, |d| d.child(drop_line(false)))
+                    .when(show_drop_after_last, |d| d.child(drop_line(true)))
+                    .child(content_el),
+            )
+            .into_any_element()
+    };
+
+    let mut pos = 0usize;
+    let mut unit_idx = 0usize;
+    let mut code_idx = 0usize;
+    let mut task_idx = 0usize;
+    let mut table_idx = 0usize;
+    for child_index in 0..total_blocks {
+        let child = doc.child(child_index).clone();
+        let node_pos = pos;
+        let node_size = child.node_size();
+        let dimmed = writer.paragraph_focus && !is_empty && child_index != active_top;
+        let name = child.ty().name();
+
+        if name == "bulletList" || name == "orderedList" {
+            // Render each direct list item as its own independently hoverable & draggable unit!
+            let ordered = name == "orderedList";
+            let start_num = child
+                .attrs()
+                .get("start")
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
+            let item_count = child.child_count();
+            let mut item_pos = node_pos + 1;
+            let item_ctx = BlockCtx {
+                dimmed,
+                task_done: false,
+                in_quote: false,
+                in_table: false,
+                in_table_header: false,
+                list_depth: 1,
+                active_table_pos,
+                show_empty_placeholder: false,
+            };
+            for i in 0..item_count {
+                let item = child.child(i).clone();
+                let item_sz = item.node_size();
+                let marker = if ordered {
+                    format!("{}.", start_num + i as u64)
+                } else {
+                    "•".to_owned()
+                };
+                let mut item_body = div().flex_1().min_w_0().flex().flex_col().gap(px(2.));
+                let mut ipos = item_pos + 1;
+                for j in 0..item.child_count() {
+                    let sub = item.child(j).clone();
+                    let ssz = sub.node_size();
+                    item_body = item_body.child(render_block_node(
+                        writer,
+                        &sub,
+                        ipos,
+                        item_ctx,
+                        &mut code_idx,
+                        &mut task_idx,
+                        &mut table_idx,
+                        cx,
+                    ));
+                    ipos += ssz;
+                }
+                let item_el = div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .gap(px(10.))
+                    .pl(px(4.))
+                    .child(
+                        div()
+                            .w(px(22.))
+                            .h(first_line_h)
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .text_size(px(prose_size * 0.86))
+                            .text_color(Hsla {
+                                a: if dimmed { 0.25 } else { 0.65 },
+                                ..rgb(p.muted).into()
+                            })
+                            .child(marker),
+                    )
+                    .child(item_body)
+                    .into_any_element();
+                let mt = if i == 0 { px(3.) } else { px(0.) };
+                let mb = if i + 1 == item_count { px(3.) } else { px(0.) };
+                let row = wrap_unit(
+                    unit_idx,
+                    item_pos,
+                    mt,
+                    mb,
+                    px(1.5),
+                    px(0.),
+                    px((prose_size * 1.68 + 2.).max(28.)),
+                    item_el,
+                    cx,
+                );
+                column = column.child(row);
+                unit_idx += 1;
+                item_pos += item_sz;
+            }
+            pos += node_size;
+            continue;
+        }
+
+        if name == "taskList" {
+            // Render each direct task item as its own independently hoverable & draggable unit!
+            let item_count = child.child_count();
+            let mut item_pos = node_pos + 1;
+            for i in 0..item_count {
+                let item = child.child(i).clone();
+                let item_sz = item.node_size();
+                let my_task_id = task_idx;
+                task_idx += 1;
+                let checked = item
+                    .attrs()
+                    .get("checked")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let item_ctx = BlockCtx {
+                    dimmed,
+                    task_done: checked,
+                    in_quote: false,
+                    in_table: false,
+                    in_table_header: false,
+                    list_depth: 1,
+                    active_table_pos,
+                    show_empty_placeholder: false,
+                };
+                let mut item_body = div().flex_1().min_w_0().flex().flex_col().gap(px(2.));
+                let mut ipos = item_pos + 1;
+                for j in 0..item.child_count() {
+                    let sub = item.child(j).clone();
+                    let ssz = sub.node_size();
+                    item_body = item_body.child(render_block_node(
+                        writer,
+                        &sub,
+                        ipos,
+                        item_ctx,
+                        &mut code_idx,
+                        &mut task_idx,
+                        &mut table_idx,
+                        cx,
+                    ));
+                    ipos += ssz;
+                }
+                let toggle_pos = item_pos;
+                let item_el = div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+                            .h(first_line_h)
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .child(
+                                Button::new(("task", my_task_id))
+                                    .ghost()
+                                    .w(px(24.))
+                                    .h(px(24.))
+                                    .p(px(0.))
+                                    .rounded(px(5.))
+                                    .accessibility_label(if checked {
+                                        "标记为未完成"
+                                    } else {
+                                        "标记为完成"
+                                    })
+                                    .child(
+                                        div()
+                                            .size(px(15.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .border_1()
+                                            .border_color(rgb(if checked {
+                                                p.accent
+                                            } else {
+                                                p.muted
+                                            }))
+                                            .when(checked, |d| {
+                                                d.bg(rgb(p.accent)).text_color(rgb(p.on_accent()))
+                                            })
+                                            .rounded(px(4.))
+                                            .when(checked, |d| {
+                                                d.child(icon("check").with_size(px(11.)))
+                                            }),
+                                    )
+                                    .on_click(cx.listener(move |s, _, w, c| {
+                                        if !s.read_only && s.prose.toggle_task_at(toggle_pos) {
+                                            s.after_prose_edit(w, c);
+                                        }
+                                        s.focus(w, c);
+                                    })),
+                            ),
+                    )
+                    .child(item_body)
+                    .into_any_element();
+                let mt = if i == 0 { px(3.) } else { px(0.) };
+                let mb = if i + 1 == item_count { px(3.) } else { px(0.) };
+                let row = wrap_unit(
+                    unit_idx,
+                    item_pos,
+                    mt,
+                    mb,
+                    px(1.5),
+                    px(0.),
+                    px((prose_size * 1.68 + 2.).max(28.)),
+                    item_el,
+                    cx,
+                );
+                column = column.child(row);
+                unit_idx += 1;
+                item_pos += item_sz;
+            }
+            pos += node_size;
+            continue;
+        }
+
+        // Non-list top-level block: 1 draggable unit with exact first-line handle centering.
+        let (outer_mt, handle_top, handle_h) = match name {
+            "heading" => {
+                let level = child
+                    .attrs()
+                    .get("level")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1) as u8;
+                let mt = if child_index == 0 {
+                    px(0.)
+                } else {
+                    match level {
+                        1 => px(20.),
+                        2 => px(16.),
+                        3 => px(12.),
+                        _ => px(8.),
+                    }
+                };
+                let scale = match level {
+                    1 => 1.80,
+                    2 => 1.42,
+                    3 => 1.20,
+                    4 => 1.06,
+                    _ => 0.96,
+                };
+                let lh_mult = match level {
+                    1 => 1.28,
+                    2 => 1.32,
+                    3 => 1.36,
+                    _ => 1.42,
+                };
+                let first_h = (prose_size * scale * lh_mult).max(28.);
+                (mt, px(0.), px(first_h))
+            }
+            "blockquote" => (px(0.), px(4.), px((prose_size * 1.68).max(28.))),
+            "codeBlock" | "table" => (px(6.), px(8.), px(32.)),
+            "horizontalRule" => (px(0.), px(0.), px(29.)),
+            _ => (px(0.), px(0.), px((prose_size * 1.68 + 2.).max(28.))),
+        };
+
+        let is_active_empty_para = !writer.read_only
+            && name == "paragraph"
+            && child.content().size() == 0
+            && (is_empty || (sel_empty && sel_head == node_pos + 1));
+
+        let block_el = render_block_node(
+            writer,
+            &child,
+            node_pos,
+            BlockCtx {
+                dimmed,
+                task_done: false,
+                in_quote: false,
+                in_table: false,
+                in_table_header: false,
+                list_depth: 0,
+                active_table_pos,
+                show_empty_placeholder: is_active_empty_para,
+            },
+            &mut code_idx,
+            &mut task_idx,
+            &mut table_idx,
+            cx,
+        );
+
+        let row = wrap_unit(
+            unit_idx,
+            node_pos,
+            outer_mt,
+            px(0.),
+            px(2.5),
+            handle_top,
+            handle_h,
+            block_el,
+            cx,
+        );
+        column = column.child(row);
+        unit_idx += 1;
+        pos += node_size;
+    }
+
+    column = column.child(ProseTailHook {
+        writer: cx.entity(),
+        layout: writer.prose_layout.clone(),
+    });
+
+    column.into_any_element()
+}
+
+#[derive(Clone, Copy)]
+struct BlockCtx {
+    dimmed: bool,
+    task_done: bool,
+    in_quote: bool,
+    in_table: bool,
+    in_table_header: bool,
+    list_depth: usize,
+    active_table_pos: Option<usize>,
+    show_empty_placeholder: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_block_node(
+    writer: &Writer,
+    node: &Node,
+    node_pos: usize,
+    bctx: BlockCtx,
+    code_idx: &mut usize,
+    task_idx: &mut usize,
+    table_idx: &mut usize,
+    cx: &mut Context<Writer>,
+) -> AnyElement {
+    let p = writer.palette;
+    let prose_size = writer.prose_size;
+    let dimmed = bctx.dimmed;
+    let name = node.ty().name();
+
+    match name {
+        "heading" => {
+            let level = node
+                .attrs()
+                .get("level")
+                .and_then(Value::as_u64)
+                .unwrap_or(1) as u8;
+            let scale = match level {
+                1 => 1.80,
+                2 => 1.42,
+                3 => 1.20,
+                4 => 1.06,
+                _ => 0.96,
+            };
+            let font_size = px(prose_size * scale);
+            let line_height = font_size
+                * match level {
+                    1 => 1.28,
+                    2 => 1.32,
+                    3 => 1.36,
+                    _ => 1.42,
+                };
+            let weight = if level == 1 {
+                FontWeight::BOLD
+            } else {
+                FontWeight::SEMIBOLD
+            };
+            let heading_color: Hsla = if level >= 5 {
+                rgb(p.muted).into()
+            } else {
+                rgb(p.ink).into()
+            };
+            let (text, runs_spec) = collect_inline_spans(node);
+            let content_start = node_pos + 1;
+            let content_end = content_start + node.content().size();
+            let placeholder = if text.is_empty() {
+                Some(SharedString::from(match level {
+                    1 => "标题 1",
+                    2 => "标题 2",
+                    3 => "标题 3",
+                    _ => "标题",
+                }))
+            } else {
+                None
+            };
+            div()
+                .w_full()
+                .mb(px(if level == 1 { 4. } else { 2. }))
+                .child(TextBlockElement {
+                    writer: cx.entity(),
+                    layout: writer.prose_layout.clone(),
+                    content_start,
+                    content_end,
+                    text,
+                    runs_spec,
+                    placeholder,
+                    font_size,
+                    line_height,
+                    base_weight: weight,
+                    is_code: false,
+                    dimmed,
+                    align: TextAlign::Left,
+                    text_color: heading_color,
+                })
+                .into_any_element()
+        }
+        "paragraph" => {
+            let font_size = px(if bctx.in_table {
+                prose_size * 0.89
+            } else {
+                prose_size
+            });
+            let line_height = font_size
+                * if bctx.in_table {
+                    1.46
+                } else {
+                    writer.line_height_ratio
+                };
+            let (text, runs_spec) = collect_inline_spans(node);
+            let content_start = node_pos + 1;
+            let content_end = content_start + node.content().size();
+            let placeholder = if bctx.show_empty_placeholder && text.is_empty() {
+                Some(SharedString::from("写下第一句，或输入 / 插入内容…"))
+            } else {
+                None
+            };
+            // Check if this paragraph contains ONLY a standalone inline image node
+            if node.child_count() == 1 && node.child(0).ty().name() == "image" {
+                let img_node = node.child(0);
+                return render_image_card(writer, img_node, node_pos + 1, p, cx);
+            }
+            let text_color: Hsla = if bctx.task_done {
+                Hsla {
+                    a: 0.78,
+                    ..rgb(p.ink).into()
+                }
+            } else if bctx.in_quote {
+                Hsla {
+                    a: 0.84,
+                    ..rgb(p.ink).into()
+                }
+            } else {
+                rgb(p.ink).into()
+            };
+            let base_weight = if bctx.in_table_header {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::NORMAL
+            };
+            div()
+                .w_full()
+                .py(px(if bctx.in_table { 0. } else { 1. }))
+                .child(TextBlockElement {
+                    writer: cx.entity(),
+                    layout: writer.prose_layout.clone(),
+                    content_start,
+                    content_end,
+                    text,
+                    runs_spec,
+                    placeholder,
+                    font_size,
+                    line_height,
+                    base_weight,
+                    is_code: false,
+                    dimmed,
+                    align: TextAlign::Left,
+                    text_color,
+                })
+                .into_any_element()
+        }
+        "blockquote" => {
+            let callout = detect_callout(node, p);
+            let mut inner = div().w_full().flex().flex_col().gap(px(4.));
+            let mut cpos = node_pos + 1;
+            let child_ctx = BlockCtx {
+                in_quote: callout.is_none(),
+                show_empty_placeholder: false,
+                ..bctx
+            };
+            for i in 0..node.child_count() {
+                let c = node.child(i).clone();
+                let sz = c.node_size();
+                inner = inner.child(render_block_node(
+                    writer, &c, cpos, child_ctx, code_idx, task_idx, table_idx, cx,
+                ));
+                cpos += sz;
+            }
+            if let Some((label, color_hex)) = callout {
+                div()
+                    .w_full()
+                    .my(px(6.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(8.))
+                    .bg(Hsla {
+                        a: if p.dark { 0.12 } else { 0.06 },
+                        ..rgb(color_hex).into()
+                    })
+                    .border_1()
+                    .border_color(Hsla {
+                        a: 0.24,
+                        ..rgb(color_hex).into()
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(rgb(color_hex))
+                            .child(label),
+                    )
+                    .child(inner)
+                    .into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .my(px(4.))
+                    .flex()
+                    .items_stretch()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .w(px(2.5))
+                            .my(px(2.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(Hsla {
+                                a: 0.36,
+                                ..rgb(p.muted).into()
+                            }),
+                    )
+                    .child(div().flex_1().min_w_0().child(inner))
+                    .into_any_element()
+            }
+        }
+        "bulletList" | "orderedList" => {
+            let ordered = name == "orderedList";
+            let start_num = node
+                .attrs()
+                .get("start")
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
+            let bullet_glyph = match bctx.list_depth % 3 {
+                0 => "•",
+                1 => "◦",
+                _ => "▪",
+            };
+            let first_line_h = px(prose_size * 1.68);
+            let mut list = div().w_full().my(px(2.)).flex().flex_col().gap(px(2.));
+            let mut cpos = node_pos + 1;
+            let child_ctx = BlockCtx {
+                list_depth: bctx.list_depth + 1,
+                show_empty_placeholder: false,
+                ..bctx
+            };
+            for i in 0..node.child_count() {
+                let item = node.child(i).clone();
+                let sz = item.node_size();
+                let marker = if ordered {
+                    format!("{}.", start_num + i as u64)
+                } else {
+                    bullet_glyph.to_owned()
+                };
+                let mut item_body = div().flex_1().min_w_0().flex().flex_col().gap(px(2.));
+                let mut ipos = cpos + 1;
+                for j in 0..item.child_count() {
+                    let sub = item.child(j).clone();
+                    let ssz = sub.node_size();
+                    item_body = item_body.child(render_block_node(
+                        writer, &sub, ipos, child_ctx, code_idx, task_idx, table_idx, cx,
+                    ));
+                    ipos += ssz;
+                }
+                list = list.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_start()
+                        .gap(px(10.))
+                        .pl(px(4.))
+                        .child(
+                            div()
+                                .w(px(22.))
+                                .h(first_line_h)
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .text_size(px(prose_size * 0.86))
+                                .text_color(Hsla {
+                                    a: if dimmed { 0.25 } else { 0.65 },
+                                    ..rgb(p.muted).into()
+                                })
+                                .child(marker),
+                        )
+                        .child(item_body),
+                );
+                cpos += sz;
+            }
+            list.into_any_element()
+        }
+        "taskList" => {
+            let first_line_h = px(prose_size * 1.68);
+            let mut list = div().w_full().my(px(2.)).flex().flex_col().gap(px(2.));
+            let mut cpos = node_pos + 1;
+            for i in 0..node.child_count() {
+                let item = node.child(i).clone();
+                let item_pos = cpos;
+                let my_task_id = *task_idx;
+                *task_idx += 1;
+                let sz = item.node_size();
+                let checked = item
+                    .attrs()
+                    .get("checked")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut item_body = div().flex_1().min_w_0().flex().flex_col().gap(px(2.));
+                let child_ctx = BlockCtx {
+                    task_done: checked,
+                    list_depth: bctx.list_depth + 1,
+                    show_empty_placeholder: false,
+                    ..bctx
+                };
+                let mut ipos = cpos + 1;
+                for j in 0..item.child_count() {
+                    let sub = item.child(j).clone();
+                    let ssz = sub.node_size();
+                    item_body = item_body.child(render_block_node(
+                        writer, &sub, ipos, child_ctx, code_idx, task_idx, table_idx, cx,
+                    ));
+                    ipos += ssz;
+                }
+                list = list.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_start()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .occlude()
+                                .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+                                .h(first_line_h)
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .child(
+                                    Button::new(("task", my_task_id))
+                                        .ghost()
+                                        .w(px(24.))
+                                        .h(px(24.))
+                                        .p(px(0.))
+                                        .rounded(px(5.))
+                                        .accessibility_label(if checked {
+                                            "标记为未完成"
+                                        } else {
+                                            "标记为完成"
+                                        })
+                                        .child(
+                                            div()
+                                                .size(px(15.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .border_1()
+                                                .border_color(rgb(if checked {
+                                                    p.accent
+                                                } else {
+                                                    p.muted
+                                                }))
+                                                .when(checked, |d| {
+                                                    d.bg(rgb(p.accent))
+                                                        .text_color(rgb(p.on_accent()))
+                                                })
+                                                .rounded(px(4.))
+                                                .when(checked, |d| {
+                                                    d.child(icon("check").with_size(px(11.)))
+                                                }),
+                                        )
+                                        .on_click(cx.listener(move |s, _, w, c| {
+                                            if !s.read_only && s.prose.toggle_task_at(item_pos) {
+                                                s.after_prose_edit(w, c);
+                                            }
+                                            s.focus(w, c);
+                                        })),
+                                ),
+                        )
+                        .child(item_body),
+                );
+                cpos += sz;
+            }
+            list.into_any_element()
+        }
+        "codeBlock" => {
+            let block_id = *code_idx;
+            *code_idx += 1;
+            let lang = node
+                .attrs()
+                .get("language")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let text = node.text_content();
+            let line_count = text.split('\n').count().max(1);
+            let runs_spec = collect_code_spans(writer, block_id, &lang, &text);
+            let content_start = node_pos + 1;
+            let content_end = content_start + node.content().size();
+            let font_size = px(writer.code_size.clamp(12., 18.));
+            let line_height = font_size * 1.62;
+            let label = if lang.is_empty() {
+                "纯文本".to_owned()
+            } else {
+                lang.clone()
+            };
+            let copied = writer.copied_code.is_some_and(|(i, t)| {
+                i == node_pos && t.elapsed() < std::time::Duration::from_secs(2)
+            });
+            let copy_text = text.clone();
+
+            // Subtle line numbers gutter
+            let mut gutter = div()
+                .w(px(32.))
+                .pr(px(10.))
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .items_end()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_size(px(prose_size * 0.76))
+                .text_color(Hsla {
+                    a: if dimmed { 0.14 } else { 0.36 },
+                    ..rgb(p.muted).into()
+                });
+            for n in 1..=line_count {
+                gutter = gutter.child(
+                    div()
+                        .h(line_height)
+                        .flex()
+                        .items_center()
+                        .child(format!("{n}")),
+                );
+            }
+
+            div()
+                .w_full()
+                .my(px(10.))
+                .bg(rgb(p.rail))
+                .border_1()
+                .border_color(Hsla {
+                    a: 0.68,
+                    ..rgb(p.edge).into()
+                })
+                .rounded(px(9.))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(32.))
+                        .px(px(8.))
+                        .border_b_1()
+                        .border_color(Hsla {
+                            a: 0.50,
+                            ..rgb(p.edge).into()
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(if writer.read_only {
+                            div()
+                                .px(px(6.))
+                                .text_size(px(11.5))
+                                .text_color(rgb(p.muted))
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .child(label)
+                                .into_any_element()
+                        } else {
+                            Button::new(("code-language", block_id))
+                                .ghost()
+                                .h(px(24.))
+                                .px(px(7.))
+                                .rounded(px(5.))
+                                .text_size(px(11.5))
+                                .text_color(rgb(p.muted))
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .label(label)
+                                .tooltip("设置代码语言")
+                                .on_click(
+                                    cx.listener(move |_, _, _, c| c.emit(Changed::Code(node_pos))),
+                                )
+                                .into_any_element()
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.))
+                                .child(
+                                    Button::new(("copy-code", block_id))
+                                        .ghost()
+                                        .h(px(24.))
+                                        .px(px(7.))
+                                        .rounded(px(5.))
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(if copied { p.accent } else { p.muted }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .child(
+                                                    icon(if copied { "check" } else { "copy" })
+                                                        .with_size(px(12.5)),
+                                                )
+                                                .child(if copied { "已复制" } else { "复制" }),
+                                        )
+                                        .on_click(cx.listener(move |s, _, w, c| {
+                                            c.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_text.clone(),
+                                            ));
+                                            s.copied_code =
+                                                Some((node_pos, std::time::Instant::now()));
+                                            c.notify();
+                                            s.focus(w, c);
+                                        })),
+                                )
+                                .when(!writer.read_only, |d| {
+                                    d.child(
+                                        Button::new(("continue-code", block_id))
+                                            .ghost()
+                                            .h(px(24.))
+                                            .px(px(7.))
+                                            .rounded(px(5.))
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(p.muted))
+                                            .label("继续写作")
+                                            .on_click(cx.listener(move |s, _, w, c| {
+                                                if !s.read_only
+                                                    && s.prose.continue_after_block(node_pos)
+                                                {
+                                                    s.after_prose_edit(w, c);
+                                                }
+                                                s.focus(w, c);
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(12.))
+                        .py(px(12.))
+                        .flex()
+                        .items_start()
+                        .child(gutter)
+                        .child(
+                            div()
+                                .id(("code-scroll", block_id))
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_x_scroll()
+                                .restrict_scroll_to_axis()
+                                .child(TextBlockElement {
+                                    writer: cx.entity(),
+                                    layout: writer.prose_layout.clone(),
+                                    content_start,
+                                    content_end,
+                                    text,
+                                    runs_spec,
+                                    placeholder: Some("输入代码…".into()),
+                                    font_size,
+                                    line_height,
+                                    base_weight: FontWeight::NORMAL,
+                                    is_code: true,
+                                    dimmed,
+                                    align: TextAlign::Left,
+                                    text_color: rgb(p.ink).into(),
+                                }),
+                        ),
+                )
+                .into_any_element()
+        }
+        "table" => {
+            // REAL PERSISTENT VISUAL TABLE GRID — stays a crisp grid while typing inside ANY cell!
+            let my_table_id = *table_idx;
+            *table_idx += 1;
+            let is_active = !writer.read_only && bctx.active_table_pos == Some(node_pos);
+            let mut table_box = div()
+                .id(("pm-table", my_table_id))
+                .w_full()
+                .bg(rgb(p.paper))
+                .border_1()
+                .border_color(if is_active {
+                    Hsla {
+                        a: 0.42,
+                        ..rgb(p.accent).into()
+                    }
+                } else {
+                    Hsla {
+                        a: 0.68,
+                        ..rgb(p.edge).into()
+                    }
+                })
+                .rounded(px(9.))
+                .overflow_hidden()
+                .flex()
+                .flex_col();
+
+            let mut rpos = node_pos + 1;
+            for r_idx in 0..node.child_count() {
+                let row = node.child(r_idx).clone();
+                let r_sz = row.node_size();
+                let mut row_div = div()
+                    .w_full()
+                    .flex()
+                    .items_stretch()
+                    .when(r_idx > 0, |d| d.border_t_1().border_color(rgb(p.edge)));
+
+                let mut cpos = rpos + 1;
+                for c_idx in 0..row.child_count() {
+                    let cell = row.child(c_idx).clone();
+                    let c_sz = cell.node_size();
+                    let is_header = cell.ty().name() == "tableHeader";
+                    let cell_ctx = BlockCtx {
+                        in_table: true,
+                        in_table_header: is_header,
+                        show_empty_placeholder: false,
+                        ..bctx
+                    };
+                    let mut cell_content = div().w_full().flex().flex_col().gap(px(2.));
+                    let mut ipos = cpos + 1;
+                    for k in 0..cell.child_count() {
+                        let sub = cell.child(k).clone();
+                        let ssz = sub.node_size();
+                        cell_content = cell_content.child(render_block_node(
+                            writer, &sub, ipos, cell_ctx, code_idx, task_idx, table_idx, cx,
+                        ));
+                        ipos += ssz;
+                    }
+                    row_div = row_div.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(11.))
+                            .py(px(6.))
+                            .when(is_header, |d| {
+                                d.bg(Hsla {
+                                    a: 0.72,
+                                    ..rgb(p.rail).into()
+                                })
+                            })
+                            .when(c_idx > 0, |d| d.border_l_1().border_color(rgb(p.edge)))
+                            .child(cell_content),
+                    );
+                    cpos += c_sz;
+                }
+                table_box = table_box.child(row_div);
+                rpos += r_sz;
+            }
+
+            let surface = floating_palette(p);
+            let make_tbtn = |id: (&'static str, usize),
+                             ic: &'static str,
+                             tip: &'static str,
+                             cmd: &'static str,
+                             danger: bool| {
+                let btn = IconButton::new(id, ic, tip, surface).compact().quiet();
+                let btn = if danger { btn.danger() } else { btn };
+                btn.on_click(cx.listener(move |s, _, w, c| {
+                    if !s.read_only && s.prose.run_command(cmd, Value::Null) {
+                        s.after_prose_edit(w, c);
+                    }
+                    s.focus(w, c);
+                }))
+            };
+
+            div()
+                .w_full()
+                .my(px(8.))
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .when(is_active && !writer.read_only, |d| {
+                    d.child(
+                        div()
+                            .id(("pm-table-bar", my_table_id))
+                            .role(Role::Toolbar)
+                            .aria_label("表格操作")
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+                            .on_scroll(|_, _, c| c.stop_propagation())
+                            .self_start()
+                            .h(px(32.))
+                            .px(px(4.))
+                            .flex()
+                            .items_center()
+                            .gap(px(1.))
+                            .bg(rgb(surface.paper))
+                            .border_1()
+                            .border_color(rgb(surface.edge))
+                            .rounded(px(8.))
+                            .shadow_sm()
+                            .child(make_tbtn(
+                                ("pm-row-up", my_table_id),
+                                "row-above",
+                                "上方插入行",
+                                "addRowBefore",
+                                false,
+                            ))
+                            .child(make_tbtn(
+                                ("pm-row-dn", my_table_id),
+                                "row-below",
+                                "下方插入行",
+                                "addRowAfter",
+                                false,
+                            ))
+                            .child(make_tbtn(
+                                ("pm-row-rm", my_table_id),
+                                "row-delete",
+                                "删除当前行",
+                                "deleteRow",
+                                true,
+                            ))
+                            .child(div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(rgb(surface.edge)))
+                            .child(make_tbtn(
+                                ("pm-col-l", my_table_id),
+                                "col-before",
+                                "左侧插入列",
+                                "addColumnBefore",
+                                false,
+                            ))
+                            .child(make_tbtn(
+                                ("pm-col-r", my_table_id),
+                                "col-after",
+                                "右侧插入列",
+                                "addColumnAfter",
+                                false,
+                            ))
+                            .child(make_tbtn(
+                                ("pm-col-rm", my_table_id),
+                                "col-delete",
+                                "删除当前列",
+                                "deleteColumn",
+                                true,
+                            ))
+                            .child(div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(rgb(surface.edge)))
+                            .child(make_tbtn(
+                                ("pm-tbl-del", my_table_id),
+                                "trash",
+                                "删除整个表格",
+                                "deleteTable",
+                                true,
+                            )),
+                    )
+                })
+                .child(table_box)
+                .into_any_element()
+        }
+        "horizontalRule" => div()
+            .w_full()
+            .py(px(14.))
+            .child(div().w_full().h(px(1.)).bg(Hsla {
+                a: 0.58,
+                ..rgb(p.edge).into()
+            }))
+            .into_any_element(),
+        "image" => render_image_card(writer, node, node_pos, p, cx),
+        _ => {
+            // Generic container fallback
+            let mut box_div = div().w_full().flex().flex_col().gap(px(2.));
+            let mut cpos = node_pos + 1;
+            for i in 0..node.child_count() {
+                let c = node.child(i).clone();
+                let sz = c.node_size();
+                box_div = box_div.child(render_block_node(
+                    writer,
+                    &c,
+                    cpos,
+                    BlockCtx {
+                        show_empty_placeholder: false,
+                        ..bctx
+                    },
+                    code_idx,
+                    task_idx,
+                    table_idx,
+                    cx,
+                ));
+                cpos += sz;
+            }
+            box_div.into_any_element()
+        }
+    }
+}
+
+fn render_image_card(
+    writer: &Writer,
+    node: &Node,
+    node_pos: usize,
+    p: Palette,
+    cx: &mut Context<Writer>,
+) -> AnyElement {
+    let src = node
+        .attrs()
+        .get("src")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let alt = node
+        .attrs()
+        .get("alt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let is_remote = src.contains("://") || src.starts_with("data:") || src.starts_with("//");
+    let local_file = if is_remote {
+        None
+    } else {
+        let path = std::path::Path::new(&src);
+        let candidate = if path.is_absolute() {
+            Some(path.to_path_buf())
+        } else {
+            writer.base_dir.as_ref().map(|b| b.join(path))
+        };
+        candidate.filter(|f| f.is_file())
+    };
+    let card = div()
+        .id(("pm-img", node_pos))
+        .w_full()
+        .my(px(10.))
+        .p(px(12.))
+        .bg(rgb(p.rail))
+        .border_1()
+        .border_color(rgb(p.edge))
+        .rounded(px(10.))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(8.));
+    if let Some(path) = local_file {
+        card.child(
+            img(ImageSource::from(path))
+                .max_h(px(360.))
+                .max_w_full()
+                .object_fit(ObjectFit::Contain),
+        )
+        .when(!alt.is_empty(), |d| {
+            d.child(div().text_size(px(12.)).text_color(rgb(p.muted)).child(alt))
+        })
+        .into_any_element()
+    } else {
+        let caption = if alt.is_empty() { src.clone() } else { alt };
+        let _ = cx;
+        card.py(px(28.))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(p.ink))
+                    .child(caption),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(p.muted))
+                    .child(if is_remote {
+                        "远程图片默认不自动联网加载（本地优先隐私保护）"
+                    } else {
+                        "本地图片路径未找到 · 切到源码视图可编辑路径"
+                    }),
+            )
+            .into_any_element()
+    }
+}
+
+/// Unified elevated surface palette for all floating editor overlays
+/// (Bubble Menu, Slash Menu, Table Action Bar, Block Action Menu, Floating TOC).
+pub(super) fn floating_palette(p: Palette) -> Palette {
+    p.floating()
+}
+
+/// Unified floating Bubble Menu with smooth Presence pop-in animation and LIVE active-mark pills.
+pub(super) fn render_prose_bubble_menu(
+    writer: &Writer,
+    viewport: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut Context<Writer>,
+) -> Option<AnyElement> {
+    let sel = writer.prose.selection();
+    let active = !writer.read_only
+        && !sel.empty()
+        && !writer.dragging
+        && writer.slash.is_none()
+        && writer.prose.preedit().is_none();
+    let presence = Presence::new("prose-bubble", active)
+        .transition(Transition::new(Duration::from_millis(if active {
+            115
+        } else {
+            75
+        })))
+        .sample(window, cx);
+    if !presence.should_render() {
+        return None;
+    }
+    let rects = writer
+        .prose_layout
+        .borrow()
+        .selection_rects(sel.from(), sel.to());
+    let first = rects.first()?;
+    let p = writer.palette;
+    let bp = floating_palette(p);
+    let bubble_w = px(304.);
+    let bubble_h = px(34.);
+    let center_x = first.left() + first.size.width / 2. - viewport.left();
+    let left = (center_x - bubble_w / 2.)
+        .max(px(12.))
+        .min((viewport.size.width - bubble_w - px(12.)).max(px(12.)));
+    let above = first.top() - viewport.top() - bubble_h - px(10.);
+    let (base_top, flipped_below) = if above >= px(8.) {
+        (above, false)
+    } else {
+        (
+            (first.bottom() - viewport.top() + px(12.))
+                .min((viewport.size.height - bubble_h - px(8.)).max(px(8.))),
+            true,
+        )
+    };
+    let lift = if cx.reduce_motion() {
+        0.
+    } else {
+        let dist = (1. - presence.progress) * 4.;
+        if flipped_below { -dist } else { dist }
+    };
+    let top = base_top + px(lift);
+
+    let bold_on = writer.prose.is_mark_active("bold");
+    let italic_on = writer.prose.is_mark_active("italic");
+    let strike_on = writer.prose.is_mark_active("strike");
+    let code_on = writer.prose.is_mark_active("code");
+    let hl_on = writer.prose.is_mark_active("highlight");
+    let h_level = writer.prose.active_heading_level();
+    let link_on = writer.prose.is_mark_active("link");
+
+    Some(
+        div()
+            .id("bubble-menu")
+            .role(Role::Toolbar)
+            .aria_label("快捷格式")
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .absolute()
+            .left(left)
+            .top(top)
+            .opacity(presence.progress)
+            .h(bubble_h)
+            .px(px(4.))
+            .flex()
+            .items_center()
+            .gap(px(1.))
+            .bg(rgb(bp.paper))
+            .border_1()
+            .border_color(rgb(bp.edge))
+            .rounded(px(8.))
+            .shadow_md()
+            .child(
+                IconButton::new(
+                    "bubble-bold",
+                    "bold",
+                    super::platform::labeled_shortcut("加粗", "B"),
+                    bp,
+                )
+                .compact()
+                .active(bold_on)
+                .on_click(cx.listener(|s, _, w, c| s.prose_cmd("toggleBold", Value::Null, w, c))),
+            )
+            .child(
+                IconButton::new(
+                    "bubble-italic",
+                    "italic",
+                    super::platform::labeled_shortcut("斜体", "I"),
+                    bp,
+                )
+                .compact()
+                .active(italic_on)
+                .on_click(cx.listener(|s, _, w, c| s.prose_cmd("toggleItalic", Value::Null, w, c))),
+            )
+            .child(
+                IconButton::new(
+                    "bubble-strike",
+                    "strikethrough",
+                    super::platform::labeled_shift_shortcut("删除线", "X"),
+                    bp,
+                )
+                .compact()
+                .active(strike_on)
+                .on_click(cx.listener(|s, _, w, c| s.prose_cmd("toggleStrike", Value::Null, w, c))),
+            )
+            .child(
+                IconButton::new(
+                    "bubble-code",
+                    "code",
+                    super::platform::labeled_shortcut("行内代码", "E"),
+                    bp,
+                )
+                .compact()
+                .active(code_on)
+                .on_click(cx.listener(|s, _, w, c| s.prose_cmd("toggleCode", Value::Null, w, c))),
+            )
+            .child(
+                IconButton::new("bubble-highlight", "highlight", "荧光笔高亮", bp)
+                    .compact()
+                    .active(hl_on)
+                    .on_click(
+                        cx.listener(|s, _, w, c| s.prose_cmd("toggleHighlight", Value::Null, w, c)),
+                    ),
+            )
+            .child(div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(rgb(bp.edge)))
+            .child(
+                IconButton::new(
+                    "bubble-h1",
+                    "h1",
+                    super::platform::labeled_shortcut("一级标题", "1"),
+                    bp,
+                )
+                .compact()
+                .active(h_level == Some(1))
+                .on_click(cx.listener(|s, _, w, c| {
+                    s.prose_cmd("toggleHeading", json!({ "level": 1 }), w, c)
+                })),
+            )
+            .child(
+                IconButton::new(
+                    "bubble-h2",
+                    "h2",
+                    super::platform::labeled_shortcut("二级标题", "2"),
+                    bp,
+                )
+                .compact()
+                .active(h_level == Some(2))
+                .on_click(cx.listener(|s, _, w, c| {
+                    s.prose_cmd("toggleHeading", json!({ "level": 2 }), w, c)
+                })),
+            )
+            .child(
+                IconButton::new(
+                    "bubble-h3",
+                    "h3",
+                    super::platform::labeled_shortcut("三级标题", "3"),
+                    bp,
+                )
+                .compact()
+                .active(h_level == Some(3))
+                .on_click(cx.listener(|s, _, w, c| {
+                    s.prose_cmd("toggleHeading", json!({ "level": 3 }), w, c)
+                })),
+            )
+            .child(div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(rgb(bp.edge)))
+            .child(
+                IconButton::new(
+                    "bubble-link",
+                    "link",
+                    super::platform::labeled_shortcut("编辑链接", "K"),
+                    bp,
+                )
+                .compact()
+                .active(link_on)
+                .on_click(cx.listener(|_, _, _, c| c.emit(Changed::Link))),
+            )
+            .into_any_element(),
+    )
+}
+
+/// Floating ghost pill following the cursor while dragging a block via `⋮⋮`.
+pub(super) fn render_block_drag_ghost(
+    writer: &Writer,
+    viewport: Bounds<Pixels>,
+) -> Option<AnyElement> {
+    let drag = writer.block_drag.as_ref()?;
+    if !drag.dragging {
+        return None;
+    }
+    let surface = floating_palette(writer.palette);
+    let left = (drag.current_pos.x - viewport.left() + px(14.))
+        .max(px(8.))
+        .min((viewport.size.width - px(252.)).max(px(8.)));
+    let top = (drag.current_pos.y - viewport.top() + px(12.))
+        .max(px(8.))
+        .min((viewport.size.height - px(42.)).max(px(8.)));
+    Some(
+        div()
+            .id("block-drag-ghost")
+            .absolute()
+            .left(left)
+            .top(top)
+            .max_w(px(240.))
+            .px(px(10.))
+            .py(px(6.))
+            .bg(rgb(surface.paper))
+            .border_1()
+            .border_color(rgb(surface.edge))
+            .rounded(px(8.))
+            .shadow_md()
+            .opacity(0.96)
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_color(rgb(surface.accent))
+                    .child(icon("grip").with_size(px(14.))),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(rgb(surface.ink))
+                    .text_ellipsis()
+                    .child(drag.preview.clone()),
+            )
+            .into_any_element(),
+    )
+}
+
+/// NSH Block-editor-style side Live Visual Preview Card shown next to the `/` Slash Menu
+/// so users unfamiliar with Markdown immediately see what each block looks like!
+pub(super) fn render_slash_preview_card(
+    block_index: usize,
+    entry: &super::writer::BlockEntry,
+    left: Pixels,
+    top: Pixels,
+    opacity: f32,
+    p: Palette,
+    mono_font: SharedString,
+) -> AnyElement {
+    let title = entry.title;
+    let description = entry.description;
+    let hint = entry.hint;
+    let sp = floating_palette(p);
+    let bar = |w: f32, h: f32, alpha: f32| {
+        div().w(px(w)).h(px(h)).rounded_full().bg(Hsla {
+            a: alpha,
+            ..rgb(sp.muted).into()
+        })
+    };
+    let ink_bar = |w: f32, h: f32, alpha: f32| {
+        div().w(px(w)).h(px(h)).rounded_full().bg(Hsla {
+            a: alpha,
+            ..rgb(sp.ink).into()
+        })
+    };
+
+    let graphic: AnyElement = match block_index {
+        // 0: Paragraph
+        0 => div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(bar(154., 6., 0.38))
+            .child(bar(136., 6., 0.34))
+            .child(bar(96., 6., 0.28))
+            .into_any_element(),
+        // 1: Heading 1
+        1 => div()
+            .flex()
+            .flex_col()
+            .gap(px(9.))
+            .child(
+                div()
+                    .text_size(px(21.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(sp.ink))
+                    .child("章节大标题"),
+            )
+            .child(bar(148., 5., 0.28))
+            .child(bar(112., 5., 0.22))
+            .into_any_element(),
+        // 2: Heading 2
+        2 => div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(16.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(sp.ink))
+                    .child("二级小节标题"),
+            )
+            .child(bar(144., 5., 0.28))
+            .child(bar(106., 5., 0.22))
+            .into_any_element(),
+        // 3: Heading 3
+        3 => div()
+            .flex()
+            .flex_col()
+            .gap(px(7.))
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(sp.ink))
+                    .child("三级段落标题"),
+            )
+            .child(bar(140., 5., 0.28))
+            .child(bar(98., 5., 0.22))
+            .into_any_element(),
+        // 4: Bullet list
+        4 => div()
+            .flex()
+            .flex_col()
+            .gap(px(9.))
+            .children([132., 116., 124.].into_iter().map(|w| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().size(px(5.)).rounded_full().bg(rgb(sp.accent)))
+                    .child(bar(w, 6., 0.36))
+            }))
+            .into_any_element(),
+        // 5: Ordered list
+        5 => div()
+            .flex()
+            .flex_col()
+            .gap(px(7.))
+            .children([(1, 130.), (2, 114.), (3, 122.)].into_iter().map(|(n, w)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .child(
+                        div()
+                            .w(px(14.))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(sp.accent))
+                            .child(format!("{n}.")),
+                    )
+                    .child(bar(w, 6., 0.36))
+            }))
+            .into_any_element(),
+        // 6: Quote / Callout
+        6 => div()
+            .pl(px(12.))
+            .py(px(4.))
+            .border_l_2()
+            .border_color(rgb(sp.accent))
+            .flex()
+            .flex_col()
+            .gap(px(7.))
+            .child(ink_bar(134., 6., 0.45))
+            .child(bar(106., 6., 0.32))
+            .into_any_element(),
+        // 7: Code block
+        7 => div()
+            .w_full()
+            .p(px(10.))
+            .rounded(px(8.))
+            .bg(rgb(sp.rail))
+            .border_1()
+            .border_color(rgb(sp.edge))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(div().w(px(28.)).h(px(5.)).rounded_full().bg(rgb(sp.accent)))
+                    .child(bar(78., 5., 0.42)),
+            )
+            .child(
+                div()
+                    .pl(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(bar(52., 5., 0.38))
+                    .child(bar(44., 5., 0.28)),
+            )
+            .child(bar(24., 5., 0.34))
+            .into_any_element(),
+        // 8: Task list
+        8 => div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .size(px(13.))
+                            .rounded(px(3.5))
+                            .bg(rgb(sp.accent))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(rgb(sp.paper))
+                            .child(icon("check").with_size(px(9.))),
+                    )
+                    .child(bar(114., 5.5, 0.24)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .size(px(13.))
+                            .rounded(px(3.5))
+                            .border_1()
+                            .border_color(rgb(sp.muted)),
+                    )
+                    .child(ink_bar(124., 5.5, 0.42)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .size(px(13.))
+                            .rounded(px(3.5))
+                            .border_1()
+                            .border_color(rgb(sp.muted)),
+                    )
+                    .child(ink_bar(92., 5.5, 0.35)),
+            )
+            .into_any_element(),
+        // 9: Horizontal rule / Divider
+        9 => div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(bar(136., 5., 0.28))
+            .child(div().w_full().h(px(1.5)).bg(rgb(sp.edge)))
+            .child(bar(108., 5., 0.28))
+            .into_any_element(),
+        // 10: Table
+        _ => div()
+            .w_full()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(sp.edge))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(20.))
+                    .bg(rgb(sp.rail))
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().px(px(6.)).child(ink_bar(30., 4.5, 0.45)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .border_l_1()
+                            .border_color(rgb(sp.edge))
+                            .px(px(6.))
+                            .flex()
+                            .items_center()
+                            .child(ink_bar(26., 4.5, 0.45)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .border_l_1()
+                            .border_color(rgb(sp.edge))
+                            .px(px(6.))
+                            .flex()
+                            .items_center()
+                            .child(ink_bar(28., 4.5, 0.45)),
+                    ),
+            )
+            .children([0, 1].into_iter().map(|_| {
+                div()
+                    .h(px(19.))
+                    .border_t_1()
+                    .border_color(rgb(sp.edge))
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().px(px(6.)).child(bar(28., 4., 0.30)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .border_l_1()
+                            .border_color(rgb(sp.edge))
+                            .px(px(6.))
+                            .flex()
+                            .items_center()
+                            .child(bar(24., 4., 0.30)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .border_l_1()
+                            .border_color(rgb(sp.edge))
+                            .px(px(6.))
+                            .flex()
+                            .items_center()
+                            .child(bar(22., 4., 0.30)),
+                    )
+            }))
+            .into_any_element(),
+    };
+
+    div()
+        .id("slash-preview-card")
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .absolute()
+        .left(left)
+        .top(top)
+        .opacity(opacity)
+        .w(px(192.))
+        .p(px(10.))
+        .bg(rgb(sp.paper))
+        .border_1()
+        .border_color(rgb(sp.edge))
+        .rounded(px(9.))
+        .shadow_md()
+        .flex()
+        .flex_col()
+        .gap(px(9.))
+        .child(
+            div()
+                .w_full()
+                .h(px(72.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(6.))
+                .bg(Hsla {
+                    a: if sp.dark { 0.42 } else { 0.50 },
+                    ..rgb(sp.rail).into()
+                })
+                .flex()
+                .flex_col()
+                .justify_center()
+                .child(graphic),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(rgb(sp.ink))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .px(px(4.))
+                                .py(px(1.))
+                                .rounded(px(3.5))
+                                .bg(rgb(sp.rail))
+                                .text_size(px(10.))
+                                .font_family(mono_font)
+                                .text_color(rgb(sp.muted))
+                                .child(hint),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(relative(1.42))
+                        .text_color(Hsla {
+                            a: 0.85,
+                            ..rgb(sp.muted).into()
+                        })
+                        .child(description),
+                ),
+        )
+        .into_any_element()
+}
