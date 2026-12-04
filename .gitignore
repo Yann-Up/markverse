@@ -1,10 +1,23 @@
+# Build outputs and packaging artifacts
 /build/
 /dist/
 /target/
-/.scratch/
 *.exe
 *.dll
 *.so
 *.dylib
+*.pdb
+*.res
+
+# Local scratch, internal audit reports, and editor state
+/.scratch/
+/docs/audit/
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS metadata
 .DS_Store
 Thumbs.db
+desktop.ini
