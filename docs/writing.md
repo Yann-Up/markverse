@@ -12,17 +12,21 @@ The application accepts command-line paths, OS file requests and dropped files/f
 
 ## Writing
 
-Type ordinary Markdown. Top-level ATX headings, bold/italic/strike/code/links appear formatted; lists/tasks have hanging indents, quotes a quiet rule and top-level fences a code header. Untouched source bytes retain their marker spelling and line endings. Tables, images, metadata and unsupported complex structures remain literal in direct editing.
+Type ordinary Markdown. Top-level ATX headings, bold/italic/strike/code/links appear formatted; lists/tasks have hanging indents, quotes a quiet rule and top-level fences a code header with syntax highlighting. Bare URLs read as links and end where CJK prose begins. Untouched source bytes retain their marker spelling and line endings. Tables, images, metadata and unsupported complex structures remain literal in direct editing.
 
-At the start of a paragraph, `#` through `######` remain visible while you type. A following space converts them into a heading. Backspace at the beginning of a heading returns it to an ordinary paragraph; Undo restores the heading. Hashes inside prose or code remain literal.
+At the start of a paragraph, `#` through `######` remain visible while you type. A following space converts them into a heading; a bare `>` likewise stays literal until a space, unless it continues an adjacent quote. Backspace at the beginning of a heading or a top-level list item returns it to an ordinary paragraph; Undo restores the structure. Hashes inside prose or code remain literal.
+
+With the caret inside a table, the format menu adds row and column operations: insert above/below or left/right, delete the current row or column, and align a column left/center/right. Each is one undoable source change.
 
 Type `/` in an empty paragraph for formats. Chinese/English search, arrows, Enter/Tab and pointer choice are supported. Escape retains literal input; pasted paths/code and unfinished composition do not trigger it.
 
-Enter continues list/task/quote structure; empty entries exit or reduce nesting. Tab/Shift+Tab indents/outdents. Task controls or Cmd/Ctrl+Enter toggle completion. Code tools set language, copy body or continue below. Literal closing fences entered into code extend paired delimiters.
+Enter continues list/task/quote structure; empty entries exit or reduce nesting; inside a table it adds a row below. Tab/Shift+Tab indents/outdents. Backspace at a heading, quote or list-item start peels one level of structure. Task controls or Cmd/Ctrl+Enter toggle completion. Code tools set language, copy body or continue below. Literal closing fences entered into code extend paired delimiters.
+
+Ctrl/Alt+Left/Right moves by word, with Shift selects; Ctrl/Alt+Backspace/Delete removes a word; Chinese text moves and selects as whole runs. Double-click selects a run of its kind: Chinese characters together, letters and digits together.
 
 Use toolbar formatting or Cmd/Ctrl+B/I/E for bold/italic/code, Cmd/Ctrl+Shift+X for strike and Cmd/Ctrl+K for links. Link errors preserve input; Apply/Cancel returns focus. Editing a reference link changes that occurrence only. Undo/redo: Cmd/Ctrl+Z and Cmd/Ctrl+Shift+Z.
 
-View offers source and read-only reading, without a permanent Write/Read switch. Reading renders tables and local images relative to the saved document. Remote images are blocked; HTTP(S) links open only on explicit click. Formulas remain text.
+View offers source and read-only reading, without a permanent Write/Read switch. Reading renders tables and local images relative to the saved document. Remote images are blocked; HTTP(S) links open only on explicit click. Formulas keep their source and read in the accent mono style; typeset rendering is planned.
 
 ## Find and replace
 

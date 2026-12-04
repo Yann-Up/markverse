@@ -1,8 +1,15 @@
 # MarkGo design contract
 
-Version 1 · 2026-11-16 · Native desktop writing
+Version 4 · 2026-12-04 · Effortlessly graceful — dual-mode native Markdown preview & immersive writing
 
-MarkGo should feel like a good sheet of paper with capable tools close at hand. Its character comes from typography, proportion and dependable behavior. Writing stays prominent; the workbench stays quiet.
+MarkGo's overarching aesthetic tone is **effortless modern grace ("like poetry" in rhythm and flow — never archaic or ornate)**. Elegance is felt in how naturally the product responds when you read and express ideas: zero friction, calm unhurried motion (`140–220ms` ease-out, never bouncy), generous modern whitespace, clean direct copy, and chrome that quietly steps back while you write and returns smoothly the moment you reach for a tool.
+
+MarkGo serves two tightly connected local-first desktop scenarios on one unified, borderless sheet of paper:
+
+1. **Instant Preview (Reader)**: Double-clicking any local `.md` file opens in milliseconds into a read-only, publication-grade preview that protects files from accidental edits while offering crisp modern typography, a subtle `1.5px` top reading progress line on scroll, outline navigation, code copy, tables, callouts, images, search and export.
+2. **Immersive Writing (Editor)**: Creating a new document—or switching seamlessly from Preview with zero layout jump—opens a distraction-free block-ergonomic Markdown editor (`/` grouped slash menu with visual preview, contextual selection bubble bar, per-item list & block drag reordering, native tables, auto-quiet typing chrome that softly fades edge controls while typing and wakes on pointer movement, focus/typewriter modes, and Markdown source view). Future opt-in local/BYOK AI assistance (read-only companion in Preview; single-undo transaction assist in Writing) will attach cleanly to the structured AST without cluttering the default paper canvas.
+
+Its character comes from refined modern typography, generous whitespace, smooth water-like transitions, feather-light chrome, clean direct copy, and dependable local file safety. Content fills the window; controls appear only when needed.
 
 ## Authority and scope
 
@@ -23,10 +30,10 @@ This document establishes the design direction. Publishing it does not certify a
 ## Product commitments
 
 - Fully drawn native UI; no WebView or web rendering layer. The client uses Rust and GPUI Kit; the [client decision](docs/architecture/gpui-migration.md) preserves this design contract.
-- A local Markdown document is the center of the application. AI integration remains deferred.
-- Open multiple documents with persistent tabs. Keep the established full-height tab shape and square lower corners; do not turn tabs into floating pills.
-- Default to direct visual editing. Markdown source and optional reading belong in the View menu, not a permanent Write/Read switch.
-- Keep the existing tool entry points recognizable. Improve their proportion and states without adding a second toolbar or duplicate navigation rail.
+- A local Markdown document is the center of the application. Preview and Writing share one unified native rendering engine so switching modes preserves exact layout, typography and scroll position. Opt-in local/BYOK AI assistance is planned for a later phase and must remain off and unobtrusive by default.
+- Open multiple documents with an uncluttered conditional tab strip: when only a single document is open, hide tabs completely and show a calm, optically centered breadcrumb path in the `38px` titlebar; when two or more documents are open, smoothly slide open a refined `32px` multi-tab strip below the titlebar inside the content column so tabs never collide with window controls or mode tools.
+- Support smart dual-mode entry: opening an existing `.md` file from the OS defaults to read-only Preview (with a single quiet toggle into Writing), while opening the app fresh or creating a new document enters Immersive Writing directly. Hide static formatting toolbars and sidebars by default in favor of contextual selection formatting (Bubble Menu), `/` slash insertion, keyboard shortcuts and an optional toolbar toggle in the View menu. Markdown source remains one action away.
+- Separate navigation cleanly by mental model: the in-canvas responsive Table of Contents (`宽屏纯纸面内嵌 ↔ 窄屏/收起态左上角 ≡ 悬浮预览`) belongs to the current document; the `Ctrl+\` sidebar is a calm 3-section file shelf (`已打开`, `本地目录` with real collapsible folders-first tree pruning non-Markdown directories, and `最近浏览`). Keep the bottom status bar flush and whisper-quiet.
 - Preserve document text, selection, undo and editing position through presentation changes. Never imply that a visual action saved or synchronized a file when it did not.
 - Provide at least twelve coherent themes, including Sakura. A theme is one color environment, not a different component system.
 
@@ -48,14 +55,14 @@ The following measurements are **starting targets for the next rendered implemen
 
 | Element | Starting target | Design reason and boundary |
 | --- | --- | --- |
-| Title/tab strip | 48 DIP high | Compact identity and navigation; keep window controls reachable in Focus mode |
-| Page toolbar | 48 DIP high; 20 DIP horizontal inset | Fit 40 DIP controls with 4 DIP above/below; divider ends at both content insets |
-| Sidebar | 224 DIP nominal | Accommodate icons, readable labels and fixed close targets; long names ellipsize, not squeeze the editor |
-| Outer page gutter | 8 DIP | Separate navigation from the writing surface without stacking frames |
-| Footer | 28 DIP high | Quiet, readable status; changing counts do not move adjacent groups |
+| Title/tab strip | 40 DIP high | Single unified chrome strip; minimal borderless silhouette; window controls stay reachable in Focus mode |
+| Optional format toolbar | Hidden by default (40 DIP when enabled in View menu) | Frees vertical writing space; contextual Bubble Menu and `/` slash menu cover immediate formatting |
+| Sidebar | 240 DIP nominal, collapsed by default (auto-opens on folder open) | Dedicated to folder tree and live document outline without duplicating the tab strip |
+| Outer page gutter | 0 DIP (seamless flush canvas with 1 DIP hairline divider) | Eliminates bottom-left frame notches and keeps the paper continuous edge to edge |
+| Footer | 26 DIP high, flush across full window width | Quiet, readable status and quick mode/outline toggles; tabular counts do not jitter |
 | Writing column | 720 DIP default; retain 640/720/840 choices | Support long-form reading and user preference; shrink to available width |
-| Page breathing room | 48 DIP horizontal, 32 DIP top as a starting point | Enough room for text, without a large empty banner above the first paragraph |
-| Action/menu target | At least 40 × 40 DIP | Small glyphs can have generous targets; targets must not overlap |
+| Page breathing room | 48 DIP horizontal, 44 DIP top as a starting point | Generous paper whitespace above the first heading without feeling empty |
+| Action/menu target | 32–40 DIP (compact chrome 32 × 32 DIP, menu rows 36–40 DIP) | Crisp, uncluttered proportions with non-overlapping hit targets |
 
 The smallest supported window remains 960 × 640 DIP. Keep window controls, active document identity and essential actions visible there. Use the existing overflow mechanisms instead of shrinking text or hiding the active document. Do not force a simultaneous file tree, floating outline and third sidebar into a narrow window.
 
@@ -67,13 +74,13 @@ Interface typography and document typography have separate roles. Appearance pre
 
 | Role | Starting target | Rules |
 | --- | --- | --- |
-| Document/sidebar titles | 14 DIP, 400–500 | Clear at normal display scale; preserve full names through tooltips/accessibility |
-| Menu and button labels | 13 DIP, 400–500 | Consistent baseline, no bolding every control |
-| Supporting metadata | 12 DIP, 400 | Secondary by color and position; never make essential status illegible |
+| Document/sidebar titles | 13–14 DIP, 400 | Clear at normal display scale; avoid heavy fake-bold on CJK system fonts |
+| Menu and button labels | 12.5–13 DIP, 400 | Crisp desktop density (30–32 DIP slash/context rows, 36 DIP utility menu rows), Regular weight for clean CJK rendering |
+| Supporting metadata | 11–12 DIP, 400 | Secondary by color and position; never make essential status illegible |
 | Brand label | 15 DIP, about 600 | Support recognition without becoming a heading above the document |
-| Prose | 18 DIP, 400, 1.75 line height | Preserve the user's 14–24 DIP preference; inspect Chinese and mixed-language paragraphs |
-| H1 / H2 / H3 | 2 / 1.5 / 1.25 times prose, about 600 | Paragraph hierarchy, not website display typography; verify spacing and wrapped headings |
-| Code | About 90% of prose size, system monospace | Literal spacing stays meaningful; code controls remain in the interface scale |
+| Prose | 15 DIP, 400, 1.68 line height | Preserve the user's 14–24 DIP preference; inspect Chinese and mixed-language paragraphs |
+| H1 / H2 / H3 | 1.65 / 1.34 / 1.15 times prose, 600–700 | Calm editorial hierarchy, not oversized marketing display typography; verify spacing and wrapped headings |
+| Code | About 87% of prose size, system monospace | Literal spacing stays meaningful; code controls remain in the interface scale |
 
 Use the platform system sans for interface text. Offer system or serif document text without importing a brand font. Check actual Chinese fallback, punctuation, Latin text, digits and emoji on supported platforms. Do not apply negative tracking to Chinese prose or blindly reuse a website's display-font tracking.
 

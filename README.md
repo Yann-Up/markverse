@@ -8,14 +8,15 @@ MarkGo is a free, open-source, local-first Markdown editor built with Rust and [
 
 *Actual application rendered in an isolated offscreen GPU window. Native platform acceptance is tracked separately.*
 
-- Direct visual editing with headings, inline formatting, links, lists, tasks, quotes and fenced code, backed by ordinary Markdown source and undo.
-- Independent tabs, folders, outline, recent files and guarded open/save/reload.
-- Slash insertion and search/replace with case, whole-word, regex and selection scope.
+- Direct visual editing powered by a native Rust ProseMirror-style document engine (`rich_editor`): headings, inline formatting, links, lists, tasks, quotes, Callouts, inline-editable tables, syntax-highlighted code cards and block reordering, backed by ordinary Markdown source and single-step undo.
+- Dual-mode instant Preview & Immersive Writing on one unified paper surface, with conditional multi-tab strip, collapsible folder shelf, in-canvas Table of Contents with smooth scroll glide, command palette (`Ctrl+P` / `⌘P`) and recent files.
+- `/` grouped slash menu, contextual selection bubble bar, search/replace with case, whole-word, regex and selection scope, plus themed standalone HTML export.
 - Local recovery drafts, explicit exit decisions and external-change protection.
-- Twelve restrained themes, system appearance, prose font/size/width and Focus mode.
-- Optional source and native reading views. Reading renders tables and local images; remote images are not fetched automatically.
+- 8 paired Light + Dark editorial theme families (16 calibrated palettes) decoupled from Light / Dark / Follow System appearance mode, independent searchable Interface / Prose / Code system font pickers, Focus & Typewriter modes.
+- Native cross-platform desktop polish: macOS traffic lights (with fullscreen collapse), `⌘` shortcuts, Dock reopen and window edited state; Windows embedded app/document icons, Snap Layouts and localized Jump List.
+- Optional source view and native reading view; remote images are not fetched automatically.
 
-Core writing needs no account or service. AI integration is deferred. Tables/images remain literal Markdown in direct editing; formulas remain text. Saving is manual; recovery copies are separate from documents. See the [writing guide](docs/writing.md).
+Core writing needs no account or service. AI integration is deferred. Code fences are syntax highlighted; tables get row/column operations from the format menu while remaining literal text; formulas keep their source in a distinct style. Saving is manual; recovery copies are separate from documents. See the [writing guide](docs/writing.md).
 
 ## Build and run
 
