@@ -1,10 +1,12 @@
-# MarkGo
+# MarkVerse
+
+> **Write like poetry. Save as plain text.**
 
 [简体中文](README.zh-CN.md) · [Writing guide](docs/writing.md) · [Build instructions](docs/development/setup.md)
 
-MarkGo is a free, open-source, local-first Markdown editor built with Rust and [GPUI Kit](https://github.com/longbridge/gpui-kit). Its GPU-rendered native interface has no WebView, Electron runtime or JavaScript UI.
+MarkVerse is a free, open-source, local-first Markdown editor built with Rust and [GPUI Kit](https://github.com/longbridge/gpui-kit). Its GPU-rendered native interface has no WebView, Electron runtime or JavaScript UI.
 
-![MarkGo writing workbench](docs/design/images/gpui/paper.png)
+![MarkVerse writing workbench](docs/design/images/gpui/paper.png)
 
 *Actual application rendered in an isolated offscreen GPU window. Native platform acceptance is tracked separately.*
 
@@ -33,4 +35,4 @@ Preview uses in-memory samples and never attaches to real files, settings or rec
 
 [Design](DESIGN.md) · [Contributing](CONTRIBUTING.md) · [Roadmap](ROADMAP.md) · [Security](SECURITY.md)
 
-Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE), [third-party notices](THIRD_PARTY_NOTICES.md) and [dependency/asset inventory](THIRD_PARTY.md). The MarkGo name and logo are not licensed under Apache-2.0.
+Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE), [third-party notices](THIRD_PARTY_NOTICES.md) and [dependency/asset inventory](THIRD_PARTY.md). The MarkVerse name and logo are not licensed under Apache-2.0.

@@ -1,4 +1,4 @@
-//! Native GPUI recursive block-tree renderer for MarkGo's ProseMirror engine.
+//! Native GPUI recursive block-tree renderer for MarkVerse's ProseMirror engine.
 //!
 //! Renders the live [`crate::rich_editor::model::Node`] tree directly into
 //! GPUI elements (real persistent table grids with in-cell editing, rounded

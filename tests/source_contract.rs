@@ -1,4 +1,4 @@
-use markgo::{
+use markverse::{
     document::{Document, EditError, Selection, byte_to_utf16, utf16_to_byte},
     projection::{Projection, ProjectionError},
 };
@@ -317,9 +317,9 @@ fn invalid_post_edit_selection_does_not_partially_apply_a_transaction() {
 
 #[test]
 fn bare_quote_marker_waits_for_space_or_quote_context() {
-    use markgo::markdown::Block;
+    use markverse::markdown::Block;
     let quote_lines = |source: &str| {
-        markgo::projection::Projection::new(&markgo::document::Document::new(source))
+        markverse::projection::Projection::new(&markverse::document::Document::new(source))
             .lines()
             .iter()
             .map(|l| matches!(l.block, Block::Quote { .. }))
@@ -337,7 +337,7 @@ fn bare_quote_marker_waits_for_space_or_quote_context() {
 
 #[test]
 fn math_spans_hide_delimiters_and_currency_stays_literal() {
-    use markgo::markdown::Syntax;
+    use markverse::markdown::Syntax;
     let math = |source: &str| {
         Syntax::parse(source)
             .inlines
@@ -352,14 +352,14 @@ fn math_spans_hide_delimiters_and_currency_stays_literal() {
         vec!["\n\\int_0^1 x\\,dx\n"]
     );
     assert!(math("价格 $5 and $6 美元").is_empty());
-    let doc = markgo::document::Document::new("面积 $x^2$ 计算");
-    let view = markgo::projection::Projection::new(&doc);
+    let doc = markverse::document::Document::new("面积 $x^2$ 计算");
+    let view = markverse::projection::Projection::new(&doc);
     assert_eq!(view.text(), "面积 x^2 计算");
 }
 
 #[test]
 fn bare_urls_link_and_cjk_prose_ends_them() {
-    use markgo::markdown::Syntax;
+    use markverse::markdown::Syntax;
     let link = |source: &str| {
         Syntax::parse(source)
             .inlines

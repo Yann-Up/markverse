@@ -91,7 +91,7 @@ fn write_temp(path: &Path, source: &str, permissions: Option<Permissions>) -> io
     }
     for _ in 0..100 {
         let name = parent.join(format!(
-            ".markgo-native-{}-{}.tmp",
+            ".markverse-native-{}-{}.tmp",
             std::process::id(),
             TEMP_ID.fetch_add(1, Ordering::Relaxed)
         ));
@@ -175,7 +175,7 @@ fn is_markdown_file(path: &Path) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case("md") || s.eq_ignore_ascii_case("markdown"))
 }
 
-/// Lists a folder recursively for MarkGo's file shelf:
+/// Lists a folder recursively for MarkVerse's file shelf:
 /// - Folders first, then Markdown files, sorted naturally (case-insensitive).
 /// - Automatically prunes hidden/build folders and any subdirectory subtree
 ///   containing zero Markdown documents so the shelf stays clean and every
@@ -270,7 +270,7 @@ mod tests {
     #[test]
     fn list_folder_sorts_dirs_first_and_prunes_non_markdown_subdirs() {
         let root = std::env::temp_dir().join(format!(
-            "markgo-folder-test-{}",
+            "markverse-folder-test-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

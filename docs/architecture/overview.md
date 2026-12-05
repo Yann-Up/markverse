@@ -6,7 +6,7 @@ The root Cargo package is the only client. The default `desktop` feature uses GP
 
 `document` owns UTF-8 source, selection, history and composition. `markdown` identifies parser-confirmed ranges; `projection` uses sparse hidden intervals; `editing` performs source transactions. There is no rich-text serializer. Unsupported structures stay literal.
 
-`desktop/writer` owns UTF-16 text-service callbacks, grapheme movement, shaping/wrapping, selection and task/code controls. Reading uses Kit TextView and source-to-rendered anchors. Remote images are blocked; local paths resolve against the document. Native input/accessibility still require acceptance because MarkGo owns the editor model.
+`desktop/writer` owns UTF-16 text-service callbacks, grapheme movement, shaping/wrapping, selection and task/code controls. Reading uses Kit TextView and source-to-rendered anchors. Remote images are blocked; local paths resolve against the document. Native input/accessibility still require acceptance because MarkVerse owns the editor model.
 
 Each tab retains Writer state, original disk bytes and an optional guarded disk snapshot. Outline, search and file operations use source offsets. Search reconciles scope against an immutable baseline; cross-boundary changes invalidate scope rather than widening replacement.
 
@@ -20,7 +20,7 @@ Recovery stores committed source, original bytes, cursor, view/scroll, active ta
 
 Normal exit waits for its final keep/save/discard checkpoint. Discard prepares serialized state without destroying live buffers; save-all is sequential and cancellation cancels exit. The OS shutdown callback attempts the latest snapshot through the same ordered writer. GPUI imposes a timeout and cannot cancel OS shutdown. Force-kill/power loss can lose changes since the previous checkpoint. Undo history is not persisted.
 
-Settings/session files remain under `MarkGo/native` in the platform configuration directory. On first use, absent native files can read the previous known MarkGo/session.json and MarkGo/appearance.json locations. Source files remain intact; subsequent writes use MarkGo/native. Unknown versions block migration instead of creating an empty journal. Other application directories are not searched. Unknown/corrupt journals disable writes. Concurrent instances do not coordinate UI state; external-change guards reject conflicting journals.
+Settings/session files remain under `MarkVerse/native` in the platform configuration directory. On first use, absent native files can read the previous known MarkVerse/session.json and MarkVerse/appearance.json locations. Source files remain intact; subsequent writes use MarkVerse/native. Unknown versions block migration instead of creating an empty journal. Other application directories are not searched. Unknown/corrupt journals disable writes. Concurrent instances do not coordinate UI state; external-change guards reject conflicting journals.
 
 ## Workbench and verification
 

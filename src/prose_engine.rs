@@ -1,4 +1,4 @@
-//! MarkGo's structured ProseMirror editor engine.
+//! MarkVerse's structured ProseMirror editor engine.
 //!
 //! Wraps the headless [`crate::rich_editor`] kernel (ProseMirror document tree,
 //! invertible transactions, Tiptap StarterKit, TableKit, task lists, input/paste
@@ -43,7 +43,7 @@ impl ProseEngine {
     pub fn from_markdown(source: &str) -> Self {
         let extensions = vec![kit::core_keymap(), kit::starter_kit(), kit::table_kit()];
         let manager = Arc::new(
-            ExtensionManager::new(extensions).expect("MarkGo ProseMirror schema is valid"),
+            ExtensionManager::new(extensions).expect("MarkVerse ProseMirror schema is valid"),
         );
         let schema = manager.schema().clone();
         let markdown = MarkdownFormat::new(MarkdownNames::default());
@@ -831,7 +831,7 @@ impl ProseEngine {
         false
     }
 
-    /// True when typing `/` should open MarkGo's slash block menu (empty ordinary paragraph).
+    /// True when typing `/` should open MarkVerse's slash block menu (empty ordinary paragraph).
     pub fn can_open_slash(&self) -> bool {
         let sel = self.state.selection();
         if !sel.empty() || self.preedit.is_some() {
@@ -1781,12 +1781,12 @@ mod tests {
 
     #[test]
     fn markdown_roundtrip_preserves_tables_tasks_code_and_headings() {
-        let src = "# MarkGo\n\n**bold** and `code`\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n- [x] done\n- [ ] todo\n\n```rust\nlet x = 1;\n```\n";
+        let src = "# MarkVerse\n\n**bold** and `code`\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n- [x] done\n- [ ] todo\n\n```rust\nlet x = 1;\n```\n";
         let mut engine = ProseEngine::from_markdown(src);
         assert_eq!(engine.headings().len(), 1);
-        assert_eq!(engine.headings()[0].2, "MarkGo");
+        assert_eq!(engine.headings()[0].2, "MarkVerse");
         let md = engine.to_markdown();
-        assert!(md.contains("# MarkGo"));
+        assert!(md.contains("# MarkVerse"));
         assert!(md.contains("**bold**"));
         assert!(md.contains("| A | B |"));
         assert!(md.contains("let x = 1;"));
@@ -1823,9 +1823,9 @@ mod tests {
         assert_eq!(engine.selected_text(), "hello");
         assert!(engine.insert_text("*"));
         assert!(engine.is_mark_active("italic"));
-        assert!(engine.paste_text("https://markgo.dev"));
+        assert!(engine.paste_text("https://markverse.dev"));
         assert!(engine.is_mark_active("link"));
-        assert!(engine.to_markdown().contains("https://markgo.dev"));
+        assert!(engine.to_markdown().contains("https://markverse.dev"));
     }
 
     #[test]
@@ -1873,7 +1873,7 @@ mod tests {
 
     #[test]
     fn copy_and_paste_preserve_full_markdown_formatting_and_crlf() {
-        let src = "# 主标题\r\n\r\n包含**加粗**、*斜体*、`行内代码` 与 [链接](https://markgo.dev)。\r\n\r\n- [x] 已完成\r\n- [ ] 待办\r\n\r\n| 列A | 列B |\r\n| --- | --- |\r\n| 一 | 二 |\r\n\r\n```rust\r\nlet x = 1;\r\n```\r\n";
+        let src = "# 主标题\r\n\r\n包含**加粗**、*斜体*、`行内代码` 与 [链接](https://markverse.dev)。\r\n\r\n- [x] 已完成\r\n- [ ] 待办\r\n\r\n| 列A | 列B |\r\n| --- | --- |\r\n| 一 | 二 |\r\n\r\n```rust\r\nlet x = 1;\r\n```\r\n";
         let mut src_doc = ProseEngine::from_markdown(src);
         src_doc.select_all();
         let copied = src_doc.selected_markdown();
@@ -1889,7 +1889,7 @@ mod tests {
         assert!(out.contains("# 主标题"), "out={out:?}");
         assert!(out.contains("**加粗**"), "out={out:?}");
         assert!(out.contains("`行内代码`"), "out={out:?}");
-        assert!(out.contains("[链接](https://markgo.dev)"), "out={out:?}");
+        assert!(out.contains("[链接](https://markverse.dev)"), "out={out:?}");
         assert!(out.contains("- [x] 已完成"), "out={out:?}");
         assert!(out.contains("| 列A | 列B |"), "out={out:?}");
         assert!(out.contains("```rust"), "out={out:?}");

@@ -211,7 +211,7 @@ impl Preferences {
         let header = lines.next();
         if !matches!(
             header,
-            Some("markgo-appearance-v1" | "markgo-appearance-v2")
+            Some("markgo-appearance-v1" | "markgo-appearance-v2" | "markverse-appearance-v2")
         ) {
             return Err(io::Error::other("外观配置版本不受支持，保留原文件"));
         }
@@ -364,7 +364,7 @@ impl Preferences {
         let serif = prose_font == ProseFont::Serif;
         let system = self.appearance == AppearanceMode::System;
         format!(
-            "markgo-appearance-v2\n\
+            "markverse-appearance-v2\n\
 theme={}\n\
 appearance={}\n\
 system={}\n\
@@ -442,6 +442,11 @@ impl Store {
         if store.snapshot.is_none()
             && let Some(previous) = previous
         {
+            if let Ok(snapshot) = storage::open_bounded(&previous, 64 * 1024)
+                && let Ok(parsed) = Preferences::parse(&snapshot.source)
+            {
+                return Ok((store, parsed));
+            }
             #[derive(serde::Deserialize)]
             #[serde(deny_unknown_fields)]
             struct Appearance {
@@ -533,7 +538,7 @@ impl Store {
         Ok(self)
     }
 }
-pub fn path() -> Option<PathBuf> {
+fn config_base() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     let base = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -548,7 +553,16 @@ pub fn path() -> Option<PathBuf> {
                 .map(PathBuf::from)
                 .map(|p| p.join(".config"))
         });
-    base.map(|p| p.join("MarkGo/native/appearance.conf"))
+    base
+}
+
+pub fn path() -> Option<PathBuf> {
+    config_base().map(|p| p.join("MarkVerse/native/appearance.conf"))
+}
+
+/// Legacy MarkGo settings path checked read-only when upgrading to MarkVerse.
+pub fn legacy_path() -> Option<PathBuf> {
+    config_base().map(|p| p.join("MarkGo/native/appearance.conf"))
 }
 
 #[cfg(test)]

@@ -16,7 +16,7 @@ use gpui_kit::{App, Window};
 #[cfg(target_os = "linux")]
 use gpui_kit::{Decorations, WindowButton, WindowButtonLayout};
 
-/// Unified MarkGo titlebar height in DIP across platforms.
+/// Unified MarkVerse titlebar height in DIP across platforms.
 pub const TITLEBAR_HEIGHT: f32 = 38.0;
 
 /// Vertical and horizontal origin of macOS native traffic light buttons inside

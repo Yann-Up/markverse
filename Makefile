@@ -14,13 +14,13 @@ test:
 	cargo test --locked --no-default-features
 
 build:
-	cargo build --locked --release --bin markgo
+	cargo build --locked --release --bin markverse
 
 dev:
-	cargo run --locked --bin markgo
+	cargo run --locked --bin markverse
 
 preview:
-	cargo run --locked --bin markgo -- --preview
+	cargo run --locked --bin markverse -- --preview
 
 render-check:
 	cargo run --locked --features render-check --example render_check -- build/gpui-evidence
@@ -28,7 +28,7 @@ render-check:
 # Compatibility aliases for existing Rust contributor scripts.
 native-check: check
 native-build:
-	cargo build --locked --bin markgo
+	cargo build --locked --bin markverse
 native-dev: dev
 native-preview: preview
 native-render-check: render-check

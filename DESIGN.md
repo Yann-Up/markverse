@@ -1,10 +1,10 @@
-# MarkGo design contract
+# MarkVerse design contract
 
 Version 4 · 2026-12-04 · Effortlessly graceful — dual-mode native Markdown preview & immersive writing
 
-MarkGo's overarching aesthetic tone is **effortless modern grace ("like poetry" in rhythm and flow — never archaic or ornate)**. Elegance is felt in how naturally the product responds when you read and express ideas: zero friction, calm unhurried motion (`140–220ms` ease-out, never bouncy), generous modern whitespace, clean direct copy, and chrome that quietly steps back while you write and returns smoothly the moment you reach for a tool.
+MarkVerse's overarching aesthetic tone is **effortless modern grace ("like poetry" in rhythm and flow — never archaic or ornate)**. Elegance is felt in how naturally the product responds when you read and express ideas: zero friction, calm unhurried motion (`140–220ms` ease-out, never bouncy), generous modern whitespace, clean direct copy, and chrome that quietly steps back while you write and returns smoothly the moment you reach for a tool.
 
-MarkGo serves two tightly connected local-first desktop scenarios on one unified, borderless sheet of paper:
+MarkVerse serves two tightly connected local-first desktop scenarios on one unified, borderless sheet of paper:
 
 1. **Instant Preview (Reader)**: Double-clicking any local `.md` file opens in milliseconds into a read-only, publication-grade preview that protects files from accidental edits while offering crisp modern typography, a subtle `1.5px` top reading progress line on scroll, outline navigation, code copy, tables, callouts, images, search and export.
 2. **Immersive Writing (Editor)**: Creating a new document—or switching seamlessly from Preview with zero layout jump—opens a distraction-free block-ergonomic Markdown editor (`/` grouped slash menu with visual preview, contextual selection bubble bar, per-item list & block drag reordering, native tables, auto-quiet typing chrome that softly fades edge controls while typing and wakes on pointer movement, focus/typewriter modes, and Markdown source view). Future opt-in local/BYOK AI assistance (read-only companion in Preview; single-undo transaction assist in Writing) will attach cleanly to the structured AST without cluttering the default paper canvas.
@@ -13,7 +13,7 @@ Its character comes from refined modern typography, generous whitespace, smooth 
 
 ## Authority and scope
 
-Read this file before designing or changing a visible MarkGo surface. It is the single authority for product design, alongside the engineering constraints in [AGENTS.md](AGENTS.md). It applies to the ordinary application and shared controls in Writing Preview. The preview remains an isolated sample application.
+Read this file before designing or changing a visible MarkVerse surface. It is the single authority for product design, alongside the engineering constraints in [AGENTS.md](AGENTS.md). It applies to the ordinary application and shared controls in Writing Preview. The preview remains an isolated sample application.
 
 Distinguish three kinds of information:
 

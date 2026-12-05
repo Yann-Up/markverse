@@ -51,7 +51,7 @@ fn escape_html(input: &str) -> String {
 }
 
 /// Render a Markdown document into a complete, offline-ready HTML5 file with
-/// MarkGo's active theme colors, responsive table of contents and print styles.
+/// MarkVerse's active theme colors, responsive table of contents and print styles.
 pub fn to_html(title: &str, source: &str, theme: ExportTheme) -> String {
     let mut body = String::with_capacity(source.len() * 2);
     let mut toc: Vec<(u8, String, String)> = Vec::new();

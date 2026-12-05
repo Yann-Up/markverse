@@ -1,3 +1,3 @@
 fn main() {
-    markgo::desktop::run();
+    markverse::desktop::run();
 }

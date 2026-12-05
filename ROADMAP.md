@@ -1,4 +1,4 @@
-# MarkGo roadmap
+# MarkVerse roadmap
 
 Direction, not release promises. Current behavior is in the [writing guide](docs/writing.md); acceptance is in [beta gates](docs/development/beta-delivery.md).
 

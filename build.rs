@@ -6,9 +6,9 @@ use std::{
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=resources/markgo.rc");
-    println!("cargo:rerun-if-changed=resources/markgo.ico");
-    println!("cargo:rerun-if-changed=resources/markgo-doc.ico");
+    println!("cargo:rerun-if-changed=resources/markverse.rc");
+    println!("cargo:rerun-if-changed=resources/markverse.ico");
+    println!("cargo:rerun-if-changed=resources/markverse-doc.ico");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         // Match the native UI stack budget on macOS. Reserve address space;
@@ -22,19 +22,19 @@ fn main() {
         println!("cargo:rustc-link-arg={stack_arg}");
 
         if is_msvc && let Some(res_path) = compile_windows_resources() {
-            println!("cargo:rustc-link-arg-bin=markgo={}", res_path.display());
+            println!("cargo:rustc-link-arg-bin=markverse={}", res_path.display());
         }
     }
 }
 
 fn compile_windows_resources() -> Option<PathBuf> {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").ok()?);
-    let rc_file = manifest_dir.join("resources").join("markgo.rc");
+    let rc_file = manifest_dir.join("resources").join("markverse.rc");
     if !rc_file.is_file() {
         return None;
     }
     let out_dir = PathBuf::from(env::var("OUT_DIR").ok()?);
-    let res_file = out_dir.join("markgo.res");
+    let res_file = out_dir.join("markverse.res");
     let rc_exe = find_rc_exe()?;
 
     let status = Command::new(&rc_exe)
@@ -50,7 +50,7 @@ fn compile_windows_resources() -> Option<PathBuf> {
     if status.success() && res_file.is_file() {
         Some(res_file)
     } else {
-        println!("cargo:warning=rc.exe failed to compile resources/markgo.rc");
+        println!("cargo:warning=rc.exe failed to compile resources/markverse.rc");
         None
     }
 }

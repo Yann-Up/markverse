@@ -12,14 +12,14 @@ for option in "$@"; do
     esac
 done
 cd "$repo_dir"
-if [ "$profile" = release ]; then cargo build --locked --release --bin markgo; else cargo build --locked --bin markgo; fi
-name=MarkGo
-identifier=dev.markgo.app
-launcher=markgo
-if [ "$preview" = 1 ]; then name="MarkGo GPUI Preview"; identifier=dev.markgo.writing-preview; fi
+if [ "$profile" = release ]; then cargo build --locked --release --bin markverse; else cargo build --locked --bin markverse; fi
+name=MarkVerse
+identifier=dev.markverse.app
+launcher=markverse
+if [ "$preview" = 1 ]; then name="MarkVerse GPUI Preview"; identifier=dev.markverse.writing-preview; fi
 bundle="$repo_dir/build/$name.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources/Licenses"
-cp "target/$profile/markgo" "$bundle/Contents/MacOS/markgo-bin"
+cp "target/$profile/markverse" "$bundle/Contents/MacOS/markverse-bin"
 cp resources/icon.png "$bundle/Contents/Resources/icon.png"
 cp LICENSE THIRD_PARTY.md THIRD_PARTY_NOTICES.md NOTICE "$bundle/Contents/Resources/Licenses/"
 cp LICENSES/* "$bundle/Contents/Resources/Licenses/"
@@ -27,27 +27,27 @@ if [ "$preview" = 1 ]; then
     cat > "$bundle/Contents/MacOS/$launcher" <<'LAUNCHER'
 #!/bin/sh
 bundle_bin=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-exec "$bundle_bin/markgo-bin" --preview
+exec "$bundle_bin/markverse-bin" --preview
 LAUNCHER
 else
     cat > "$bundle/Contents/MacOS/$launcher" <<'LAUNCHER'
 #!/bin/sh
 bundle_bin=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-exec "$bundle_bin/markgo-bin" "$@"
+exec "$bundle_bin/markverse-bin" "$@"
 LAUNCHER
 fi
 chmod +x "$bundle/Contents/MacOS/$launcher"
 icon=icon.png
 if command -v iconutil >/dev/null 2>&1 && command -v sips >/dev/null 2>&1; then
-    iconset="$repo_dir/build/MarkGo.iconset"
+    iconset="$repo_dir/build/MarkVerse.iconset"
     mkdir -p "$iconset"
     for size in 16 32 128 256 512; do
         sips -z "$size" "$size" resources/icon.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
         doubled=$((size * 2))
         sips -z "$doubled" "$doubled" resources/icon.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
     done
-    iconutil -c icns "$iconset" -o "$bundle/Contents/Resources/MarkGo.icns"
-    icon=MarkGo.icns
+    iconutil -c icns "$iconset" -o "$bundle/Contents/Resources/MarkVerse.icns"
+    icon=MarkVerse.icns
 fi
 cat > "$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -85,5 +85,5 @@ PLIST
 fi
 printf '</dict></plist>\n' >> "$bundle/Contents/Info.plist"
 plutil -lint "$bundle/Contents/Info.plist"
-if [ "$preview" = 0 ]; then ditto -c -k --sequesterRsrc --keepParent "$bundle" "$repo_dir/build/MarkGo-macos.zip"; fi
+if [ "$preview" = 0 ]; then ditto -c -k --sequesterRsrc --keepParent "$bundle" "$repo_dir/build/MarkVerse-macos.zip"; fi
 printf 'Built: %s\n' "$bundle"

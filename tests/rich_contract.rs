@@ -1,4 +1,4 @@
-use markgo::{
+use markverse::{
     document::Selection,
     editing::Editor,
     markdown::Block,
@@ -14,7 +14,7 @@ struct Dir(PathBuf);
 impl Dir {
     fn new() -> Self {
         let p = std::env::temp_dir().join(format!(
-            "markgo-rust-contract-{}-{}",
+            "markverse-rust-contract-{}-{}",
             std::process::id(),
             ID.fetch_add(1, Ordering::Relaxed)
         ));
@@ -55,7 +55,7 @@ fn rich_ranges_preserve_source_and_unicode_mappings() {
 }
 #[test]
 fn table_row_column_align_operations_are_single_undoable_transactions() {
-    use markgo::markdown::Align;
+    use markverse::markdown::Align;
     let source = "| 名称 | 数量 |\n|:-----|-----:|\n| 苹果 | 3 |\n| 梨 | 10 |\n";
     let mut e = Editor::new(source);
     let table = e.table_at(5).unwrap();
@@ -166,7 +166,7 @@ fn backspace_at_code_body_start_consumes_the_fence_pair() {
 
 #[test]
 fn word_moves_edges_and_deletes_whole_runs() {
-    use markgo::editing::word_edge;
+    use markverse::editing::word_edge;
     assert_eq!(word_edge("hello world", 0, true), 6);
     assert_eq!(word_edge("hello world", 11, false), 6);
     assert_eq!(word_edge("中文 test", 0, true), "中文 ".len());
@@ -405,7 +405,7 @@ fn out_of_order_checkpoints_cannot_resurrect_discarded_drafts() {
     let dir = Dir::new();
     let path = dir.0.join("session.json");
     let (journal, _) = Journal::load(path.clone()).unwrap();
-    let mut ordered = markgo::session::OrderedJournal::new(journal);
+    let mut ordered = markverse::session::OrderedJournal::new(journal);
     ordered.write(2, Session::default()).unwrap();
     let obsolete = Session {
         documents: vec![Draft {
@@ -478,7 +478,7 @@ fn migration_reads_previous_settings_and_drafts_without_overwriting_them() {
     let original = r#"{"theme":"sakura","fontSize":20,"width":840,"serif":true}"#;
     std::fs::write(&old, original).unwrap();
     let (store, prefs) =
-        markgo::preferences::Store::load_with_fallback(new, Some(old.clone())).unwrap();
+        markverse::preferences::Store::load_with_fallback(new, Some(old.clone())).unwrap();
     assert_eq!(prefs.theme, "sakura");
     assert!(prefs.serif);
     assert_eq!(prefs.column, 840);
@@ -542,7 +542,8 @@ fn table_tab_navigates_cells_and_appends_row_at_end() {
 #[test]
 fn themed_html_export_renders_toc_tables_and_sanitizes_links() {
     let src = "# 主标题\n\n## 表格章节\n\n| 列1 | 列2 |\n| :--- | ---: |\n| 左 | 右 |\n\n[危险](javascript:alert(1))\n";
-    let html = markgo::export::to_html("演示.md", src, markgo::export::ExportTheme::default());
+    let html =
+        markverse::export::to_html("演示.md", src, markverse::export::ExportTheme::default());
     assert!(html.contains("<title>演示</title>"));
     assert!(html.contains("class=\"toc\""));
     assert!(html.contains("<table>"));
@@ -553,7 +554,7 @@ fn themed_html_export_renders_toc_tables_and_sanitizes_links() {
 
 #[test]
 fn standalone_image_ast_extracts_alt_and_url() {
-    let syntax = markgo::markdown::Syntax::parse("![架构图](assets/diagram.png)\n");
+    let syntax = markverse::markdown::Syntax::parse("![架构图](assets/diagram.png)\n");
     assert_eq!(syntax.images.len(), 1);
     assert_eq!(syntax.images[0].alt, "架构图");
     assert_eq!(syntax.images[0].url, "assets/diagram.png");

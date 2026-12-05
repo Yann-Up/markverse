@@ -176,10 +176,13 @@ impl Workbench {
             return;
         };
         let job = c.background_executor().spawn(async move {
-            let previous = path
-                .parent()
-                .and_then(|p| p.parent())
-                .map(|p| p.join("appearance.json"));
+            let previous = preferences::legacy_path()
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    path.parent()
+                        .and_then(|p| p.parent())
+                        .map(|p| p.join("appearance.json"))
+                });
             preferences::Store::load_with_fallback(path, previous)
         });
         c.spawn_in(w, async move |this, c| {

@@ -794,7 +794,7 @@ impl Workbench {
                                     })
                                     .text_color(rgb(fp.muted))
                                     .child(
-                                        "fn markgo(clarity: f32) -> &'static str { \"graceful\" }",
+                                        "fn markverse(clarity: f32) -> &'static str { \"graceful\" }",
                                     ),
                             ),
                     )
@@ -1372,7 +1372,7 @@ impl Workbench {
             .id("panel-layer")
             .occlude()
             .track_focus(&self.panel_focus)
-            .key_context("MarkGoModal")
+            .key_context("MarkVerseModal")
             .on_action(cx.listener(|s, _: &super::Dismiss, w, c| s.dismiss(w, c)))
             .on_key_down(cx.listener(|s, event: &KeyDownEvent, w, c| {
                 if s.font_picker.is_none() {

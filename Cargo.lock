@@ -4207,33 +4207,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "markgo"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "gpui-kit",
- "html5ever",
- "log",
- "markdown",
- "markgo-win-jumplist",
- "markup5ever_rcdom",
- "pulldown-cmark",
- "regex",
- "serde",
- "serde_json",
- "syntect",
- "unicode-segmentation",
- "url",
-]
-
-[[package]]
-name = "markgo-win-jumplist"
-version = "0.1.0"
-dependencies = [
- "windows 0.62.2",
-]
-
-[[package]]
 name = "markup5ever"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4257,6 +4230,33 @@ dependencies = [
  "markup5ever",
  "tendril",
  "xml5ever",
+]
+
+[[package]]
+name = "markverse"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "gpui-kit",
+ "html5ever",
+ "log",
+ "markdown",
+ "markup5ever_rcdom",
+ "markverse-win-jumplist",
+ "pulldown-cmark",
+ "regex",
+ "serde",
+ "serde_json",
+ "syntect",
+ "unicode-segmentation",
+ "url",
+]
+
+[[package]]
+name = "markverse-win-jumplist"
+version = "0.1.0"
+dependencies = [
+ "windows 0.62.2",
 ]
 
 [[package]]

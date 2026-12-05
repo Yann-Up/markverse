@@ -19,7 +19,7 @@ use gpui_kit::{
 use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
 
 actions!(
-    markgo_writer,
+    markverse_writer,
     [
         Left,
         Right,
@@ -67,75 +67,79 @@ actions!(
 
 pub fn bind(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("left", Left, Some("MarkGoWriter")),
-        KeyBinding::new("right", Right, Some("MarkGoWriter")),
-        KeyBinding::new("up", Up, Some("MarkGoWriter")),
-        KeyBinding::new("down", Down, Some("MarkGoWriter")),
-        KeyBinding::new("shift-left", SelectLeft, Some("MarkGoWriter")),
-        KeyBinding::new("shift-right", SelectRight, Some("MarkGoWriter")),
-        KeyBinding::new("shift-up", SelectUp, Some("MarkGoWriter")),
-        KeyBinding::new("shift-down", SelectDown, Some("MarkGoWriter")),
-        KeyBinding::new("home", Home, Some("MarkGoWriter")),
-        KeyBinding::new("end", End, Some("MarkGoWriter")),
-        KeyBinding::new("shift-home", SelectHome, Some("MarkGoWriter")),
-        KeyBinding::new("shift-end", SelectEnd, Some("MarkGoWriter")),
-        KeyBinding::new("backspace", Backspace, Some("MarkGoWriter")),
-        KeyBinding::new("delete", Delete, Some("MarkGoWriter")),
-        KeyBinding::new("ctrl-left", WordLeft, Some("MarkGoWriter")),
-        KeyBinding::new("ctrl-right", WordRight, Some("MarkGoWriter")),
-        KeyBinding::new("alt-left", WordLeft, Some("MarkGoWriter")),
-        KeyBinding::new("alt-right", WordRight, Some("MarkGoWriter")),
-        KeyBinding::new("ctrl-shift-left", SelectWordLeft, Some("MarkGoWriter")),
-        KeyBinding::new("ctrl-shift-right", SelectWordRight, Some("MarkGoWriter")),
-        KeyBinding::new("alt-shift-left", SelectWordLeft, Some("MarkGoWriter")),
-        KeyBinding::new("alt-shift-right", SelectWordRight, Some("MarkGoWriter")),
-        KeyBinding::new("ctrl-backspace", DeleteWordBackward, Some("MarkGoWriter")),
-        KeyBinding::new("ctrl-delete", DeleteWordForward, Some("MarkGoWriter")),
-        KeyBinding::new("alt-backspace", DeleteWordBackward, Some("MarkGoWriter")),
-        KeyBinding::new("alt-delete", DeleteWordForward, Some("MarkGoWriter")),
-        KeyBinding::new("enter", Enter, Some("MarkGoWriter")),
-        KeyBinding::new("tab", Tab, Some("MarkGoWriter")),
-        KeyBinding::new("shift-tab", Outdent, Some("MarkGoWriter")),
-        KeyBinding::new("cmd-enter", ToggleTask, Some("MarkGoWriter")),
-        KeyBinding::new("ctrl-enter", ToggleTask, Some("MarkGoWriter")),
-        KeyBinding::new("cmd-shift-x", Strike, Some("MarkGoWriter")),
-        KeyBinding::new("ctrl-shift-x", Strike, Some("MarkGoWriter")),
-        KeyBinding::new("escape", Escape, Some("MarkGoWriter")),
-        KeyBinding::new("cmd-0", Paragraph, Some("MarkGoWriter")),
-        KeyBinding::new("ctrl-0", Paragraph, Some("MarkGoWriter")),
-        KeyBinding::new("cmd-1", HeadingOne, Some("MarkGoWriter")),
-        KeyBinding::new("ctrl-1", HeadingOne, Some("MarkGoWriter")),
-        KeyBinding::new("cmd-2", HeadingTwo, Some("MarkGoWriter")),
-        KeyBinding::new("ctrl-2", HeadingTwo, Some("MarkGoWriter")),
-        KeyBinding::new("cmd-3", HeadingThree, Some("MarkGoWriter")),
-        KeyBinding::new("ctrl-3", HeadingThree, Some("MarkGoWriter")),
+        KeyBinding::new("left", Left, Some("MarkVerseWriter")),
+        KeyBinding::new("right", Right, Some("MarkVerseWriter")),
+        KeyBinding::new("up", Up, Some("MarkVerseWriter")),
+        KeyBinding::new("down", Down, Some("MarkVerseWriter")),
+        KeyBinding::new("shift-left", SelectLeft, Some("MarkVerseWriter")),
+        KeyBinding::new("shift-right", SelectRight, Some("MarkVerseWriter")),
+        KeyBinding::new("shift-up", SelectUp, Some("MarkVerseWriter")),
+        KeyBinding::new("shift-down", SelectDown, Some("MarkVerseWriter")),
+        KeyBinding::new("home", Home, Some("MarkVerseWriter")),
+        KeyBinding::new("end", End, Some("MarkVerseWriter")),
+        KeyBinding::new("shift-home", SelectHome, Some("MarkVerseWriter")),
+        KeyBinding::new("shift-end", SelectEnd, Some("MarkVerseWriter")),
+        KeyBinding::new("backspace", Backspace, Some("MarkVerseWriter")),
+        KeyBinding::new("delete", Delete, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-left", WordLeft, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-right", WordRight, Some("MarkVerseWriter")),
+        KeyBinding::new("alt-left", WordLeft, Some("MarkVerseWriter")),
+        KeyBinding::new("alt-right", WordRight, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-shift-left", SelectWordLeft, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-shift-right", SelectWordRight, Some("MarkVerseWriter")),
+        KeyBinding::new("alt-shift-left", SelectWordLeft, Some("MarkVerseWriter")),
+        KeyBinding::new("alt-shift-right", SelectWordRight, Some("MarkVerseWriter")),
+        KeyBinding::new(
+            "ctrl-backspace",
+            DeleteWordBackward,
+            Some("MarkVerseWriter"),
+        ),
+        KeyBinding::new("ctrl-delete", DeleteWordForward, Some("MarkVerseWriter")),
+        KeyBinding::new("alt-backspace", DeleteWordBackward, Some("MarkVerseWriter")),
+        KeyBinding::new("alt-delete", DeleteWordForward, Some("MarkVerseWriter")),
+        KeyBinding::new("enter", Enter, Some("MarkVerseWriter")),
+        KeyBinding::new("tab", Tab, Some("MarkVerseWriter")),
+        KeyBinding::new("shift-tab", Outdent, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-enter", ToggleTask, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-enter", ToggleTask, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-shift-x", Strike, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-shift-x", Strike, Some("MarkVerseWriter")),
+        KeyBinding::new("escape", Escape, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-0", Paragraph, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-0", Paragraph, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-1", HeadingOne, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-1", HeadingOne, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-2", HeadingTwo, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-2", HeadingTwo, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-3", HeadingThree, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-3", HeadingThree, Some("MarkVerseWriter")),
     ]);
     for modifier in ["cmd", "ctrl"] {
         cx.bind_keys([
             KeyBinding::new(
                 if modifier == "cmd" { "cmd-a" } else { "ctrl-a" },
                 SelectAll,
-                Some("MarkGoWriter"),
+                Some("MarkVerseWriter"),
             ),
             KeyBinding::new(
                 if modifier == "cmd" { "cmd-c" } else { "ctrl-c" },
                 Copy,
-                Some("MarkGoWriter"),
+                Some("MarkVerseWriter"),
             ),
             KeyBinding::new(
                 if modifier == "cmd" { "cmd-x" } else { "ctrl-x" },
                 Cut,
-                Some("MarkGoWriter"),
+                Some("MarkVerseWriter"),
             ),
             KeyBinding::new(
                 if modifier == "cmd" { "cmd-v" } else { "ctrl-v" },
                 Paste,
-                Some("MarkGoWriter"),
+                Some("MarkVerseWriter"),
             ),
             KeyBinding::new(
                 if modifier == "cmd" { "cmd-z" } else { "ctrl-z" },
                 Undo,
-                Some("MarkGoWriter"),
+                Some("MarkVerseWriter"),
             ),
             KeyBinding::new(
                 if modifier == "cmd" {
@@ -144,22 +148,22 @@ pub fn bind(cx: &mut App) {
                     "ctrl-shift-z"
                 },
                 Redo,
-                Some("MarkGoWriter"),
+                Some("MarkVerseWriter"),
             ),
             KeyBinding::new(
                 if modifier == "cmd" { "cmd-b" } else { "ctrl-b" },
                 Bold,
-                Some("MarkGoWriter"),
+                Some("MarkVerseWriter"),
             ),
             KeyBinding::new(
                 if modifier == "cmd" { "cmd-i" } else { "ctrl-i" },
                 Italic,
-                Some("MarkGoWriter"),
+                Some("MarkVerseWriter"),
             ),
             KeyBinding::new(
                 if modifier == "cmd" { "cmd-e" } else { "ctrl-e" },
                 InlineCode,
-                Some("MarkGoWriter"),
+                Some("MarkVerseWriter"),
             ),
             KeyBinding::new(
                 if modifier == "cmd" {
@@ -168,7 +172,7 @@ pub fn bind(cx: &mut App) {
                     "ctrl-home"
                 },
                 DocumentHome,
-                Some("MarkGoWriter"),
+                Some("MarkVerseWriter"),
             ),
             KeyBinding::new(
                 if modifier == "cmd" {
@@ -177,7 +181,7 @@ pub fn bind(cx: &mut App) {
                     "ctrl-end"
                 },
                 DocumentEnd,
-                Some("MarkGoWriter"),
+                Some("MarkVerseWriter"),
             ),
         ]);
     }
@@ -1619,7 +1623,7 @@ impl Render for Writer {
             .id("writer")
             .role(Role::MultilineTextInput)
             .aria_label("Markdown 文档")
-            .key_context("MarkGoWriter")
+            .key_context("MarkVerseWriter")
             .track_focus(&self.focus)
             .relative()
             .size_full()

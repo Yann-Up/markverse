@@ -18,7 +18,7 @@ use theme::THEME_FAMILIES;
 pub use workbench::Workbench;
 
 actions!(
-    markgo,
+    markverse,
     [
         NewDocument,
         NewWindow,
@@ -44,7 +44,7 @@ actions!(
     ]
 );
 
-pub const SAMPLE: &str = "# MarkGo — 一张安静而趁手的纸\n\n写作需要的，不是堆满按钮的控制台，而是一张安静、克制、随时响应思路的纸。选中任意文字即可浮现**快捷格式条**，在空行输入 `/` 即可插入块，按 `Ctrl+P` 打开全局命令面板。\n\n> [!TIP]\n> 选中任意文字后输入 `*`、`~`、`=` 或 `` ` `` 可一键包裹样式；粘贴网页链接到选中文字上会自动转为超链接。\n\n## 所见即所得，依然保留纯文本\n\n每一份文档都是标准本地 Markdown，支持**加粗**、_斜体_、~~删除线~~、`行内代码` 与嵌套块结构。点击下方任意表格单元格即可**原地直接编辑**，表格始终保持清晰网格，按 `Tab` 键在格间流转：\n\n| 能力 | 快捷方式 | 说明 |\n| --- | --- | --- |\n| 全局命令面板 | Ctrl+P | 切文档、跳大纲、换主题、导出 |\n| 段落聚焦模式 | F8 | 当前段落清晰，上下文柔和淡化 |\n| 打字机模式 | F9 | 光标始终停留在屏幕黄金中线 |\n| 主题化导出 | Ctrl+Shift+E | 导出带目录与配色的独立 HTML |\n\n---\n\n## 写作清单与结构块\n\n- [x] 纯 Rust + GPUI 原生渲染，零 WebView 与 Electron 负担\n- [x] 真正的 ProseMirror 文档树内核：表格原地编辑、行号代码卡片、Callout 与 8 套明暗双生主题\n- [ ] 在这里写下你的下一段想法\n\n> 好的写作工具应当退到文字背后——平时隐身，需要时触手可及。\n\n```rust\nfn write_calmly(thought: &str) -> String {\n    format!(\"# {thought}\\n\\n保留文字本来的样子。\")\n}\n```\n";
+pub const SAMPLE: &str = "# MarkVerse — 落笔如诗，存稿如初\n\n写作需要的，不是堆满按钮的控制台，而是一张安静、克制、随时响应思路的纸。选中任意文字即可浮现**快捷格式条**，在空行输入 `/` 即可插入块，按 `Ctrl+P` 打开全局命令面板。\n\n> [!TIP]\n> 选中任意文字后输入 `*`、`~`、`=` 或 `` ` `` 可一键包裹样式；粘贴网页链接到选中文字上会自动转为超链接。\n\n## 所见即所得，依然保留纯文本\n\n每一份文档都是标准本地 Markdown，支持**加粗**、_斜体_、~~删除线~~、`行内代码` 与嵌套块结构。点击下方任意表格单元格即可**原地直接编辑**，表格始终保持清晰网格，按 `Tab` 键在格间流转：\n\n| 能力 | 快捷方式 | 说明 |\n| --- | --- | --- |\n| 全局命令面板 | Ctrl+P | 切文档、跳大纲、换主题、导出 |\n| 段落聚焦模式 | F8 | 当前段落清晰，上下文柔和淡化 |\n| 打字机模式 | F9 | 光标始终停留在屏幕黄金中线 |\n| 主题化导出 | Ctrl+Shift+E | 导出带目录与配色的独立 HTML |\n\n---\n\n## 写作清单与结构块\n\n- [x] 纯 Rust + GPUI 原生渲染，零 WebView 与 Electron 负担\n- [x] 真正的 ProseMirror 文档树内核：表格原地编辑、行号代码卡片、Callout 与 8 套明暗双生主题\n- [ ] 在这里写下你的下一段想法\n\n> 好的写作工具应当退到文字背后——平时隐身，需要时触手可及。\n\n```rust\nfn write_calmly(thought: &str) -> String {\n    format!(\"# {thought}\\n\\n保留文字本来的样子。\")\n}\n```\n";
 
 pub fn sample_document() -> String {
     if cfg!(target_os = "macos") {
@@ -65,12 +65,12 @@ pub fn init(cx: &mut App) {
             KeyBinding::new(
                 if modifier == "cmd" { "cmd-n" } else { "ctrl-n" },
                 NewDocument,
-                Some("MarkGo"),
+                Some("MarkVerse"),
             ),
             KeyBinding::new(
                 if modifier == "cmd" { "cmd-o" } else { "ctrl-o" },
                 OpenDocument,
-                Some("MarkGo"),
+                Some("MarkVerse"),
             ),
             KeyBinding::new(
                 if modifier == "cmd" {
@@ -79,12 +79,12 @@ pub fn init(cx: &mut App) {
                     "ctrl-shift-o"
                 },
                 OpenFolder,
-                Some("MarkGo"),
+                Some("MarkVerse"),
             ),
             KeyBinding::new(
                 if modifier == "cmd" { "cmd-s" } else { "ctrl-s" },
                 SaveDocument,
-                Some("MarkGo"),
+                Some("MarkVerse"),
             ),
             KeyBinding::new(
                 if modifier == "cmd" {
@@ -93,22 +93,22 @@ pub fn init(cx: &mut App) {
                     "ctrl-shift-s"
                 },
                 SaveAsDocument,
-                Some("MarkGo"),
+                Some("MarkVerse"),
             ),
             KeyBinding::new(
                 if modifier == "cmd" { "cmd-w" } else { "ctrl-w" },
                 CloseDocument,
-                Some("MarkGo"),
+                Some("MarkVerse"),
             ),
             KeyBinding::new(
                 if modifier == "cmd" { "cmd-f" } else { "ctrl-f" },
                 Search,
-                Some("MarkGo"),
+                Some("MarkVerse"),
             ),
             KeyBinding::new(
                 if modifier == "cmd" { "cmd-," } else { "ctrl-," },
                 Appearance,
-                Some("MarkGo"),
+                Some("MarkVerse"),
             ),
             KeyBinding::new(
                 if modifier == "cmd" {
@@ -117,30 +117,30 @@ pub fn init(cx: &mut App) {
                     "ctrl-\\"
                 },
                 ToggleSidebar,
-                Some("MarkGo"),
+                Some("MarkVerse"),
             ),
         ]);
     }
     cx.bind_keys([
-        KeyBinding::new("cmd-shift-n", NewWindow, Some("MarkGo")),
-        KeyBinding::new("ctrl-shift-n", NewWindow, Some("MarkGo")),
-        KeyBinding::new("cmd-k", EditLink, Some("MarkGo")),
-        KeyBinding::new("ctrl-k", EditLink, Some("MarkGo")),
-        KeyBinding::new("cmd-p", CommandPalette, Some("MarkGo")),
-        KeyBinding::new("ctrl-p", CommandPalette, Some("MarkGo")),
-        KeyBinding::new("cmd-shift-p", CommandPalette, Some("MarkGo")),
-        KeyBinding::new("ctrl-shift-p", CommandPalette, Some("MarkGo")),
-        KeyBinding::new("cmd-shift-e", ExportHtml, Some("MarkGo")),
-        KeyBinding::new("ctrl-shift-e", ExportHtml, Some("MarkGo")),
-        KeyBinding::new("f8", ToggleParagraphFocus, Some("MarkGo")),
-        KeyBinding::new("f9", ToggleTypewriter, Some("MarkGo")),
-        KeyBinding::new("cmd-shift-m", ToggleSource, Some("MarkGo")),
-        KeyBinding::new("ctrl-shift-m", ToggleSource, Some("MarkGo")),
-        KeyBinding::new("cmd-q", Quit, Some("MarkGo")),
-        KeyBinding::new("escape", Dismiss, Some("MarkGoModal")),
-        KeyBinding::new("ctrl-tab", NextDocument, Some("MarkGo")),
-        KeyBinding::new("ctrl-shift-tab", PreviousDocument, Some("MarkGo")),
-        KeyBinding::new("escape", Dismiss, Some("MarkGo")),
+        KeyBinding::new("cmd-shift-n", NewWindow, Some("MarkVerse")),
+        KeyBinding::new("ctrl-shift-n", NewWindow, Some("MarkVerse")),
+        KeyBinding::new("cmd-k", EditLink, Some("MarkVerse")),
+        KeyBinding::new("ctrl-k", EditLink, Some("MarkVerse")),
+        KeyBinding::new("cmd-p", CommandPalette, Some("MarkVerse")),
+        KeyBinding::new("ctrl-p", CommandPalette, Some("MarkVerse")),
+        KeyBinding::new("cmd-shift-p", CommandPalette, Some("MarkVerse")),
+        KeyBinding::new("ctrl-shift-p", CommandPalette, Some("MarkVerse")),
+        KeyBinding::new("cmd-shift-e", ExportHtml, Some("MarkVerse")),
+        KeyBinding::new("ctrl-shift-e", ExportHtml, Some("MarkVerse")),
+        KeyBinding::new("f8", ToggleParagraphFocus, Some("MarkVerse")),
+        KeyBinding::new("f9", ToggleTypewriter, Some("MarkVerse")),
+        KeyBinding::new("cmd-shift-m", ToggleSource, Some("MarkVerse")),
+        KeyBinding::new("ctrl-shift-m", ToggleSource, Some("MarkVerse")),
+        KeyBinding::new("cmd-q", Quit, Some("MarkVerse")),
+        KeyBinding::new("escape", Dismiss, Some("MarkVerseModal")),
+        KeyBinding::new("ctrl-tab", NextDocument, Some("MarkVerse")),
+        KeyBinding::new("ctrl-shift-tab", PreviousDocument, Some("MarkVerse")),
+        KeyBinding::new("escape", Dismiss, Some("MarkVerse")),
     ]);
 }
 #[cfg(not(target_os = "windows"))]
@@ -191,16 +191,19 @@ pub(super) fn sync_os_jump_list(recent: &[String], cx: &App) {
             .into_iter()
             .map(std::path::PathBuf::from)
             .collect();
-        let tasks = vec![markgo_win_jumplist::JumpTask {
+        let tasks = vec![markverse_win_jumplist::JumpTask {
             title: "新建窗口".into(),
-            description: "打开一个新的 MarkGo 窗口".into(),
+            description: "打开一个新的 MarkVerse 窗口".into(),
             args: "--new-window".into(),
         }];
         cx.background_executor()
             .spawn(async move {
-                if let Err(err) =
-                    markgo_win_jumplist::update_jump_list("dev.markgo.app", "最近", &files, &tasks)
-                {
+                if let Err(err) = markverse_win_jumplist::update_jump_list(
+                    "dev.markverse.app",
+                    "最近",
+                    &files,
+                    &tasks,
+                ) {
                     log::warn!("failed to update Windows Jump List: {err}");
                 }
             })
@@ -220,9 +223,9 @@ pub fn options(cx: &App) -> WindowOptions {
             cx,
         ))),
         window_min_size: Some(size(px(960.), px(640.))),
-        app_id: Some("dev.markgo.app".into()),
+        app_id: Some("dev.markverse.app".into()),
         titlebar: Some(TitlebarOptions {
-            title: Some("MarkGo".into()),
+            title: Some("MarkVerse".into()),
             appears_transparent: true,
             traffic_light_position: Some(point(
                 px(platform::MACOS_TRAFFIC_LIGHT_ORIGIN.0),
@@ -234,6 +237,7 @@ pub fn options(cx: &App) -> WindowOptions {
 }
 pub fn run() {
     let preview = std::env::args().any(|s| s == "--preview")
+        || std::env::var("MARKVERSE_EPHEMERAL").is_ok_and(|s| s == "1")
         || std::env::var("MARKGO_EPHEMERAL").is_ok_and(|s| s == "1");
     let application = application().with_assets(assets::Assets);
     // The platform may deliver file URLs before the window exists.
@@ -253,7 +257,7 @@ pub fn run() {
         if cx.windows().is_empty() {
             let mut opts = options(cx);
             if preview {
-                opts.app_id = Some("dev.markgo.writing-preview".into());
+                opts.app_id = Some("dev.markverse.writing-preview".into());
             }
             let _ = gpui_kit::open_window(opts, cx, |window, cx| {
                 cx.new(|cx| Workbench::new(preview, window, cx))
@@ -279,16 +283,16 @@ pub fn run() {
         init(cx);
         cx.set_app_identity(
             if preview {
-                "dev.markgo.writing-preview"
+                "dev.markverse.writing-preview"
             } else {
-                "dev.markgo.app"
+                "dev.markverse.app"
             },
-            "MarkGo",
+            "MarkVerse",
         );
         cx.on_action(move |_: &NewWindow, cx| {
             let mut opts = options(cx);
             if preview {
-                opts.app_id = Some("dev.markgo.writing-preview".into());
+                opts.app_id = Some("dev.markverse.writing-preview".into());
             }
             let _ = gpui_kit::open_window(opts, cx, |window, cx| {
                 cx.new(|cx| Workbench::new(preview, window, cx))
@@ -307,10 +311,10 @@ pub fn run() {
             QuitMode::LastWindowClosed
         });
         cx.set_menus([
-            Menu::new("MarkGo").items([
+            Menu::new("MarkVerse").items([
                 MenuItem::action("设置…", Appearance),
                 MenuItem::separator(),
-                MenuItem::action("退出 MarkGo", Quit),
+                MenuItem::action("退出 MarkVerse", Quit),
             ]),
             Menu::new("文件").items([
                 MenuItem::action("新建文档", NewDocument),
@@ -348,12 +352,12 @@ pub fn run() {
         ]);
         let mut options = options(cx);
         if preview {
-            options.app_id = Some("dev.markgo.writing-preview".into());
+            options.app_id = Some("dev.markverse.writing-preview".into());
         }
         let (handle, view) = gpui_kit::open_window(options, cx, |window, cx| {
             cx.new(|cx| Workbench::new(preview, window, cx))
         })
-        .expect("无法打开 MarkGo 窗口");
+        .expect("无法打开 MarkVerse 窗口");
         if !preview {
             let mut paths = paths;
             paths.extend(

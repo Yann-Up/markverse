@@ -1862,9 +1862,9 @@ impl Workbench {
         let dirty = tab.dirty(cx);
         let name = display_note_name(&tab.name, self.prefs.hide_md_ext);
         let title = if dirty {
-            format!("• {name} — MarkGo")
+            format!("• {name} — MarkVerse")
         } else {
-            format!("{name} — MarkGo")
+            format!("{name} — MarkVerse")
         };
         if self.last_window_title != title {
             self.last_window_title = title.clone();
@@ -1988,8 +1988,12 @@ impl Render for Workbench {
             )
         };
         div()
-            .id("markgo")
-            .key_context(if has_panel { "MarkGoModal" } else { "MarkGo" })
+            .id("markverse")
+            .key_context(if has_panel {
+                "MarkVerseModal"
+            } else {
+                "MarkVerse"
+            })
             .track_focus(&self.root_focus)
             .relative()
             .size_full()

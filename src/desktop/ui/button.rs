@@ -28,7 +28,7 @@ pub(crate) enum ButtonScale {
 
 type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
-/// MarkGo unified action button with animated hover/press color transitions,
+/// MarkVerse unified action button with animated hover/press color transitions,
 /// subtle tactile press feedback, and full 12-theme contrast harmony.
 #[derive(IntoElement)]
 pub(crate) struct UiButton {

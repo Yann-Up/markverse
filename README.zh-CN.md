@@ -1,10 +1,12 @@
-# MarkGo
+# MarkVerse
+
+> **落笔如诗，存稿如初。**
 
 [English](README.md) · [写作指南](docs/writing.md) · [构建说明](docs/development/setup.md)
 
-MarkGo 是使用 Rust 与 [GPUI Kit](https://github.com/longbridge/gpui-kit) 构建的免费开源、本地优先 Markdown 编辑器。界面由 GPU 原生绘制，不依赖 WebView、Electron 或 JavaScript 界面层。
+MarkVerse 是使用 Rust 与 [GPUI Kit](https://github.com/longbridge/gpui-kit) 构建的免费开源、本地优先 Markdown 编辑器。界面由 GPU 原生绘制，不依赖 WebView、Electron 或 JavaScript 界面层。
 
-![MarkGo 写作界面](docs/design/images/gpui/paper.png)
+![MarkVerse 写作界面](docs/design/images/gpui/paper.png)
 
 *图为实际应用的隔离无窗口 GPU 渲染；真实系统验收单独记录。*
 
@@ -33,4 +35,4 @@ cargo build --locked --release
 
 [设计规范](DESIGN.md) · [贡献指南](CONTRIBUTING.md) · [路线图](ROADMAP.md) · [安全政策](SECURITY.md)
 
-采用 [Apache-2.0](LICENSE)。署名和第三方材料见 [NOTICE](NOTICE)、[第三方声明](THIRD_PARTY_NOTICES.md)与[依赖清单](THIRD_PARTY.md)。MarkGo 名称和 Logo 不以 Apache-2.0 授权。
+采用 [Apache-2.0](LICENSE)。署名和第三方材料见 [NOTICE](NOTICE)、[第三方声明](THIRD_PARTY_NOTICES.md)与[依赖清单](THIRD_PARTY.md)。MarkVerse 名称和 Logo 不以 Apache-2.0 授权。

@@ -20,7 +20,7 @@ The development profile enables light optimization to keep native view construct
 
 ## Packaging
 
-macOS: `scripts/bundle-macos.sh` creates `build/MarkGo.app`; add `--preview` for `build/MarkGo GPUI Preview.app`, or `--release` for optimization. Normal ID: `dev.markgo.app`; isolated preview: `dev.markgo.writing-preview`. Only the normal bundle registers Markdown types. The script never launches an app.
+macOS: `scripts/bundle-macos.sh` creates `build/MarkVerse.app`; add `--preview` for `build/MarkVerse GPUI Preview.app`, or `--release` for optimization. Normal ID: `dev.markverse.app`; isolated preview: `dev.markverse.writing-preview`. Only the normal bundle registers Markdown types. The script never launches an app.
 
 Windows: `scripts/bundle-windows.ps1` (optional `-Release`) creates a portable folder/ZIP. Its optional `register-markdown.ps1` adds a current-user Open With registration without changing the default editor.
 
@@ -30,6 +30,6 @@ These are unsigned development artifacts. Release requires native acceptance, ta
 
 ## State and isolation
 
-Settings: `MarkGo/native/appearance.conf`; recovery: adjacent `session.json`, below macOS Application Support, Windows APPDATA or Linux XDG_CONFIG_HOME (default ~/.config). Unknown/corrupt data is retained. Session schemas 1/2 are readable. If native files do not exist, the previous known MarkGo/session.json and MarkGo/appearance.json are read and retained unchanged. New checkpoints/settings use MarkGo/native. Unknown data blocks migration; development or other application directories are not searched.
+Settings: `MarkVerse/native/appearance.conf`; recovery: adjacent `session.json`, below macOS Application Support, Windows APPDATA or Linux XDG_CONFIG_HOME (default ~/.config). Unknown/corrupt data is retained. Session schemas 1/2 are readable. If native files do not exist, the previous known MarkVerse/session.json and MarkVerse/appearance.json are read and retained unchanged. New checkpoints/settings use MarkVerse/native. Unknown data blocks migration; development or other application directories are not searched.
 
-`--preview` / `MARKGO_EPHEMERAL=1` bypass real documents, preferences, sessions and recent paths. All integration tests use temporary directories.
+`--preview` / `MARKVERSE_EPHEMERAL=1` bypass real documents, preferences, sessions and recent paths. All integration tests use temporary directories.

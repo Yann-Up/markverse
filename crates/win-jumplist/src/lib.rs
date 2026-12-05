@@ -1,10 +1,10 @@
-//! Native Windows taskbar Jump List helper for MarkGo.
+//! Native Windows taskbar Jump List helper for MarkVerse.
 //!
 //! Unlike GPUI's built-in `update_jump_list` (which hardcodes the category
 //! `"Recent Folders"` and the yellow folder icon from `explorer.exe`), this
 //! crate populates a localized recent-documents category (`最近` / `Recent`)
-//! using MarkGo's embedded Markdown document icon (`markgo.exe, 1`) and
-//! standard user tasks (`新建窗口` with `markgo.exe, 0`).
+//! using MarkVerse's embedded Markdown document icon (`markverse.exe, 1`) and
+//! standard user tasks (`新建窗口` with `markverse.exe, 0`).
 
 use std::path::PathBuf;
 
@@ -70,9 +70,9 @@ mod imp {
         pid: 2,
     };
 
-    /// 0-based icon index inside `markgo.exe`:
-    /// - `0` = `1 ICON "markgo.ico"` (application icon, used for tasks)
-    /// - `1` = `2 ICON "markgo-doc.ico"` (Markdown document icon, used for recent `.md` files)
+    /// 0-based icon index inside `markverse.exe`:
+    /// - `0` = `1 ICON "markverse.ico"` (application icon, used for tasks)
+    /// - `1` = `2 ICON "markverse-doc.ico"` (Markdown document icon, used for recent `.md` files)
     const APP_ICON_INDEX: i32 = 0;
     const DOC_ICON_INDEX: i32 = 1;
 
@@ -226,7 +226,7 @@ mod imp {
                     .map_err(|e| format!("AppendCategory failed: {e}"))?;
             }
 
-            // User tasks ("任务" -> "新建窗口") with MarkGo app icon.
+            // User tasks ("任务" -> "新建窗口") with MarkVerse app icon.
             if !tasks.is_empty() {
                 let task_collection: IObjectCollection =
                     CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER)

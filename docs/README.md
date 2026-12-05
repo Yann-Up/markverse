@@ -1,4 +1,4 @@
-# MarkGo documentation
+# MarkVerse documentation
 
 - [Writing guide](writing.md): editing, files, search and recovery.
 - [Design contract](../DESIGN.md), [implementation record](design/design-system.md), [review](design/review.md), [references](design/references.md).

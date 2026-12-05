@@ -11,16 +11,16 @@ pub const WINDOW_ICONS: [&str; 4] = [
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
         // TitleBar requests toolkit paths; supply the same embedded vectors as
-        // the rest of MarkGo instead of relying on a second window icon family.
+        // the rest of MarkVerse instead of relying on a second window icon family.
         let path = match path {
-            "icons/window-minimize.svg" => "markgo/window-minimize.svg",
-            "icons/window-maximize.svg" => "markgo/window-maximize.svg",
-            "icons/window-restore.svg" => "markgo/window-restore.svg",
-            "icons/window-close.svg" => "markgo/window-close.svg",
+            "icons/window-minimize.svg" => "markverse/window-minimize.svg",
+            "icons/window-maximize.svg" => "markverse/window-maximize.svg",
+            "icons/window-restore.svg" => "markverse/window-restore.svg",
+            "icons/window-close.svg" => "markverse/window-close.svg",
             path => path,
         };
         macro_rules! icons { ($($name:literal),*) => { match path {
-            $(concat!("markgo/",$name,".svg") => return Ok(Some(Cow::Borrowed(include_bytes!(concat!("../../assets/icons/",$name,".svg")))))),*,
+            $(concat!("markverse/",$name,".svg") => return Ok(Some(Cow::Borrowed(include_bytes!(concat!("../../assets/icons/",$name,".svg")))))),*,
             _=>{}
         } } }
         icons!(
@@ -88,5 +88,5 @@ impl AssetSource for Assets {
     }
 }
 pub fn icon(name: &str) -> Icon {
-    Icon::default().path(format!("markgo/{name}.svg"))
+    Icon::default().path(format!("markverse/{name}.svg"))
 }

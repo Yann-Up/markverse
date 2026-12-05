@@ -1,11 +1,11 @@
 [package]
-name = "markgo"
+name = "markverse"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 publish = false
 license = "Apache-2.0"
-description = "MarkGo native Markdown workbench"
+description = "MarkVerse — Write like poetry. Save as plain text."
 
 [features]
 default = ["desktop"]
@@ -14,12 +14,12 @@ desktop = [
     "dep:anyhow",
     "dep:url",
     "dep:syntect",
-    "dep:markgo-win-jumplist",
+    "dep:markverse-win-jumplist",
 ]
 render-check = ["desktop", "gpui-kit/test-support"]
 
 [[bin]]
-name = "markgo"
+name = "markverse"
 path = "src/main.rs"
 required-features = ["desktop"]
 
@@ -43,7 +43,7 @@ serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 regex = "=1.13.1"
 url = { version = "=2.5.8", optional = true }
-markgo-win-jumplist = { path = "crates/win-jumplist", optional = true }
+markverse-win-jumplist = { path = "crates/win-jumplist", optional = true }
 
 [profile.dev]
 # Native view builders otherwise retain large move temporaries in debug builds.

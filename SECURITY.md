@@ -8,7 +8,7 @@ Include the affected commit or release, operating system, minimal reproduction, 
 
 ## Supported versions
 
-MarkGo has not published a release. Security fixes are applied to `main`. Supported release lines will be listed after releases exist.
+MarkVerse has not published a release. Security fixes are applied to `main`. Supported release lines will be listed after releases exist.
 
 ## Security model
 

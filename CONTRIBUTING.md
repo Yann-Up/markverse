@@ -1,4 +1,4 @@
-# Contributing to MarkGo
+# Contributing to MarkVerse
 
 Use GitHub issues/PRs for proposals and fixes. Describe the user scenario and observable acceptance criteria. Architecture changes need explicit discussion; current approved decisions are in AGENTS.md.
 

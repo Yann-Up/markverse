@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a reproducible defect in MarkGo
+description: Report a reproducible defect in MarkVerse
 title: "fix: "
 labels: [bug]
 body:

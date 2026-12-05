@@ -1,4 +1,4 @@
-use markgo::{document::Selection, editing::Editor, storage};
+use markverse::{document::Selection, editing::Editor, storage};
 use std::{
     path::PathBuf,
     sync::{
@@ -239,7 +239,7 @@ fn slash_does_not_arm_in_literal_contexts_or_nonempty_paragraphs() {
 }
 #[test]
 fn typing_coalesces_contiguous_transactions_only() {
-    use markgo::document::Document;
+    use markverse::document::Document;
     let mut d = Document::new("");
     d.replace(0..0, "你").unwrap();
     d.replace(3..3, "好").unwrap();
@@ -255,7 +255,7 @@ fn typing_coalesces_contiguous_transactions_only() {
 }
 #[test]
 fn appearance_round_trip_and_conflict_protection() {
-    use markgo::preferences::{Preferences, Store, THEMES};
+    use markverse::preferences::{Preferences, Store, THEMES};
     let dir = Dir::new();
     let path = dir.0.join("settings.conf");
     let (mut store, _) = Store::load(path.clone()).unwrap();
@@ -281,7 +281,7 @@ struct Dir(PathBuf);
 impl Dir {
     fn new() -> Self {
         let p = std::env::temp_dir().join(format!(
-            "markgo-native-test-{}-{}",
+            "markverse-native-test-{}-{}",
             std::process::id(),
             TEMP.fetch_add(1, Ordering::Relaxed)
         ));
@@ -323,7 +323,7 @@ fn windows_path_labels_hide_only_transport_prefixes() {
 }
 #[test]
 fn restored_file_identity_is_canonical_without_losing_dirty_text() {
-    use markgo::session::{Draft, restore};
+    use markverse::session::{Draft, restore};
     let dir = Dir::new();
     std::fs::create_dir(dir.0.join("nested")).unwrap();
     let path = dir.0.join("note.md");

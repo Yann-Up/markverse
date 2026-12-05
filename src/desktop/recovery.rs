@@ -47,10 +47,11 @@ impl Workbench {
             return;
         };
         let worker = c.background_executor().spawn(async move {
-            let previous = path
-                .parent()
-                .and_then(|p| p.parent())
-                .map(|p| p.join("session.json"));
+            let previous = session::legacy_path().filter(|p| p.is_file()).or_else(|| {
+                path.parent()
+                    .and_then(|p| p.parent())
+                    .map(|p| p.join("session.json"))
+            });
             session::Journal::load_with_fallback(path, previous).map(|(journal, state)| {
                 let restored = state
                     .documents
@@ -396,7 +397,7 @@ impl Workbench {
                 && let Ok(mut journal) = journal.lock()
                 && let Err(error) = journal.write(generation, state)
             {
-                eprintln!("MarkGo: shutdown recovery failed: {error}");
+                eprintln!("MarkVerse: shutdown recovery failed: {error}");
             }
         })
     }

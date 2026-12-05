@@ -1,4 +1,4 @@
-//! MarkGo's headless structured-document editor kernel, after ProseMirror's
+//! MarkVerse's headless structured-document editor kernel, after ProseMirror's
 //! architecture: a document whose structure the app's [`model::Schema`] defines
 //! (`model`), changes as invertible, mappable steps (`transform`), immutable
 //! editor states that transactions advance (`state`), editing commands

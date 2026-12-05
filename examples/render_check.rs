@@ -3,7 +3,7 @@ use gpui_kit::{
     AppContext, Bounds, EntityInputHandler, HeadlessAppContext, WindowBounds, WindowOptions, px,
     size, test::TestWindowExt,
 };
-use markgo::{
+use markverse::{
     desktop::{self, Workbench, assets::Assets, theme::THEME_FAMILIES},
     preferences::AppearanceMode,
 };
@@ -150,7 +150,10 @@ fn icon_assets(output: &str) {
     ];
     let rasterizer = gpui_kit::SvgRenderer::new(Arc::new(Assets));
     for name in ICONS {
-        let bytes = Assets.load(&format!("markgo/{name}.svg")).unwrap().unwrap();
+        let bytes = Assets
+            .load(&format!("markverse/{name}.svg"))
+            .unwrap()
+            .unwrap();
         let bitmap = rasterizer.render_single_frame(&bytes, 1.).unwrap();
         assert!(
             bitmap
@@ -163,7 +166,7 @@ fn icon_assets(output: &str) {
             "icon rasterized blank: {name}"
         );
     }
-    for name in markgo::desktop::assets::WINDOW_ICONS {
+    for name in markverse::desktop::assets::WINDOW_ICONS {
         assert!(Assets.load(&format!("icons/{name}.svg")).unwrap().is_some());
     }
     if events_only() {
@@ -189,7 +192,7 @@ fn icon_assets(output: &str) {
                         .items_center()
                         .justify_center()
                         .gap(px(8.))
-                        .child(markgo::desktop::assets::icon(name).with_size(px(24.)))
+                        .child(markverse::desktop::assets::icon(name).with_size(px(24.)))
                         .child(div().text_size(px(10.)).child(*name))
                 }))
         }
@@ -635,7 +638,7 @@ fn rich_interactions(output: &str) {
     cx.update_window(handle, |_, w, c| {
         let entity = view.read(c).input_entity();
         entity.update(c, |writer, c| {
-            writer.editor = markgo::editing::Editor::new(source);
+            writer.editor = markverse::editing::Editor::new(source);
             writer.sync_from_source();
             writer.mode(false, false, w, c);
         });
@@ -764,7 +767,7 @@ fn rich_interactions(output: &str) {
         let entity = view.read(c).input_entity();
         entity.update(c, |writer, c| {
             let tbl_md = "# 表格测试\n\n| 列A | 列B |\n| --- | --- |\n| 一 | 二 |\n";
-            writer.editor = markgo::editing::Editor::new(tbl_md);
+            writer.editor = markverse::editing::Editor::new(tbl_md);
             writer.sync_from_source();
             writer.mode(false, false, w, c);
             // Place caret inside cell "一"
@@ -801,7 +804,7 @@ fn rich_interactions(output: &str) {
     save_screenshot(&mut cx, handle, format!("{output}/rich-graphite.png"));
     cx.update_window(handle,|_,w,c|{
         view.update(c,|s,c|{s.set_appearance(AppearanceMode::Light,w,c);s.set_palette(0,w,c);});
-        let entity=view.read(c).input_entity();entity.update(c,|writer,c|{writer.editor=markgo::editing::Editor::new("# 阅读也轻松\n\n| 章节 | 进展 |\n| --- | --- |\n| 开始 | 已写下第一句 |\n| 继续 | 留给明天 |\n\n**写作**是慢慢整理自己的想法。\n");writer.sync_from_source();writer.mode(false,false,w,c);});w.render_frame(c);w.click("view-menu",c);w.click(("mode",2usize),c);
+        let entity=view.read(c).input_entity();entity.update(c,|writer,c|{writer.editor=markverse::editing::Editor::new("# 阅读也轻松\n\n| 章节 | 进展 |\n| --- | --- |\n| 开始 | 已写下第一句 |\n| 继续 | 留给明天 |\n\n**写作**是慢慢整理自己的想法。\n");writer.sync_from_source();writer.mode(false,false,w,c);});w.render_frame(c);w.click("view-menu",c);w.click(("mode",2usize),c);
         let before=view.read(c).inspection(c).2;w.input("禁止写入",c);assert_eq!(view.read(c).inspection(c).2,before);
     }).unwrap();
     save_screenshot(&mut cx, handle, format!("{output}/reading-table.png"));

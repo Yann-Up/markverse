@@ -1,6 +1,6 @@
 # Native client dependencies and assets
 
-MarkGo's Rust editor and workbench are independently implemented. The control vectors in `assets/icons/` are MarkGo's own designs; no Astrolith code or assets are included.
+MarkVerse's Rust editor and workbench are independently implemented. The control vectors in `assets/icons/` are MarkVerse's own designs; no Astrolith code or assets are included.
 
 The pinned direct dependencies declare the following licenses:
 

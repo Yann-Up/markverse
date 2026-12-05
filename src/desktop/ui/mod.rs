@@ -1,4 +1,4 @@
-//! MarkGo native UI component kit (`src/desktop/ui/`).
+//! MarkVerse native UI component kit (`src/desktop/ui/`).
 //!
 //! Wraps low-level `gpui_kit` primitives into cohesive, tactile, 12-theme-aware
 //! controls with consistent motion curves, focus halos, and keyboard ergonomics.

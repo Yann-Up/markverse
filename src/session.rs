@@ -284,3 +284,8 @@ pub fn restore(draft: Draft) -> Restored {
 pub fn path() -> Option<PathBuf> {
     crate::preferences::path().and_then(|p| p.parent().map(|p| p.join("session.json")))
 }
+
+/// Legacy MarkGo session path checked read-only when upgrading to MarkVerse.
+pub fn legacy_path() -> Option<PathBuf> {
+    crate::preferences::legacy_path().and_then(|p| p.parent().map(|p| p.join("session.json")))
+}

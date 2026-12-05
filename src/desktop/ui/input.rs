@@ -14,7 +14,7 @@ use gpui_kit::{
     *,
 };
 
-/// MarkGo native text / search field wrapping `gpui_kit::Input` with a refined
+/// MarkVerse native text / search field wrapping `gpui_kit::Input` with a refined
 /// outer shell: optional leading icon, animated focus border + soft halo glow,
 /// error styling, and a fade-in one-click clear button when non-empty.
 #[derive(IntoElement)]
