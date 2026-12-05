@@ -50,6 +50,7 @@ actions!(
         Copy,
         Cut,
         Paste,
+        PastePlainText,
         Undo,
         Redo,
         Bold,
@@ -62,6 +63,11 @@ actions!(
         HeadingOne,
         HeadingTwo,
         HeadingThree,
+        HeadingFour,
+        HeadingFive,
+        HeadingSix,
+        MoveBlockUp,
+        MoveBlockDown,
         InlineAi,
         GhostContinue
     ]
@@ -115,6 +121,17 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-2", HeadingTwo, Some("MarkVerseWriter")),
         KeyBinding::new("cmd-3", HeadingThree, Some("MarkVerseWriter")),
         KeyBinding::new("ctrl-3", HeadingThree, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-4", HeadingFour, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-4", HeadingFour, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-5", HeadingFive, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-5", HeadingFive, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-6", HeadingSix, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-6", HeadingSix, Some("MarkVerseWriter")),
+        KeyBinding::new("alt-up", MoveBlockUp, Some("MarkVerseWriter")),
+        KeyBinding::new("alt-down", MoveBlockDown, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-y", Redo, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-shift-v", PastePlainText, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-shift-v", PastePlainText, Some("MarkVerseWriter")),
         KeyBinding::new("cmd-shift-k", InlineAi, Some("MarkVerseWriter")),
         KeyBinding::new("ctrl-shift-k", InlineAi, Some("MarkVerseWriter")),
         KeyBinding::new("alt-space", InlineAi, Some("MarkVerseWriter")),
@@ -197,6 +214,7 @@ pub enum Changed {
     Text,
     Code(usize),
     Link,
+    OpenTarget(String),
     ContextMenu(Point<Pixels>),
     PasteImage(crate::media::ImagePayload),
     PasteImageFiles(Vec<std::path::PathBuf>),
@@ -232,6 +250,8 @@ pub(super) struct ScrollAnim {
 pub struct Writer {
     pub editor: Editor,
     pub prose: crate::prose_engine::ProseEngine,
+    synced_prose_revision: u64,
+    synced_doc_revision: u64,
     pub palette: Palette,
     pub prose_size: f32,
     pub line_height_ratio: f32,
@@ -279,6 +299,7 @@ pub struct Writer {
     slash_resume: bool,
     pub(super) blink_on: bool,
     pub(super) caret_placed: bool,
+    pub(super) caret_downstream: bool,
     last_typing: Option<(std::time::Instant, u64, usize)>,
     pub(super) copied_code: Option<(usize, std::time::Instant)>,
     pub(super) highlights: crate::desktop::highlight::Highlights,
@@ -484,6 +505,7 @@ impl Writer {
         let initial = source.into();
         let start_empty = initial.is_empty();
         let prose = crate::prose_engine::ProseEngine::from_markdown(&initial);
+        let synced_prose_revision = prose.revision();
         let blink = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -502,9 +524,11 @@ impl Writer {
                 }
             }
         });
-        Self {
+        let mut writer = Self {
             editor: Editor::new(initial),
             prose,
+            synced_prose_revision,
+            synced_doc_revision: 0,
             palette,
             prose_size: 16.,
             line_height_ratio: 1.68,
@@ -521,9 +545,9 @@ impl Writer {
             paragraph_focus: false,
             typewriter: false,
             base_dir: None,
-            image_cache: crate::media::RemoteImageCache::new(true),
-            load_remote_images: true,
-            ai_enabled: true,
+            image_cache: crate::media::RemoteImageCache::new(false),
+            load_remote_images: false,
+            ai_enabled: false,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             layout: vec![],
@@ -551,11 +575,16 @@ impl Writer {
             slash_resume: false,
             blink_on: true,
             caret_placed: start_empty,
+            caret_downstream: true,
             last_typing: None,
             copied_code: None,
             highlights: Default::default(),
             _blink: blink,
+        };
+        if writer.prose.load_error().is_some() {
+            writer.editor.set_source_mode(true);
         }
+        writer
     }
     pub fn is_prose_mode(&self) -> bool {
         !self.read_only && !self.editor.source_mode()
@@ -570,16 +599,47 @@ impl Writer {
     }
     pub fn sync_from_source(&mut self) {
         self.prose.set_markdown(self.editor.document.source());
+        self.synced_prose_revision = self.prose.revision();
+        self.synced_doc_revision = self.editor.document.revision();
+        if self.prose.load_error().is_some() {
+            self.editor.set_source_mode(true);
+        }
         self.prose_overlay_dirty = true;
     }
+    pub fn replace_prose_from_source(&mut self) {
+        self.prose.replace_markdown(self.editor.document.source());
+        self.synced_prose_revision = self.prose.revision();
+        self.synced_doc_revision = self.editor.document.revision();
+        if self.prose.load_error().is_some() {
+            self.editor.set_source_mode(true);
+        }
+        self.prose_overlay_dirty = true;
+    }
+    pub fn sync_line_endings_from_source(&mut self) {
+        let crlf = self.editor.document.source().contains("\r\n");
+        self.prose.set_crlf(crlf);
+        self.synced_doc_revision = self.editor.document.revision();
+    }
     fn sync_prose_to_editor(&mut self) {
+        if self.prose.load_error().is_some()
+            || self.prose.preedit().is_some()
+            || self.prose.revision() == self.synced_prose_revision
+        {
+            return;
+        }
+        self.synced_prose_revision = self.prose.revision();
         let md = self.prose.to_markdown();
         if md != self.editor.document.source() {
+            let (start, old_end, new_end) =
+                crate::document::changed_span(self.editor.document.source(), &md);
             self.editor.cancel_composition();
-            let len = self.editor.document.source().len();
-            let _ = self.editor.document.replace(0..len, &md);
+            let _ = self
+                .editor
+                .document
+                .replace(start..old_end, &md[start..new_end]);
             self.editor.reproject();
         }
+        self.synced_doc_revision = self.editor.document.revision();
     }
     pub(super) fn after_prose_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.caret_placed = true;
@@ -1111,11 +1171,12 @@ impl Writer {
             self.sync_prose_to_editor();
             self.editor.reproject();
         }
-        self.editor.set_source_mode(source);
-        self.read_only = read_only;
-        if !source && was_source {
+        if !source && was_source && self.editor.document.revision() != self.synced_doc_revision {
             self.sync_from_source();
         }
+        let source = source || self.prose.load_error().is_some();
+        self.editor.set_source_mode(source);
+        self.read_only = read_only;
         self.slash = None;
         self.block_drag = None;
         self.hovered_block = None;
@@ -1143,6 +1204,35 @@ impl Writer {
                 self.editor.format_inline(marker);
                 self.changed(window, cx);
             }
+        }
+        self.focus(window, cx);
+    }
+    pub fn heading_level(&mut self, level: u8, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        if self.is_prose_mode() {
+            if self
+                .prose
+                .run_command("toggleHeading", serde_json::json!({ "level": level }))
+            {
+                self.after_prose_edit(window, cx);
+            }
+        } else {
+            let prefix = format!("{} ", "#".repeat(usize::from(level.clamp(1, 6))));
+            self.caret_placed = true;
+            self.editor.block(&prefix, "");
+            self.changed(window, cx);
+        }
+        self.focus(window, cx);
+    }
+    pub fn move_active_block(&mut self, up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only || !self.is_prose_mode() {
+            return;
+        }
+        let idx = self.prose.active_top_block_index();
+        if self.prose.move_top_block(idx, up) {
+            self.after_prose_edit(window, cx);
         }
         self.focus(window, cx);
     }
@@ -1202,18 +1292,28 @@ impl Writer {
                         self.open_inline_ai(None, window, cx);
                         return;
                     }
-                    op if op >= BLOCKS.len() => {
-                        let cmd = match op - BLOCKS.len() {
-                            0 => Some("addRowAfter"),
-                            1 => Some("addRowBefore"),
-                            2 => Some("deleteRow"),
-                            3 => Some("addColumnAfter"),
-                            4 => Some("addColumnBefore"),
-                            5 => Some("deleteColumn"),
-                            _ => None,
-                        };
-                        cmd.is_some_and(|c| self.prose.run_command(c, serde_json::Value::Null))
-                    }
+                    op if op >= BLOCKS.len() => match op - BLOCKS.len() {
+                        0 => self
+                            .prose
+                            .run_command("addRowAfter", serde_json::Value::Null),
+                        1 => self
+                            .prose
+                            .run_command("addRowBefore", serde_json::Value::Null),
+                        2 => self.prose.run_command("deleteRow", serde_json::Value::Null),
+                        3 => self
+                            .prose
+                            .run_command("addColumnAfter", serde_json::Value::Null),
+                        4 => self
+                            .prose
+                            .run_command("addColumnBefore", serde_json::Value::Null),
+                        5 => self
+                            .prose
+                            .run_command("deleteColumn", serde_json::Value::Null),
+                        6 => self.prose.set_table_column_align("left"),
+                        7 => self.prose.set_table_column_align("center"),
+                        8 => self.prose.set_table_column_align("right"),
+                        _ => false,
+                    },
                     _ => false,
                 };
                 self.slash = None;
@@ -1406,6 +1506,7 @@ impl Writer {
     ) {
         self.selected_image = None;
         self.caret_placed = true;
+        self.caret_downstream = true;
         if self.is_prose_mode() {
             self.prose.move_horizontal(forward, extend);
             self.slash = None;
@@ -1457,16 +1558,19 @@ impl Writer {
             let anchor = self.prose.selection().anchor();
             let moved = {
                 let layout = self.prose_layout.borrow();
-                let x = self
-                    .preferred_x
-                    .or_else(|| layout.caret_bounds(head).map(|b| b.left()));
+                let x = self.preferred_x.or_else(|| {
+                    layout
+                        .caret_bounds_with_affinity(head, self.caret_downstream)
+                        .map(|b| b.left())
+                });
                 x.and_then(|x| {
                     layout
-                        .move_vertical(head, down, x)
-                        .map(|target| (target, x))
+                        .move_vertical(head, self.caret_downstream, down, x)
+                        .map(|(target, downstream)| (target, downstream, x))
                 })
             };
-            if let Some((target, x)) = moved {
+            if let Some((target, downstream, x)) = moved {
+                self.caret_downstream = downstream;
                 self.prose
                     .set_text_selection(if extend { anchor } else { target }, target);
                 self.prose_overlay_dirty = true;
@@ -1511,6 +1615,7 @@ impl Writer {
         cx: &mut Context<Self>,
     ) {
         self.caret_placed = true;
+        self.caret_downstream = !end;
         if self.is_prose_mode() {
             if whole {
                 self.prose.cancel_preedit();
@@ -1584,16 +1689,29 @@ impl Writer {
         ))
     }
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
         self.scroll_anim = None;
         self.selected_image = None;
         if self.uses_prose_canvas() {
             self.prose.cancel_preedit();
             self.slash = None;
             self.focus(window, cx);
+            let direct_hit = self.prose_layout.borrow().hit_test_block(event.position);
+            if !direct_hit && self.caret_placed && self.prose.in_raw_block() {
+                self.caret_placed = false;
+                self.dragging = false;
+                self.prose_overlay_dirty = true;
+                self.changed(window, cx);
+                return;
+            }
             self.dragging = event.click_count == 1;
-            let hit = self.prose_layout.borrow().pos_at(event.position);
-            if let Some(pos) = hit {
+            let hit = self
+                .prose_layout
+                .borrow()
+                .pos_at_with_affinity(event.position);
+            if let Some((pos, downstream)) = hit {
                 self.caret_placed = true;
+                self.caret_downstream = downstream;
                 if event.click_count == 2 {
                     self.prose.select_word_at(pos);
                 } else if event.click_count >= 3 {
@@ -1605,11 +1723,20 @@ impl Writer {
                         pos
                     };
                     self.prose.set_text_selection(anchor, pos);
-                    if (self.read_only || event.modifiers.control || event.modifiers.platform)
-                        && let Some(href) = self.prose.active_link_href()
-                        && (href.starts_with("https://") || href.starts_with("http://"))
-                    {
-                        cx.open_url(&href);
+                    if self.read_only || event.modifiers.control || event.modifiers.platform {
+                        if let Some(href) = self.prose.active_link_href() {
+                            if href.starts_with("https://") || href.starts_with("http://") {
+                                cx.open_url(&href);
+                            } else if !href.trim().is_empty()
+                                && !href.to_ascii_lowercase().starts_with("javascript:")
+                            {
+                                cx.emit(Changed::OpenTarget(href));
+                            }
+                        } else if let Some(wiki_target) = self.prose.wikilink_at(pos) {
+                            cx.emit(Changed::OpenTarget(wiki_target));
+                        } else if let Some(fn_id) = self.prose.footnote_at(pos) {
+                            cx.emit(Changed::OpenTarget(format!("^{fn_id}")));
+                        }
                     }
                 }
             }
@@ -1673,9 +1800,17 @@ impl Writer {
             return;
         }
         if self.dragging {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.dragging = false;
+                return;
+            }
             if self.uses_prose_canvas() {
-                let hit = self.prose_layout.borrow().pos_at(event.position);
-                if let Some(pos) = hit {
+                let hit = self
+                    .prose_layout
+                    .borrow()
+                    .pos_at_with_affinity(event.position);
+                if let Some((pos, downstream)) = hit {
+                    self.caret_downstream = downstream;
                     let anchor = self.prose.selection().anchor();
                     self.prose.set_text_selection(anchor, pos);
                     self.prose_overlay_dirty = true;
@@ -2059,7 +2194,10 @@ impl EntityInputHandler for Writer {
     ) -> Option<Bounds<Pixels>> {
         if self.is_prose_mode() {
             let head = self.prose.selection().head();
-            return self.prose_layout.borrow().caret_bounds(head);
+            return self
+                .prose_layout
+                .borrow()
+                .caret_bounds_with_affinity(head, self.caret_downstream);
         }
         let range = self.editor.byte_range(range);
         self.caret(range.start)
@@ -2337,8 +2475,7 @@ impl Render for Writer {
                 } else if !s.read_only {
                     if s.is_prose_mode() {
                         let spaces = if s.tab_size == 4 { "    " } else { "  " };
-                        let handled = s.prose.handle_key("Tab")
-                            || (s.prose.in_code_block() && s.prose.insert_text(spaces));
+                        let handled = s.prose.handle_key("Tab") || s.prose.insert_text(spaces);
                         if handled {
                             s.after_prose_edit(w, c);
                         }
@@ -2354,7 +2491,9 @@ impl Render for Writer {
             .on_action(cx.listener(|s, _: &Outdent, w, c| {
                 if !s.read_only {
                     if s.is_prose_mode() {
-                        if s.prose.handle_key("Shift-Tab") {
+                        let handled = s.prose.handle_key("Shift-Tab")
+                            || s.prose.outdent_line(s.tab_size as usize);
+                        if handled {
                             s.after_prose_edit(w, c);
                         }
                         return;
@@ -2396,6 +2535,9 @@ impl Render for Writer {
                 s.slash = None;
                 s.block_drag = None;
                 s.selected_image = None;
+                if s.caret_placed && s.prose.in_raw_block() {
+                    s.caret_placed = false;
+                }
                 s.editor.cancel_composition();
                 s.prose.cancel_preedit();
                 s.changed(w, c);
@@ -2475,6 +2617,28 @@ impl Render for Writer {
             .on_action(cx.listener(|s, _: &HeadingOne, w, c| s.block(1, w, c)))
             .on_action(cx.listener(|s, _: &HeadingTwo, w, c| s.block(2, w, c)))
             .on_action(cx.listener(|s, _: &HeadingThree, w, c| s.block(3, w, c)))
+            .on_action(cx.listener(|s, _: &HeadingFour, w, c| s.heading_level(4, w, c)))
+            .on_action(cx.listener(|s, _: &HeadingFive, w, c| s.heading_level(5, w, c)))
+            .on_action(cx.listener(|s, _: &HeadingSix, w, c| s.heading_level(6, w, c)))
+            .on_action(cx.listener(|s, _: &MoveBlockUp, w, c| s.move_active_block(true, w, c)))
+            .on_action(cx.listener(|s, _: &MoveBlockDown, w, c| s.move_active_block(false, w, c)))
+            .on_action(cx.listener(|s, _: &PastePlainText, w, c| {
+                if s.read_only {
+                    return;
+                }
+                if let Some(text) = c.read_from_clipboard().and_then(|item| item.text()) {
+                    s.slash = None;
+                    if s.is_prose_mode() {
+                        if s.prose.paste_plain_text(&text) {
+                            s.after_prose_edit(w, c);
+                        }
+                    } else {
+                        s.caret_placed = true;
+                        let _ = s.editor.insert(&text);
+                        s.changed(w, c);
+                    }
+                }
+            }))
             .on_action(cx.listener(|s, _: &InlineAi, w, c| s.open_inline_ai(None, w, c)))
             .on_action(cx.listener(|s, _: &GhostContinue, w, c| s.trigger_ghost_continue(w, c)));
         let pad_top = if self.typewriter && !self.read_only {

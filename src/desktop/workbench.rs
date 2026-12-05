@@ -11,7 +11,34 @@ use gpui_kit::{
     component::input::{InputEvent, InputState, TextareaState},
     *,
 };
-use std::{ops::Range, path::PathBuf, sync::Arc};
+use std::{
+    ops::Range,
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
+};
+
+/// Process-wide preferences store shared across all open windows so saving
+/// settings from a second window never conflicts with the first window's snapshot.
+fn shared_preferences_store() -> &'static Arc<Mutex<Option<preferences::Store>>> {
+    static STORE: OnceLock<Arc<Mutex<Option<preferences::Store>>>> = OnceLock::new();
+    STORE.get_or_init(|| Arc::new(Mutex::new(None)))
+}
+
+/// Best-effort user Documents directory (falls back to home, then current dir)
+/// so Save-As / Export dialogs on Windows never open inside System32 or the install dir.
+fn default_user_dir() -> PathBuf {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    if let Some(ref h) = home {
+        let docs = h.join("Documents");
+        if docs.is_dir() {
+            return docs;
+        }
+        return h.clone();
+    }
+    PathBuf::from(".")
+}
 
 pub(super) struct TabState {
     pub id: usize,
@@ -60,7 +87,15 @@ pub(super) enum Panel {
         index: usize,
     },
     CommandPalette,
+    FolderSearch,
     ContextMenu,
+    SidebarFile {
+        path: PathBuf,
+        directory: bool,
+    },
+    RenameFile(PathBuf),
+    NewFolder(PathBuf),
+    DeleteFile(PathBuf),
     NewFile,
     ImageLightbox {
         path: PathBuf,
@@ -132,10 +167,15 @@ pub struct Workbench {
     pub(super) typing_quiet: bool,
     pub(super) last_mouse: Option<Point<Pixels>>,
     pub(super) command_query: Entity<InputState>,
+    pub(super) folder_search_query: Entity<InputState>,
+    pub(super) folder_search_results: Vec<crate::search::FolderMatch>,
+    pub(super) folder_search_loading: bool,
+    folder_search_gen: u64,
     pub(super) new_file_name: Entity<InputState>,
     pub(super) panel: Option<Panel>,
     pub(super) presented_panel: Option<Panel>,
     pub(super) panel_anchor: Point<Pixels>,
+    pub(super) panel_epoch: u64,
     pub(super) panel_highlight: Option<usize>,
     pub(super) command_scroll: ScrollHandle,
     pub(super) panel_focus: FocusHandle,
@@ -206,7 +246,6 @@ pub struct Workbench {
     pub(super) ai_chat_abort: Option<crate::ai::AbortHandle>,
     pub(super) ai_chat_active_turn: Option<u64>,
     _subscriptions: Vec<Subscription>,
-    preferences_store: Option<preferences::Store>,
     preferences_generation: u64,
     pub(super) preferences_writing: bool,
     pub(super) journal: Option<Arc<std::sync::Mutex<crate::session::OrderedJournal>>>,
@@ -246,7 +285,9 @@ impl Workbench {
             let result = job.await;
             let _ = this.update_in(c, |s, w, c| match result {
                 Ok((store, prefs)) => {
-                    s.preferences_store = Some(store);
+                    if let Ok(mut guard) = shared_preferences_store().lock() {
+                        *guard = Some(store);
+                    }
                     if s.preferences_generation == 0 {
                         s.apply_loaded_preferences(prefs, w, c);
                     } else {
@@ -270,9 +311,11 @@ impl Workbench {
         if self.preferences_writing {
             return;
         }
-        let Some(store) = self.preferences_store.take() else {
+        let shared = Arc::clone(shared_preferences_store());
+        let has_store = shared.lock().ok().is_some_and(|g| g.is_some());
+        if !has_store {
             return;
-        };
+        }
         self.preferences_writing = true;
         let generation = self.preferences_generation;
         let mut prefs = self.prefs.clone();
@@ -288,16 +331,27 @@ impl Workbench {
         prefs.paragraph_focus = self.paragraph_focus;
         prefs.typewriter = self.typewriter;
         self.prefs = prefs.clone();
-        let job = c
-            .background_executor()
-            .spawn(async move { store.write(prefs) });
+        let job = c.background_executor().spawn(async move {
+            let mut guard = shared
+                .lock()
+                .map_err(|_| std::io::Error::other("设置存储锁异常"))?;
+            let Some(store) = guard.take() else {
+                return Err(std::io::Error::other("设置尚未加载"));
+            };
+            match store.write(prefs) {
+                Ok(updated) => {
+                    *guard = Some(updated);
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        });
         c.spawn(async move |this, c| {
             let result = job.await;
             let _ = this.update(c, |s, c| {
                 s.preferences_writing = false;
                 match result {
-                    Ok(store) => {
-                        s.preferences_store = Some(store);
+                    Ok(()) => {
                         if s.preferences_generation != generation {
                             s.persist_preferences(c);
                         }
@@ -310,6 +364,14 @@ impl Workbench {
         .detach();
     }
     pub fn new(preview: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_window(preview, true, window, cx)
+    }
+    pub fn new_window(
+        preview: bool,
+        restore_session: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("查找文档内容"));
         let replace = cx.new(|cx| InputState::new(window, cx).placeholder("替换为…"));
         let entry_label = cx.new(|cx| InputState::new(window, cx).placeholder("链接文字"));
@@ -319,6 +381,8 @@ impl Workbench {
             cx.new(|c| InputState::new(window, c).placeholder("搜索最近文件的名称或路径…"));
         let command_query =
             cx.new(|c| InputState::new(window, c).placeholder("搜索命令、文档、大纲或主题…"));
+        let folder_search_query = cx
+            .new(|c| InputState::new(window, c).placeholder("在当前文件夹的所有 Markdown 中搜索…"));
         let new_file_name = cx.new(|c| InputState::new(window, c).placeholder("例如 读书笔记.md"));
         let font_search = cx.new(|c| InputState::new(window, c).placeholder("搜索或输入自定义项…"));
         let media_custom_dir =
@@ -397,9 +461,24 @@ impl Workbench {
                 InputEvent::PressEnter { .. } => s.run_highlighted_command(w, c),
                 _ => {}
             }),
+            cx.subscribe_in(
+                &folder_search_query,
+                window,
+                |s, _, event, w, c| match event {
+                    InputEvent::Change => {
+                        s.run_folder_search(w, c);
+                    }
+                    InputEvent::PressEnter { .. } => s.open_highlighted_folder_match(w, c),
+                    _ => {}
+                },
+            ),
             cx.subscribe_in(&new_file_name, window, |s, _, event, w, c| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
-                    s.create_folder_file(w, c);
+                    match s.panel.clone() {
+                        Some(Panel::RenameFile(old)) => s.confirm_rename_file(old, w, c),
+                        Some(Panel::NewFolder(parent)) => s.confirm_new_folder(parent, w, c),
+                        _ => s.create_folder_file(w, c),
+                    }
                 }
             }),
             cx.subscribe_in(&entry_value, window, |s, _, event, w, c| {
@@ -580,10 +659,15 @@ impl Workbench {
             typing_quiet: false,
             last_mouse: None,
             command_query,
+            folder_search_query,
+            folder_search_results: Vec::new(),
+            folder_search_loading: false,
+            folder_search_gen: 0,
             new_file_name,
             panel: None,
             presented_panel: None,
             panel_anchor: point(px(0.), px(56.)),
+            panel_epoch: 0,
             panel_highlight: None,
             command_scroll: ScrollHandle::new(),
             hovered_tab: None,
@@ -655,7 +739,6 @@ impl Workbench {
             ai_chat_abort: None,
             ai_chat_active_turn: None,
             _subscriptions: subscriptions,
-            preferences_store: None,
             preferences_generation: 0,
             preferences_writing: false,
             journal: None,
@@ -709,7 +792,12 @@ impl Workbench {
         if !preview {
             s.load_preferences(window, cx);
             s.load_s3_secret(window, cx);
-            s.load_session(window, cx);
+            if restore_session {
+                s.load_session(window, cx);
+            } else {
+                s.session_loading = false;
+            }
+            s.start_external_file_watcher(window, cx);
         }
         s
     }
@@ -838,9 +926,14 @@ impl Workbench {
                     s.open_link(w, c);
                     return;
                 }
+                super::writer::Changed::OpenTarget(target) => {
+                    s.open_link_target(target, w, c);
+                    return;
+                }
                 super::writer::Changed::ContextMenu(pos) => {
                     s.cancel_input(w, c);
                     s.panel_anchor = *pos;
+                    s.panel_epoch = s.panel_epoch.wrapping_add(1);
                     s.panel = Some(Panel::ContextMenu);
                     w.focus(&s.panel_focus, c);
                     c.notify();
@@ -1163,7 +1256,6 @@ impl Workbench {
                         .to_string_lossy()
                         .into_owned();
                     let source = file.source.to_string();
-                    let parent_dir = file.path.parent().map(PathBuf::from);
                     if s.tabs.len() >= 100 {
                         s.notice = Some("已打开 100 篇文档，请先关闭部分文档".into());
                         c.notify();
@@ -1184,11 +1276,6 @@ impl Workbench {
                     if preview {
                         s.writer()
                             .update(c, |writer, c| writer.mode(false, true, w, c));
-                    }
-                    if s.folder.is_none()
-                        && let Some(dir) = parent_dir
-                    {
-                        s.load_folder_quiet(dir, w, c);
                     }
                 }
                 Err(error) => s.show_panel(Panel::Error(format!("无法打开文档：{error}")), w, c),
@@ -1292,11 +1379,7 @@ impl Workbench {
                 .and_then(|f| f.path.parent())
                 .map(PathBuf::from)
                 .or_else(|| self.folder.clone())
-                .unwrap_or_else(|| {
-                    std::env::var_os("HOME")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| PathBuf::from("."))
-                });
+                .unwrap_or_else(default_user_dir);
             let receiver = c.prompt_for_new_path(&directory, Some(&self.tabs[index].name));
             c.spawn_in(w, async move |this, c| match receiver.await {
                 Ok(Ok(Some(path))) => {
@@ -1340,6 +1423,7 @@ impl Workbench {
         self.tabs[index].saving = true;
         c.notify();
         let snapshot = self.tabs[index].writer.read(c).editor.snapshot();
+        let snapshot_rev = snapshot.revision;
         let payload: Arc<str> = match self.prefs.line_ending {
             LineEndingPref::Auto => snapshot.source.clone(),
             LineEndingPref::Lf => Arc::from(snapshot.source.replace("\r\n", "\n")),
@@ -1347,12 +1431,15 @@ impl Workbench {
                 Arc::from(snapshot.source.replace("\r\n", "\n").replace('\n', "\r\n"))
             }
         };
+        let normalized_line_endings = payload.as_ref() != snapshot.source.as_ref();
         let file = self.tabs[index].file.clone();
         let worker = c.background_executor().spawn(async move {
             if let Some(path) = path {
                 storage::create(&path, payload)
+            } else if let Some(existing) = file {
+                storage::save(&existing, payload)
             } else {
-                storage::save(&file.expect("existing file"), payload)
+                Err(std::io::Error::other("文档尚未指定保存路径，请使用另存为"))
             }
         });
         c.spawn_in(w, async move |this, c| {
@@ -1364,6 +1451,23 @@ impl Workbench {
                 s.tabs[index].saving = false;
                 match result {
                     Ok(file) => {
+                        if normalized_line_endings {
+                            s.tabs[index].writer.update(c, |writer, _| {
+                                if writer.editor.document.revision() == snapshot_rev {
+                                    let (start, old_end, new_end) = crate::document::changed_span(
+                                        writer.editor.document.source(),
+                                        &file.source,
+                                    );
+                                    writer.editor.cancel_composition();
+                                    let _ = writer
+                                        .editor
+                                        .document
+                                        .replace(start..old_end, &file.source[start..new_end]);
+                                    writer.editor.reproject();
+                                    writer.sync_line_endings_from_source();
+                                }
+                            });
+                        }
                         s.tabs[index].saved = file.source.clone();
                         s.tabs[index].name = file.path.file_name().unwrap_or_default()
                             .to_string_lossy().into_owned();
@@ -1404,6 +1508,11 @@ impl Workbench {
         self.find_matches(c);
         self.reveal_match(w, c);
         w.focus(&self.search.focus_handle(c), c);
+        c.notify();
+    }
+    pub(super) fn open_replace(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        self.open_search(w, c);
+        self.replace_open = true;
         c.notify();
     }
     fn find_matches(&mut self, c: &mut Context<Self>) {
@@ -1468,7 +1577,7 @@ impl Workbench {
             let _ = writer.editor.document.replace(range, &replacement);
             writer.editor.reproject();
             if writer.is_prose_mode() {
-                writer.sync_from_source();
+                writer.replace_prose_from_source();
             }
             writer.select_source(writer.editor.document.selection().range(), w, c);
         });
@@ -2031,6 +2140,11 @@ impl Workbench {
             .update(c, |writer, c| writer.mode(source, read_only, w, c));
         c.notify();
     }
+    pub(super) fn set_autosave(&mut self, on: bool, c: &mut Context<Self>) {
+        self.prefs.autosave = on;
+        c.notify();
+        self.persist_preferences(c);
+    }
     pub(super) fn toggle_paragraph_focus(&mut self, c: &mut Context<Self>) {
         self.paragraph_focus = !self.paragraph_focus;
         for tab in &self.tabs {
@@ -2040,6 +2154,7 @@ impl Workbench {
             });
         }
         c.notify();
+        self.persist_preferences(c);
     }
     pub(super) fn toggle_typewriter(&mut self, w: &mut Window, c: &mut Context<Self>) {
         self.typewriter = !self.typewriter;
@@ -2050,6 +2165,7 @@ impl Workbench {
             });
         }
         c.notify();
+        self.persist_preferences(c);
     }
     pub(super) fn open_command_palette(&mut self, w: &mut Window, c: &mut Context<Self>) {
         self.cancel_input(w, c);
@@ -2073,6 +2189,219 @@ impl Workbench {
         self.panel = Some(Panel::NewFile);
         w.focus(&self.new_file_name.focus_handle(c), c);
         c.notify();
+    }
+    pub(super) fn open_sidebar_menu(
+        &mut self,
+        path: PathBuf,
+        directory: bool,
+        pos: Point<Pixels>,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        self.cancel_input(w, c);
+        self.panel_anchor = pos;
+        self.panel_epoch = self.panel_epoch.wrapping_add(1);
+        self.panel_highlight = None;
+        self.panel = Some(Panel::SidebarFile { path, directory });
+        w.focus(&self.panel_focus, c);
+        c.notify();
+    }
+    pub(super) fn open_new_folder(
+        &mut self,
+        parent: PathBuf,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        self.entry_error = None;
+        self.new_file_name
+            .update(c, |input, c| input.set_value("", w, c));
+        self.panel = Some(Panel::NewFolder(parent));
+        w.focus(&self.new_file_name.focus_handle(c), c);
+        c.notify();
+    }
+    pub(super) fn confirm_new_folder(
+        &mut self,
+        parent: PathBuf,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        let raw = self.new_file_name.read(c).value().trim().to_owned();
+        if raw.is_empty()
+            || raw == "."
+            || raw == ".."
+            || raw.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        {
+            self.entry_error = Some("请输入合法的文件夹名称".into());
+            c.notify();
+            return;
+        }
+        let target = parent.join(&raw);
+        if target.exists() {
+            self.entry_error = Some("目标文件夹已存在".into());
+            c.notify();
+            return;
+        }
+        match std::fs::create_dir(&target) {
+            Ok(()) => {
+                self.collapsed.remove(&parent);
+                self.panel = None;
+                self.entry_error = None;
+                self.notice = Some(format!("已创建文件夹：{raw}"));
+                if let Some(root) = self.folder.clone() {
+                    self.load_folder(root, w, c);
+                }
+                self.focus_writer(w, c);
+            }
+            Err(err) => {
+                self.entry_error = Some(format!("创建文件夹失败：{err}"));
+                c.notify();
+            }
+        }
+    }
+    pub(super) fn open_rename_file(
+        &mut self,
+        path: PathBuf,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        let current = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        self.entry_error = None;
+        self.new_file_name
+            .update(c, |input, c| input.set_value(&current, w, c));
+        self.panel = Some(Panel::RenameFile(path));
+        w.focus(&self.new_file_name.focus_handle(c), c);
+        c.notify();
+    }
+    pub(super) fn confirm_rename_file(
+        &mut self,
+        old_path: PathBuf,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        let raw = self.new_file_name.read(c).value().trim().to_owned();
+        if raw.is_empty() || raw.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
+            self.entry_error = Some("请输入合法名称（不含路径分隔符或特殊字符）".into());
+            c.notify();
+            return;
+        }
+        let Some(parent) = old_path.parent() else {
+            return;
+        };
+        let new_path = parent.join(&raw);
+        if new_path == old_path {
+            self.dismiss(w, c);
+            return;
+        }
+        if new_path.exists() {
+            self.entry_error = Some("目标位置已存在同名文件或文件夹".into());
+            c.notify();
+            return;
+        }
+        let old_c = old_path.clone();
+        let new_c = new_path.clone();
+        let worker = c
+            .background_executor()
+            .spawn(async move { std::fs::rename(&old_c, &new_c) });
+        c.spawn_in(w, async move |this, c| {
+            let result = worker.await;
+            let _ = this.update_in(c, |s, w, c| match result {
+                Ok(()) => {
+                    let old_key = super::recent_path_key(&old_path.to_string_lossy());
+                    for tab in &mut s.tabs {
+                        if tab.path.as_ref().is_some_and(|p| {
+                            super::recent_path_key(&p.to_string_lossy()) == old_key
+                        }) {
+                            tab.path = Some(new_path.clone());
+                            tab.name = raw.clone();
+                            if let Some(f) = &mut tab.file {
+                                f.path = new_path.clone();
+                            }
+                            let base = new_path.parent().map(PathBuf::from);
+                            tab.writer.update(c, |wr, _| wr.base_dir = base);
+                        }
+                    }
+                    s.panel = None;
+                    s.entry_error = None;
+                    s.notice = Some(format!("已重命名为：{raw}"));
+                    if let Some(dir) = s.folder.clone() {
+                        s.load_folder_quiet(dir, w, c);
+                    }
+                    s.session_changed();
+                    c.notify();
+                }
+                Err(error) => {
+                    s.entry_error = Some(format!("重命名失败：{error}"));
+                    c.notify();
+                }
+            });
+        })
+        .detach();
+    }
+    pub(super) fn reveal_in_file_manager(&self, path: &std::path::Path) {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = std::process::Command::new("explorer")
+                .arg(format!("/select,{}", path.display()))
+                .spawn();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open")
+                .args(["-R", &path.to_string_lossy()])
+                .spawn();
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let target = if path.is_dir() {
+                path
+            } else {
+                path.parent().unwrap_or(path)
+            };
+            let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+        }
+    }
+    pub(super) fn confirm_delete_file(
+        &mut self,
+        path: PathBuf,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        let target = path.clone();
+        let worker = c
+            .background_executor()
+            .spawn(async move { std::fs::remove_file(&target) });
+        c.spawn_in(w, async move |this, c| {
+            let result = worker.await;
+            let _ = this.update_in(c, |s, w, c| match result {
+                Ok(()) => {
+                    let del_key = super::recent_path_key(&path.to_string_lossy());
+                    if let Some(idx) = s.tabs.iter().position(|t| {
+                        t.path.as_ref().is_some_and(|p| {
+                            super::recent_path_key(&p.to_string_lossy()) == del_key
+                        })
+                    }) {
+                        s.discard_close(idx, false, w, c);
+                    }
+                    s.panel = None;
+                    s.notice = Some(format!(
+                        "已删除：{}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                    if let Some(dir) = s.folder.clone() {
+                        s.load_folder_quiet(dir, w, c);
+                    }
+                    c.notify();
+                }
+                Err(error) => {
+                    s.show_panel(Panel::Error(format!("删除文件失败：{error}")), w, c);
+                }
+            });
+        })
+        .detach();
     }
     pub(super) fn create_folder_file(&mut self, w: &mut Window, c: &mut Context<Self>) {
         let Some(folder) = self.folder.clone() else {
@@ -2125,6 +2454,246 @@ impl Workbench {
         })
         .detach();
     }
+    pub(super) fn open_link_target(&mut self, target: &str, w: &mut Window, c: &mut Context<Self>) {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        // 0. Same-document footnote jump (`^id` from `[^id]`)
+        if let Some(fn_id) = trimmed.strip_prefix('^') {
+            if let Some(pos) = self.writer().read(c).prose.find_footnote_definition(fn_id) {
+                self.writer()
+                    .update(c, |writer, c| writer.jump_to_heading(pos, w, c));
+                self.focus_writer(w, c);
+            } else {
+                self.notice = Some(format!("未找到脚注定义 [^{fn_id}]"));
+                c.notify();
+            }
+            return;
+        }
+        // 1. Same-document heading jump (`#Heading` or `[[#Heading]]`)
+        if let Some(heading_query) = trimmed.strip_prefix('#') {
+            let needle = heading_query.trim().to_lowercase();
+            let hit = self
+                .writer()
+                .read(c)
+                .prose
+                .headings()
+                .into_iter()
+                .find(|(_, _, text)| {
+                    let lower = text.trim().to_lowercase();
+                    lower == needle || lower.replace(' ', "-") == needle
+                })
+                .map(|(pos, _, _)| pos);
+            if let Some(pos) = hit {
+                self.writer()
+                    .update(c, |writer, c| writer.jump_to_heading(pos, w, c));
+                self.focus_writer(w, c);
+            } else {
+                self.notice = Some(format!("当前文档未找到标题「{heading_query}」"));
+                c.notify();
+            }
+            return;
+        }
+        // 2. Local Markdown file or Obsidian `[[page]]` / `[[page#heading]]`
+        let file_part = trimmed.split('#').next().unwrap_or(trimmed).trim();
+        let file_part = file_part.split('?').next().unwrap_or(file_part).trim();
+        if file_part.is_empty() {
+            return;
+        }
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(base_dir) = self.tabs[self.active]
+            .path
+            .as_ref()
+            .and_then(|p| p.parent())
+        {
+            candidates.push(base_dir.join(file_part));
+            if !file_part.ends_with(".md") && !file_part.ends_with(".markdown") {
+                candidates.push(base_dir.join(format!("{file_part}.md")));
+            }
+        }
+        if let Some(folder) = &self.folder {
+            candidates.push(folder.join(file_part));
+            if !file_part.ends_with(".md") && !file_part.ends_with(".markdown") {
+                candidates.push(folder.join(format!("{file_part}.md")));
+            }
+        }
+        let mut resolved = candidates.into_iter().find(|p| p.is_file());
+        if resolved.is_none() {
+            let want_lower = file_part
+                .trim_end_matches(".md")
+                .trim_end_matches(".markdown")
+                .to_lowercase();
+            resolved = self
+                .files
+                .iter()
+                .filter(|e| !e.directory)
+                .find(|e| {
+                    let stem = e
+                        .path
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_lowercase();
+                    let rel = self
+                        .folder
+                        .as_ref()
+                        .and_then(|root| e.path.strip_prefix(root).ok())
+                        .map(|p| p.to_string_lossy().replace('\\', "/").to_lowercase())
+                        .unwrap_or_else(|| e.name.to_lowercase());
+                    stem == want_lower || rel == want_lower || rel == format!("{want_lower}.md")
+                })
+                .map(|e| e.path.clone());
+        }
+        if let Some(path) = resolved {
+            let keep_preview = self.writer().read(c).read_only;
+            self.open_path_with_mode(path, keep_preview, w, c);
+        } else {
+            self.notice = Some(format!("未找到目标文档：{file_part}"));
+            c.notify();
+        }
+    }
+    pub(super) fn export_pdf(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        if self.ephemeral {
+            self.notice = Some("预览模式下不导出本地 PDF".into());
+            self.dismiss(w, c);
+            return;
+        }
+        let p = self.p();
+        let tab = &self.tabs[self.active];
+        let title = tab.name.clone();
+        let source = tab.writer.read(c).editor.document.source().to_owned();
+        let base_dir = tab
+            .path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(PathBuf::from);
+        let mut html = crate::export::to_html(
+            &title,
+            &source,
+            crate::export::ExportTheme {
+                paper: p.paper,
+                ink: p.ink,
+                muted: p.muted,
+                accent: p.accent,
+                rail: p.rail,
+                edge: p.edge,
+                dark: p.dark,
+                serif: self.serif,
+                column: self.column.round() as u16,
+            },
+        );
+        if let Some(ref dir) = base_dir
+            && let Ok(base_url) = url::Url::from_directory_path(dir)
+            && let Some(pos) = html.find("<head>")
+        {
+            let tag = format!("<head>\n<base href=\"{base_url}\">");
+            html.replace_range(pos..pos + 6, &tag);
+        }
+        let default_name = format!("{}.pdf", title.trim_end_matches(".md"));
+        let directory = base_dir
+            .or_else(|| self.folder.clone())
+            .unwrap_or_else(default_user_dir);
+        self.dismiss(w, c);
+        let receiver = c.prompt_for_new_path(&directory, Some(&default_name));
+        c.spawn_in(w, async move |this, c| {
+            let Ok(Ok(Some(mut dest))) = receiver.await else {
+                return;
+            };
+            if dest.extension().is_none() {
+                dest.set_extension("pdf");
+            }
+            let _ = this.update_in(c, |s, _w, c| {
+                s.notice = Some("正在生成 PDF…".into());
+                c.notify();
+            });
+            let dest_for_worker = dest.clone();
+            let result = c
+                .background_executor()
+                .spawn(async move { render_html_to_pdf(&html, &dest_for_worker) })
+                .await;
+            let _ = this.update_in(c, |s, w, c| match result {
+                Ok(()) => {
+                    s.notice = Some(format!(
+                        "已导出 PDF：{}",
+                        dest.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                    c.notify();
+                }
+                Err(error) => {
+                    s.show_panel(Panel::Error(format!("导出 PDF 失败：{error}")), w, c);
+                }
+            });
+        })
+        .detach();
+    }
+    pub(super) fn print_document(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        let p = self.p();
+        let tab = &self.tabs[self.active];
+        let title = tab.name.clone();
+        let source = tab.writer.read(c).editor.document.source().to_owned();
+        let mut html = crate::export::to_html(
+            &title,
+            &source,
+            crate::export::ExportTheme {
+                paper: p.paper,
+                ink: p.ink,
+                muted: p.muted,
+                accent: p.accent,
+                rail: p.rail,
+                edge: p.edge,
+                dark: p.dark,
+                serif: self.serif,
+                column: self.column.round() as u16,
+            },
+        );
+        if let Some(dir) = tab.path.as_ref().and_then(|p| p.parent())
+            && let Ok(base_url) = url::Url::from_directory_path(dir)
+            && let Some(pos) = html.find("<head>")
+        {
+            let tag = format!("<head>\n<base href=\"{base_url}\">");
+            html.replace_range(pos..pos + 6, &tag);
+        }
+        let print_script = "<script>window.addEventListener('load',function(){setTimeout(function(){window.print();},120);});</script></body>";
+        if let Some(pos) = html.rfind("</body>") {
+            html.replace_range(pos..pos + 7, print_script);
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let temp_path = std::env::temp_dir().join(format!("markverse-print-{stamp}.html"));
+        match std::fs::write(&temp_path, html) {
+            Ok(()) => {
+                if let Ok(url) = url::Url::from_file_path(&temp_path) {
+                    c.open_url(url.as_str());
+                    self.dismiss(w, c);
+                    self.notice = Some("已在浏览器打开打印预览".into());
+                    c.notify();
+                } else {
+                    self.show_panel(Panel::Error("无法构造本地打印预览地址".into()), w, c);
+                }
+            }
+            Err(error) => {
+                self.show_panel(Panel::Error(format!("生成打印预览失败：{error}")), w, c);
+            }
+        }
+    }
+    pub(super) fn copy_as_html(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        let html = {
+            let writer = self.writer().read(c);
+            if writer.is_prose_mode() {
+                writer.prose.selected_html()
+            } else {
+                let source = writer.editor.document.source().to_owned();
+                crate::prose_engine::ProseEngine::from_markdown(&source).selected_html()
+            }
+        };
+        c.write_to_clipboard(ClipboardItem::new_string(html));
+        self.dismiss(w, c);
+        self.notice = Some("已复制为 HTML".into());
+        c.notify();
+    }
     pub(super) fn export_html(&mut self, w: &mut Window, c: &mut Context<Self>) {
         let p = self.p();
         let tab = &self.tabs[self.active];
@@ -2158,11 +2727,7 @@ impl Workbench {
             .and_then(|p| p.parent())
             .map(PathBuf::from)
             .or_else(|| self.folder.clone())
-            .unwrap_or_else(|| {
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from("."))
-            });
+            .unwrap_or_else(default_user_dir);
         self.dismiss(w, c);
         let receiver = c.prompt_for_new_path(&directory, Some(&default_name));
         c.spawn_in(w, async move |this, c| {
@@ -2187,12 +2752,206 @@ impl Workbench {
         })
         .detach();
     }
+    fn start_external_file_watcher(&self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(2500))
+                    .await;
+                // Optional idle autosave for named, clean-conflict dirty tabs.
+                let _ = this.update_in(cx, |s, w, c| {
+                    if s.prefs.autosave
+                        && s.session_last_change.elapsed() >= std::time::Duration::from_millis(1500)
+                    {
+                        let to_save: Vec<usize> = s
+                            .tabs
+                            .iter()
+                            .filter(|t| {
+                                t.file.is_some()
+                                    && !t.saving
+                                    && !t.conflict
+                                    && !t.recovered
+                                    && t.dirty(c)
+                            })
+                            .map(|t| t.id)
+                            .collect();
+                        for tab_id in to_save {
+                            s.write_document(tab_id, None, None, w, c);
+                        }
+                    }
+                });
+                let targets: Vec<(usize, PathBuf, Arc<str>, u64, bool)> =
+                    match this.read_with(cx, |s, c| {
+                        s.tabs
+                            .iter()
+                            .filter_map(|t| {
+                                if t.saving {
+                                    return None;
+                                }
+                                let file = t.file.as_ref()?;
+                                let rev = t.writer.read(c).editor.document.revision();
+                                Some((
+                                    t.id,
+                                    file.path.clone(),
+                                    file.source.clone(),
+                                    rev,
+                                    t.dirty(c),
+                                ))
+                            })
+                            .collect()
+                    }) {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    };
+                if targets.is_empty() {
+                    continue;
+                }
+                let changed = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut updates = Vec::new();
+                        for (id, path, last_disk, rev, was_dirty) in targets {
+                            if let Ok(fresh) = storage::open(&path)
+                                && fresh.source != last_disk
+                            {
+                                updates.push((id, fresh, rev, was_dirty));
+                            }
+                        }
+                        updates
+                    })
+                    .await;
+                if changed.is_empty() {
+                    continue;
+                }
+                let ok = this.update_in(cx, |s, w, c| {
+                    for (id, fresh, rev, _was_dirty) in changed {
+                        let Some(idx) = s.tabs.iter().position(|t| t.id == id) else {
+                            continue;
+                        };
+                        if s.tabs[idx].saving {
+                            continue;
+                        }
+                        let cur_rev = s.tabs[idx].writer.read(c).editor.document.revision();
+                        if !s.tabs[idx].dirty(c) && cur_rev == rev {
+                            let name = s.tabs[idx].name.clone();
+                            s.tabs[idx].writer.update(c, |writer, c| {
+                                writer.cancel_composition(w, c);
+                                let (start, old_end, new_end) = crate::document::changed_span(
+                                    writer.editor.document.source(),
+                                    &fresh.source,
+                                );
+                                let _ = writer
+                                    .editor
+                                    .document
+                                    .replace(start..old_end, &fresh.source[start..new_end]);
+                                writer.editor.reproject();
+                                writer.replace_prose_from_source();
+                                writer.changed(w, c);
+                            });
+                            s.tabs[idx].saved = fresh.source.clone();
+                            s.tabs[idx].file = Some(fresh);
+                            s.tabs[idx].conflict = false;
+                            s.notice = Some(format!("已自动同步外部修改：{name}"));
+                        } else if !s.tabs[idx].conflict {
+                            let name = s.tabs[idx].name.clone();
+                            s.tabs[idx].conflict = true;
+                            s.notice = Some(format!(
+                                "「{name}」已在外部修改，右键标签可重新载入或另存为"
+                            ));
+                        }
+                    }
+                    c.notify();
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+    pub(super) fn open_folder_search(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        self.cancel_input(w, c);
+        self.panel_highlight = Some(0);
+        self.command_scroll.set_offset(point(px(0.), px(0.)));
+        self.panel = Some(Panel::FolderSearch);
+        w.focus(&self.folder_search_query.focus_handle(c), c);
+        self.run_folder_search(w, c);
+        c.notify();
+    }
+    pub(super) fn run_folder_search(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        let query = self.folder_search_query.read(c).value().trim().to_string();
+        self.folder_search_gen = self.folder_search_gen.wrapping_add(1);
+        let search_gen = self.folder_search_gen;
+        self.panel_highlight = Some(0);
+        self.command_scroll.set_offset(point(px(0.), px(0.)));
+        if query.is_empty() {
+            self.folder_search_results.clear();
+            self.folder_search_loading = false;
+            c.notify();
+            return;
+        }
+        let files: Vec<PathBuf> = self
+            .files
+            .iter()
+            .filter(|e| !e.directory)
+            .map(|e| e.path.clone())
+            .collect();
+        if files.is_empty() {
+            self.folder_search_results.clear();
+            self.folder_search_loading = false;
+            c.notify();
+            return;
+        }
+        self.folder_search_loading = true;
+        c.notify();
+        let worker = c
+            .background_executor()
+            .spawn(async move { crate::search::search_folder(&files, &query, 200) });
+        c.spawn_in(w, async move |this, c| {
+            let results = worker.await;
+            let _ = this.update(c, |s, c| {
+                if s.folder_search_gen != search_gen {
+                    return;
+                }
+                s.folder_search_results = results;
+                s.folder_search_loading = false;
+                s.panel_highlight = (!s.folder_search_results.is_empty()).then_some(0);
+                c.notify();
+            });
+        })
+        .detach();
+    }
+    pub(super) fn open_highlighted_folder_match(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        let idx = self.panel_highlight.unwrap_or(0);
+        if let Some(hit) = self.folder_search_results.get(idx).cloned() {
+            self.open_folder_match(hit, w, c);
+        }
+    }
+    pub(super) fn open_folder_match(
+        &mut self,
+        hit: crate::search::FolderMatch,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        let query = self.folder_search_query.read(c).value().trim().to_string();
+        self.panel = None;
+        self.open_path(hit.path, w, c);
+        if !query.is_empty() {
+            self.search
+                .update(c, |input, c| input.set_value(&query, w, c));
+        }
+        c.notify();
+    }
     pub(super) fn command_items(&self, cx: &App) -> Vec<CommandItem> {
         let query = self.command_query.read(cx).value().trim().to_lowercase();
         let mut items = Vec::new();
+        let mut seen_paths = std::collections::HashSet::new();
 
         // 1. Open tabs
         for (idx, tab) in self.tabs.iter().enumerate() {
+            if let Some(path) = &tab.path {
+                seen_paths.insert(super::recent_path_key(&path.to_string_lossy()));
+            }
             items.push(CommandItem {
                 icon: "file",
                 category: "文档",
@@ -2205,6 +2964,57 @@ impl Workbench {
                 .into(),
                 is_shortcut: false,
                 action: CommandAction::ActivateTab(idx),
+            });
+        }
+
+        // 1b. Folder files (Quick Open)
+        for entry in &self.files {
+            if entry.directory {
+                continue;
+            }
+            let key = super::recent_path_key(&entry.path.to_string_lossy());
+            if !seen_paths.insert(key) {
+                continue;
+            }
+            let rel_parent = self
+                .folder
+                .as_ref()
+                .and_then(|root| entry.path.strip_prefix(root).ok())
+                .and_then(|rel| rel.parent())
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            items.push(CommandItem {
+                icon: "file",
+                category: "文件",
+                title: entry.name.clone(),
+                hint: rel_parent,
+                is_shortcut: false,
+                action: CommandAction::OpenFile(entry.path.clone()),
+            });
+        }
+
+        // 1c. Recent files (deduplicated)
+        for recent in &self.recent {
+            let key = super::recent_path_key(recent);
+            if !seen_paths.insert(key) {
+                continue;
+            }
+            let path = PathBuf::from(recent);
+            let title = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            if title.is_empty() {
+                continue;
+            }
+            items.push(CommandItem {
+                icon: "file",
+                category: "最近",
+                title,
+                hint: recent.clone(),
+                is_shortcut: false,
+                action: CommandAction::OpenFile(path),
             });
         }
 
@@ -2287,6 +3097,12 @@ impl Workbench {
                 CommandAction::OpenFolder,
             ),
             (
+                "search",
+                "在文件夹中全局搜索…",
+                if mac { "⇧⌘F" } else { "Ctrl+Shift+F" },
+                CommandAction::OpenFolderSearch,
+            ),
+            (
                 "focus",
                 if self.paragraph_focus {
                     "关闭段落聚焦模式"
@@ -2320,6 +3136,9 @@ impl Workbench {
                 "---",
                 CommandAction::InsertBlock(9),
             ),
+            ("copy", "复制为 HTML", "", CommandAction::CopyAsHtml),
+            ("read", "导出 PDF…", "", CommandAction::ExportPdf),
+            ("read", "在浏览器中打印…", "", CommandAction::PrintDocument),
             (
                 "read",
                 "导出主题化 HTML…",
@@ -2419,12 +3238,17 @@ impl Workbench {
         if query.is_empty() {
             items
         } else {
+            let tokens: Vec<&str> = query.split_whitespace().collect();
             items
                 .into_iter()
                 .filter(|item| {
-                    item.title.to_lowercase().contains(&query)
-                        || item.category.to_lowercase().contains(&query)
-                        || item.hint.to_lowercase().contains(&query)
+                    let hay = format!(
+                        "{} {} {}",
+                        item.title.to_lowercase(),
+                        item.category.to_lowercase(),
+                        item.hint.to_lowercase()
+                    );
+                    tokens.iter().all(|tok| hay.contains(tok))
                 })
                 .collect()
         }
@@ -2448,6 +3272,8 @@ impl Workbench {
         self.panel = None;
         match action {
             CommandAction::ActivateTab(idx) => self.activate(idx, w, c),
+            CommandAction::OpenFile(path) => self.open_path(path, w, c),
+            CommandAction::OpenFolderSearch => self.open_folder_search(w, c),
             CommandAction::JumpHeading(offset) => {
                 self.writer()
                     .update(c, |writer, c| writer.jump_to_heading(offset, w, c));
@@ -2472,6 +3298,9 @@ impl Workbench {
                 self.writer().update(c, |writer, c| writer.block(idx, w, c));
                 self.focus_writer(w, c);
             }
+            CommandAction::CopyAsHtml => self.copy_as_html(w, c),
+            CommandAction::ExportPdf => self.export_pdf(w, c),
+            CommandAction::PrintDocument => self.print_document(w, c),
             CommandAction::ExportHtml => self.export_html(w, c),
             CommandAction::ToggleSidebar => {
                 self.sidebar = !self.sidebar;
@@ -2514,6 +3343,8 @@ pub(super) struct CommandItem {
 #[derive(Clone)]
 pub(super) enum CommandAction {
     ActivateTab(usize),
+    OpenFile(PathBuf),
+    OpenFolderSearch,
     JumpHeading(usize),
     TogglePreview,
     NewDoc,
@@ -2522,6 +3353,9 @@ pub(super) enum CommandAction {
     ToggleTypewriter,
     InsertImage,
     InsertBlock(usize),
+    CopyAsHtml,
+    ExportPdf,
+    PrintDocument,
     ExportHtml,
     ToggleSidebar,
     ToggleAiDrawer,
@@ -2530,4 +3364,84 @@ pub(super) enum CommandAction {
     OpenAppearance,
     SetPalette(usize),
     SetAppearance(AppearanceMode),
+}
+
+fn find_headless_browser() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let candidates: &[&str] = &[
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        "msedge.exe",
+        "chrome.exe",
+    ];
+    #[cfg(target_os = "macos")]
+    let candidates: &[&str] = &[
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    ];
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let candidates: &[&str] = &[
+        "chromium",
+        "chromium-browser",
+        "google-chrome",
+        "microsoft-edge",
+    ];
+    for c in candidates {
+        let p = PathBuf::from(c);
+        if p.is_absolute() {
+            if p.is_file() {
+                return Some(p);
+            }
+        } else if std::process::Command::new(c)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok()
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn render_html_to_pdf(html: &str, dest: &std::path::Path) -> Result<(), String> {
+    let browser = find_headless_browser().ok_or_else(|| {
+        "未检测到本机 Edge / Chrome / Chromium，无法直接生成 PDF（可使用「在浏览器中打印…」或「导出主题化 HTML…」）".to_owned()
+    })?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let temp_html = std::env::temp_dir().join(format!("markverse-pdf-{stamp}.html"));
+    std::fs::write(&temp_html, html).map_err(|e| format!("写入临时 HTML 失败：{e}"))?;
+    let html_url = url::Url::from_file_path(&temp_html)
+        .map_err(|_| "无法构造临时 HTML 文件地址".to_owned())?;
+
+    let mut cmd = std::process::Command::new(&browser);
+    cmd.arg("--headless=new")
+        .arg("--disable-gpu")
+        .arg("--no-pdf-header-footer")
+        .arg(format!("--print-to-pdf={}", dest.display()))
+        .arg(html_url.as_str())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let status = cmd
+        .status()
+        .map_err(|e| format!("启动 PDF 渲染器失败：{e}"));
+    let _ = std::fs::remove_file(&temp_html);
+    let status = status?;
+    if status.success() && dest.is_file() {
+        Ok(())
+    } else {
+        Err("PDF 生成未成功完成，请重试或使用「在浏览器中打印…」".into())
+    }
 }

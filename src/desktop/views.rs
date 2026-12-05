@@ -696,34 +696,53 @@ impl Workbench {
                     .gap(px(2.))
                     .overflow_x_scroll()
                     .track_scroll(&self.tab_scroll)
-                    .children(tabs)
+                    .on_scroll(cx.listener(|s, ev: &ScrollEvent, _w, c| {
+                        let delta = ev.delta.pixel_delta(px(28.));
+                        let dx = if f32::from(delta.x).abs() > 0.1 {
+                            delta.x
+                        } else {
+                            delta.y
+                        };
+                        if f32::from(dx).abs() > 0.1 {
+                            let cur = s.tab_scroll.offset();
+                            let max_x = f32::from(s.tab_scroll.max_offset().x).max(0.0);
+                            let next_x = (f32::from(cur.x) + f32::from(dx)).clamp(-max_x, 0.0);
+                            s.tab_scroll.set_offset(point(px(next_x), cur.y));
+                            c.notify();
+                        }
+                    }))
+                    .children(tabs),
+            )
+            .child(
+                div()
+                    .pl(px(6.))
+                    .ml(px(2.))
+                    .border_l_1()
+                    .border_color(Hsla {
+                        a: 0.42 * chrome_opacity * progress,
+                        ..rgb(p.edge).into()
+                    })
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(1.))
                     .child(
-                        div()
-                            .pl(px(4.))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(1.))
-                            .child(
-                                button(
-                                    "new-tab",
-                                    "plus",
-                                    platform::labeled_shortcut("新建文档", "N"),
-                                    p,
-                                    cx,
-                                )
-                                .compact()
-                                .quiet()
-                                .on_click(cx.listener(|s, _, w, c| s.new_document(w, c))),
-                            )
-                            .child(
-                                button("all-tabs", "chevron", "所有打开的文档", p, cx)
-                                    .compact()
-                                    .quiet()
-                                    .on_click(
-                                        cx.listener(|s, _, w, c| s.show_panel(Panel::Tabs, w, c)),
-                                    ),
-                            ),
+                        button(
+                            "new-tab",
+                            "plus",
+                            platform::labeled_shortcut("新建文档", "N"),
+                            p,
+                            cx,
+                        )
+                        .compact()
+                        .quiet()
+                        .on_click(cx.listener(|s, _, w, c| s.new_document(w, c))),
+                    )
+                    .child(
+                        button("all-tabs", "chevron", "所有打开的文档", p, cx)
+                            .compact()
+                            .quiet()
+                            .on_click(cx.listener(|s, _, w, c| s.show_panel(Panel::Tabs, w, c))),
                     ),
             )
     }
@@ -1196,9 +1215,15 @@ impl Workbench {
             let base_pl = if has_subfolders { 14.0_f32 } else { 20.0_f32 };
             let depth_step = 16.0_f32;
             for (index, file) in self.files.iter().enumerate() {
-                if !query.is_empty() && !file.path.to_string_lossy().to_lowercase().contains(&query)
-                {
-                    continue;
+                if !query.is_empty() {
+                    let rel = self
+                        .folder
+                        .as_ref()
+                        .and_then(|root| file.path.strip_prefix(root).ok())
+                        .unwrap_or(&file.path);
+                    if !rel.to_string_lossy().to_lowercase().contains(&query) {
+                        continue;
+                    }
                 }
                 if query.is_empty()
                     && self
@@ -1317,6 +1342,22 @@ impl Workbench {
                                     )
                                 }),
                         )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener({
+                                let right_path = path.clone();
+                                move |s, ev: &MouseDownEvent, w, c| {
+                                    c.stop_propagation();
+                                    s.open_sidebar_menu(
+                                        right_path.clone(),
+                                        directory,
+                                        ev.position,
+                                        w,
+                                        c,
+                                    );
+                                }
+                            }),
+                        )
                         .on_click(cx.listener(move |s, _, w, c| {
                             if directory {
                                 if !s.collapsed.remove(&path) {
@@ -1346,6 +1387,16 @@ impl Workbench {
                     );
                 }
                 entries = entries.child(row_wrap);
+            }
+            if self.files.len() >= 2000 {
+                entries = entries.child(
+                    div()
+                        .px(px(14.))
+                        .py(px(6.))
+                        .text_size(px(11.))
+                        .text_color(rgb(p.muted))
+                        .child("目录文件过多，已仅显示前 2000 项（可用筛选或 Ctrl+P 定位）"),
+                );
             }
         }
 
@@ -1851,13 +1902,16 @@ impl Render for Workbench {
         if has_panel {
             self.presented_panel = self.panel.clone();
         }
-        let presence = Presence::new("workbench-panel", has_panel)
-            .transition(Transition::new(Duration::from_millis(if has_panel {
-                130
-            } else {
-                90
-            })))
-            .sample(window, cx);
+        let presence = Presence::new(
+            SharedString::from(format!("workbench-panel-{}", self.panel_epoch)),
+            has_panel,
+        )
+        .transition(Transition::new(Duration::from_millis(if has_panel {
+            130
+        } else {
+            90
+        })))
+        .sample(window, cx);
         // Build the overlay before assembling the workbench. Passing the large
         // root div through when_some while building a dialog multiplies debug
         // stack frames on Windows.
@@ -2059,6 +2113,19 @@ impl Render for Workbench {
                     s.last_mouse = Some(pos);
                 }
             }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, _, w, c| {
+                    // Clicking blank chrome outside the editor collapses any open raw HTML/YAML/Math block.
+                    s.writer().update(c, |writer, c| {
+                        if writer.caret_placed && writer.prose.in_raw_block() {
+                            writer.caret_placed = false;
+                            writer.prose_overlay_dirty = true;
+                            writer.changed(w, c);
+                        }
+                    });
+                }),
+            )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|s, _, _, c| {
@@ -2089,6 +2156,8 @@ impl Render for Workbench {
                 s.activate((s.active + s.tabs.len() - 1) % s.tabs.len(), w, c)
             }))
             .on_action(cx.listener(|s, _: &Search, w, c| s.open_search(w, c)))
+            .on_action(cx.listener(|s, _: &OpenReplace, w, c| s.open_replace(w, c)))
+            .on_action(cx.listener(|s, _: &FolderSearch, w, c| s.open_folder_search(w, c)))
             .on_action(cx.listener(|s, _: &Appearance, w, c| s.show_panel(Panel::Appearance, w, c)))
             .on_action(cx.listener(|s, _: &EditLink, w, c| s.open_link(w, c)))
             .on_action(cx.listener(|s, _: &ToggleSource, w, c| {

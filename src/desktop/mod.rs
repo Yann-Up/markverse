@@ -3,13 +3,17 @@ mod ai_drawer;
 pub mod assets;
 mod controls;
 mod highlight;
+mod html_preview;
+mod math_preview;
 mod media_actions;
+mod mermaid_preview;
 mod navigation;
 mod panels;
 pub(super) mod platform;
 mod prose_view;
 mod recovery;
 mod settings_view;
+mod single_instance;
 pub mod theme;
 mod ui;
 mod views;
@@ -33,6 +37,8 @@ actions!(
         NextDocument,
         PreviousDocument,
         Search,
+        OpenReplace,
+        FolderSearch,
         Appearance,
         ToggleSidebar,
         ToggleAiDrawer,
@@ -144,7 +150,12 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-j", ToggleAiDrawer, Some("MarkVerse")),
         KeyBinding::new("cmd-l", ToggleAiDrawer, Some("MarkVerse")),
         KeyBinding::new("ctrl-l", ToggleAiDrawer, Some("MarkVerse")),
+        KeyBinding::new("ctrl-h", OpenReplace, Some("MarkVerse")),
+        KeyBinding::new("cmd-alt-f", OpenReplace, Some("MarkVerse")),
+        KeyBinding::new("ctrl-shift-f", FolderSearch, Some("MarkVerse")),
+        KeyBinding::new("cmd-shift-f", FolderSearch, Some("MarkVerse")),
         KeyBinding::new("cmd-q", Quit, Some("MarkVerse")),
+        KeyBinding::new("ctrl-q", Quit, Some("MarkVerse")),
         KeyBinding::new("escape", Dismiss, Some("MarkVerseModal")),
         KeyBinding::new("ctrl-tab", NextDocument, Some("MarkVerse")),
         KeyBinding::new("ctrl-shift-tab", PreviousDocument, Some("MarkVerse")),
@@ -274,6 +285,7 @@ pub fn run() {
         cx.activate(true);
     });
     let mut paths = Vec::new();
+    let mut new_window_flag = false;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         let lossy = arg.to_string_lossy();
@@ -282,10 +294,17 @@ pub fn run() {
             let _ = args.next();
             continue;
         }
+        if lossy == "--new-window" {
+            new_window_flag = true;
+            continue;
+        }
         if lossy.starts_with('-') {
             continue;
         }
         paths.push(std::path::PathBuf::from(arg));
+    }
+    if !preview && single_instance::try_forward_to_existing(new_window_flag, &paths) {
+        return;
     }
     application.run(move |cx| {
         init(cx);
@@ -303,7 +322,7 @@ pub fn run() {
                 opts.app_id = Some("dev.markverse.writing-preview".into());
             }
             let _ = gpui_kit::open_window(opts, cx, |window, cx| {
-                cx.new(|cx| Workbench::new(preview, window, cx))
+                cx.new(|cx| Workbench::new_window(preview, false, window, cx))
             });
             cx.activate(true);
         });
@@ -379,6 +398,49 @@ pub fn run() {
                 view.update(c, |s, c| s.open_external(paths, w, c))
             });
             let async_cx = cx.to_async();
+            if let Some(rx) = single_instance::start_listener() {
+                let ipc_view = view.clone();
+                let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+                cx.spawn(async move |cx| {
+                    loop {
+                        let rx_bg = rx.clone();
+                        let received =
+                            cx.background_executor()
+                                .spawn(async move {
+                                    rx_bg.lock().ok().and_then(|guard| guard.recv().ok())
+                                })
+                                .await;
+                        let Some((open_new_window, ipc_paths)) = received else {
+                            break;
+                        };
+                        if open_new_window {
+                            cx.update(|cx| {
+                                let opts = self::options(cx);
+                                let opened = gpui_kit::open_window(opts, cx, |window, cx| {
+                                    cx.new(|cx| Workbench::new_window(false, false, window, cx))
+                                });
+                                if let Ok((new_handle, new_view)) = opened
+                                    && !ipc_paths.is_empty()
+                                {
+                                    let _ = new_handle.update(cx, |_, w, c| {
+                                        new_view.update(c, |s, c| s.open_external(ipc_paths, w, c))
+                                    });
+                                }
+                                cx.activate(true);
+                            });
+                        } else {
+                            let _ = cx.update_window(handle, |_, w, c| {
+                                if !ipc_paths.is_empty() {
+                                    ipc_view.update(c, |s, c| s.open_external(ipc_paths, w, c));
+                                }
+                                w.activate_window();
+                                c.activate(true);
+                            });
+                        }
+                    }
+                })
+                .detach();
+            }
             let callback = Box::new(move |urls: Vec<String>| {
                 let mut async_cx = async_cx.clone();
                 let paths = urls

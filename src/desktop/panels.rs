@@ -51,9 +51,9 @@ impl Workbench {
             Panel::ContextMenu => {
                 let readonly = self.writer().read(cx).read_only;
                 if readonly {
-                    (7..10).collect()
+                    (7..11).collect()
                 } else {
-                    (0..10).collect()
+                    (0..11).collect()
                 }
             }
             Panel::Recent => {
@@ -66,6 +66,7 @@ impl Workbench {
                     .collect()
             }
             Panel::CommandPalette => (0..self.command_items(cx).len().min(40)).collect(),
+            Panel::FolderSearch => (0..self.folder_search_results.len().min(80)).collect(),
             _ => Vec::new(),
         }
     }
@@ -98,7 +99,10 @@ impl Workbench {
             }
         };
         self.panel_highlight = Some(next);
-        if matches!(self.panel, Some(Panel::CommandPalette)) {
+        if matches!(
+            self.panel,
+            Some(Panel::CommandPalette | Panel::FolderSearch)
+        ) {
             let est_y = (next as f32) * 40.0;
             let cur = f32::from(-self.command_scroll.offset().y).max(0.0);
             if est_y < cur {
@@ -117,6 +121,7 @@ impl Workbench {
         };
         match panel {
             Panel::CommandPalette => self.run_highlighted_command(w, c),
+            Panel::FolderSearch => self.open_highlighted_folder_match(w, c),
             Panel::View => {
                 let Some(idx) = self.panel_highlight else {
                     return;
@@ -258,7 +263,8 @@ impl Workbench {
                         self.toggle_typewriter(w, c);
                         self.dismiss(w, c);
                     }
-                    9 => self.export_html(w, c),
+                    9 => self.copy_as_html(w, c),
+                    10 => self.export_html(w, c),
                     _ => {}
                 }
             }
@@ -1021,6 +1027,19 @@ impl Workbench {
                 .headerless()
                 .compact()
                 .on_key_down(make_menu_keys(true))
+                .on_right_click_outside(cx.listener(|s, ev: &MouseDownEvent, w, c| {
+                    let editor_bounds = s.writer().read(c).scroll.bounds();
+                    if editor_bounds.contains(&ev.position) {
+                        s.panel_anchor = ev.position;
+                        s.panel_epoch = s.panel_epoch.wrapping_add(1);
+                        s.panel_highlight = None;
+                        s.panel = Some(Panel::ContextMenu);
+                        w.focus(&s.panel_focus, c);
+                        c.notify();
+                    } else {
+                        s.dismiss(w, c);
+                    }
+                }))
                 .child(
                     UiMenuRow::new("ctx-bold", "加粗", p)
                         .compact()
@@ -1142,12 +1161,203 @@ impl Workbench {
                         })),
                 )
                 .child(
+                    UiMenuRow::new("ctx-copy-html", "复制为 HTML", p)
+                        .compact()
+                        .icon("copy")
+                        .highlighted(highlighted == Some(9))
+                        .on_hover(hover_sync(9))
+                        .on_click(cx.listener(|s, _, w, c| s.copy_as_html(w, c))),
+                )
+                .child(
                     UiMenuRow::new("ctx-export", "导出主题化 HTML…", p)
                         .compact()
                         .icon("read")
-                        .highlighted(highlighted == Some(9))
-                        .on_hover(hover_sync(9))
+                        .highlighted(highlighted == Some(10))
+                        .on_hover(hover_sync(10))
                         .on_click(cx.listener(|s, _, w, c| s.export_html(w, c))),
+                )
+                .into_any_element()
+            }
+
+            Panel::FolderSearch => {
+                let hits = self.folder_search_results.clone();
+                let active_idx = highlighted.unwrap_or(0).min(hits.len().saturating_sub(1));
+                let has_folder = self.folder.is_some();
+                let query_empty = self.folder_search_query.read(cx).value().trim().is_empty();
+                let mut list = div()
+                    .id("folder-search-list")
+                    .max_h(px(360.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.command_scroll)
+                    .pr(px(4.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.));
+                if !has_folder {
+                    list = list.child(
+                        div()
+                            .py(px(28.))
+                            .text_center()
+                            .text_size(px(13.))
+                            .text_color(rgb(p.muted))
+                            .child("请先打开本地文件夹，再进行跨文件全局搜索"),
+                    );
+                } else if self.folder_search_loading {
+                    list = list.child(
+                        div()
+                            .py(px(28.))
+                            .text_center()
+                            .text_size(px(13.))
+                            .text_color(rgb(p.muted))
+                            .child("正在搜索文件夹中的 Markdown 文档…"),
+                    );
+                } else if query_empty {
+                    list = list.child(
+                        div()
+                            .py(px(28.))
+                            .text_center()
+                            .text_size(px(13.))
+                            .text_color(rgb(p.muted))
+                            .child("输入关键词，快速检索当前文件夹内所有笔记"),
+                    );
+                } else if hits.is_empty() {
+                    list = list.child(
+                        div()
+                            .py(px(28.))
+                            .text_center()
+                            .text_size(px(13.))
+                            .text_color(rgb(p.muted))
+                            .child("未找到匹配的文本"),
+                    );
+                } else {
+                    for (idx, hit) in hits.into_iter().take(80).enumerate() {
+                        let is_hl = idx == active_idx;
+                        let hover_cb = hover_sync(idx);
+                        let row_bg: Hsla = if is_hl {
+                            rgb(p.hover).into()
+                        } else {
+                            transparent_black()
+                        };
+                        let rel = self
+                            .folder
+                            .as_ref()
+                            .and_then(|root| hit.path.strip_prefix(root).ok())
+                            .unwrap_or(&hit.path)
+                            .to_string_lossy()
+                            .into_owned();
+                        let line_label = format!(":{}", hit.line);
+                        let snippet = hit.snippet.clone();
+                        let hit_click = hit.clone();
+                        list = list.child(
+                            div()
+                                .id(("fsearch-wrap", idx))
+                                .w_full()
+                                .on_hover(move |h, w, c| hover_cb(h, w, c))
+                                .child(
+                                    Button::new(("fsearch-item", idx))
+                                        .h(px(48.))
+                                        .w_full()
+                                        .px(px(10.))
+                                        .rounded(px(7.5))
+                                        .justify_start()
+                                        .custom(
+                                            ButtonCustomVariant::new(cx)
+                                                .color(row_bg)
+                                                .foreground(rgb(p.ink).into())
+                                                .hover(rgb(p.hover).into())
+                                                .active(rgb(p.pressed).into()),
+                                        )
+                                        .bg(row_bg)
+                                        .accessibility_label(format!("{rel}{line_label}"))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.))
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.5))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(rgb(if is_hl {
+                                                                    p.accent
+                                                                } else {
+                                                                    p.ink
+                                                                }))
+                                                                .truncate()
+                                                                .child(rel),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.))
+                                                                .text_color(rgb(p.muted))
+                                                                .flex_shrink_0()
+                                                                .child(line_label),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .text_size(px(11.5))
+                                                        .text_color(rgb(p.muted))
+                                                        .truncate()
+                                                        .child(snippet),
+                                                ),
+                                        )
+                                        .on_click(cx.listener(move |s, _, w, c| {
+                                            s.open_folder_match(hit_click.clone(), w, c)
+                                        })),
+                                ),
+                        );
+                    }
+                }
+                let list_wrap = div()
+                    .relative()
+                    .w_full()
+                    .child(list)
+                    .vertical_scrollbar(&self.command_scroll);
+
+                UiDialog::new(
+                    "文件夹全局搜索",
+                    p,
+                    self.panel_focus.clone(),
+                    progress,
+                    interactive,
+                    make_dismiss(),
+                )
+                .width(580.0)
+                .dismiss_on_backdrop(true)
+                .compact_body()
+                .on_key_down(make_menu_keys(false))
+                .body_child(
+                    UiTextField::new("folder-search-field", &self.folder_search_query, p)
+                        .icon("search")
+                        .height(34.)
+                        .clearable()
+                        .recessed()
+                        .aria_label("在当前文件夹的所有 Markdown 中搜索"),
+                )
+                .body_child(list_wrap)
+                .footer_left(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(11.5))
+                        .text_color(rgb(p.muted))
+                        .child(UiKbd::new("↑↓", p).compact())
+                        .child("选择")
+                        .child(UiKbd::new("↵", p).compact())
+                        .child("打开"),
                 )
                 .into_any_element()
             }
@@ -1545,6 +1755,206 @@ impl Workbench {
                     .on_click(cx.listener(|s, _, w, c| s.apply_entry(false, w, c))),
             )
             .into_any_element(),
+
+            Panel::SidebarFile { path, directory } => {
+                let p_rename = path.clone();
+                let p_new_folder = if directory {
+                    path.clone()
+                } else {
+                    path.parent()
+                        .map(std::path::Path::to_path_buf)
+                        .unwrap_or_else(|| path.clone())
+                };
+                let p_reveal = path.clone();
+                let p_copy = path.clone();
+                let p_delete = path.clone();
+                UiMenu::new(
+                    "文件操作",
+                    p,
+                    self.panel_anchor,
+                    216.0,
+                    self.panel_focus.clone(),
+                    progress,
+                    interactive,
+                    make_dismiss(),
+                )
+                .headerless()
+                .compact()
+                .child(
+                    UiMenuRow::new("sb-new-folder", "新建文件夹…", p)
+                        .compact()
+                        .icon("folder")
+                        .on_click(cx.listener(move |s, _, w, c| {
+                            s.open_new_folder(p_new_folder.clone(), w, c);
+                        })),
+                )
+                .child(
+                    UiMenuRow::new("sb-rename", "重命名…", p)
+                        .compact()
+                        .icon("edit")
+                        .on_click(cx.listener(move |s, _, w, c| {
+                            s.open_rename_file(p_rename.clone(), w, c);
+                        })),
+                )
+                .child(
+                    UiMenuRow::new("sb-reveal", "在文件管理器中显示", p)
+                        .compact()
+                        .icon("folder")
+                        .on_click(cx.listener(move |s, _, w, c| {
+                            s.reveal_in_file_manager(&p_reveal);
+                            s.dismiss(w, c);
+                        })),
+                )
+                .child(
+                    UiMenuRow::new("sb-copy-path", "复制路径", p)
+                        .compact()
+                        .icon("copy")
+                        .on_click(cx.listener(move |s, _, w, c| {
+                            c.write_to_clipboard(ClipboardItem::new_string(
+                                p_copy.to_string_lossy().into_owned(),
+                            ));
+                            s.notice = Some("已复制文件路径".into());
+                            s.dismiss(w, c);
+                        })),
+                )
+                .when(!directory, |m| {
+                    m.separator(p).child(
+                        UiMenuRow::new("sb-delete", "删除文件…", p)
+                            .compact()
+                            .icon("trash")
+                            .danger(true)
+                            .on_click(cx.listener(move |s, _, w, c| {
+                                s.show_panel(Panel::DeleteFile(p_delete.clone()), w, c);
+                            })),
+                    )
+                })
+                .into_any_element()
+            }
+
+            Panel::RenameFile(old_path) => {
+                let old_submit = old_path.clone();
+                UiDialog::new(
+                    "重命名",
+                    p,
+                    self.panel_focus.clone(),
+                    progress,
+                    interactive,
+                    make_dismiss(),
+                )
+                .subtitle("输入新的文件或文件夹名称（已打开的标签路径会自动同步更新）")
+                .width(420.0)
+                .body_child(
+                    UiTextField::new("rename-file-input", &self.new_file_name, p)
+                        .height(36.)
+                        .aria_label("新名称"),
+                )
+                .body_when_some(self.entry_error.clone(), |d, err| {
+                    d.body_child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(rgb(p.danger()))
+                            .child(err),
+                    )
+                })
+                .footer_right(
+                    UiButton::new("rename-cancel", "取消", p)
+                        .tone(ButtonTone::Secondary)
+                        .scale(ButtonScale::Lg)
+                        .on_click(cx.listener(|s, _, w, c| s.dismiss(w, c))),
+                )
+                .footer_right(
+                    UiButton::new("rename-confirm", "确定重命名", p)
+                        .tone(ButtonTone::Primary)
+                        .scale(ButtonScale::Lg)
+                        .on_click(cx.listener(move |s, _, w, c| {
+                            s.confirm_rename_file(old_submit.clone(), w, c);
+                        })),
+                )
+                .into_any_element()
+            }
+
+            Panel::NewFolder(parent_dir) => {
+                let parent_submit = parent_dir.clone();
+                UiDialog::new(
+                    "新建文件夹",
+                    p,
+                    self.panel_focus.clone(),
+                    progress,
+                    interactive,
+                    make_dismiss(),
+                )
+                .subtitle("在当前目录下创建新的子文件夹")
+                .width(420.0)
+                .body_child(
+                    UiTextField::new("new-folder-input", &self.new_file_name, p)
+                        .height(36.)
+                        .aria_label("文件夹名称"),
+                )
+                .body_when_some(self.entry_error.clone(), |d, err| {
+                    d.body_child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(rgb(p.danger()))
+                            .child(err),
+                    )
+                })
+                .footer_right(
+                    UiButton::new("new-folder-cancel", "取消", p)
+                        .tone(ButtonTone::Secondary)
+                        .scale(ButtonScale::Lg)
+                        .on_click(cx.listener(|s, _, w, c| s.dismiss(w, c))),
+                )
+                .footer_right(
+                    UiButton::new("new-folder-confirm", "创建文件夹", p)
+                        .tone(ButtonTone::Primary)
+                        .scale(ButtonScale::Lg)
+                        .on_click(cx.listener(move |s, _, w, c| {
+                            s.confirm_new_folder(parent_submit.clone(), w, c);
+                        })),
+                )
+                .into_any_element()
+            }
+
+            Panel::DeleteFile(path) => {
+                let name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let del_path = path.clone();
+                UiDialog::new(
+                    "确认删除文件",
+                    p,
+                    self.panel_focus.clone(),
+                    progress,
+                    interactive,
+                    make_dismiss(),
+                )
+                .tone(DialogTone::Danger)
+                .width(420.0)
+                .body_child(
+                    div()
+                        .text_size(px(13.5))
+                        .line_height(px(21.))
+                        .text_color(rgb(p.ink))
+                        .child(format!("确定要永久删除「{name}」吗？此操作无法撤销。")),
+                )
+                .footer_right(
+                    UiButton::new("del-cancel", "取消", p)
+                        .tone(ButtonTone::Secondary)
+                        .scale(ButtonScale::Lg)
+                        .on_click(cx.listener(|s, _, w, c| s.dismiss(w, c))),
+                )
+                .footer_right(
+                    UiButton::new("del-confirm", "永久删除", p)
+                        .tone(ButtonTone::Danger)
+                        .scale(ButtonScale::Lg)
+                        .on_click(cx.listener(move |s, _, w, c| {
+                            s.confirm_delete_file(del_path.clone(), w, c);
+                        })),
+                )
+                .into_any_element()
+            }
 
             Panel::NewFile => UiDialog::new(
                 "新建 Markdown 笔记",

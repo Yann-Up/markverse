@@ -116,8 +116,23 @@ impl ProseLayout {
         total_blocks
     }
 
+    /// Whether `pt` directly lands inside any rendered textblock's bounding box.
+    pub fn hit_test_block(&self, pt: Point<Pixels>) -> bool {
+        self.blocks.iter().any(|b| b.bounds.contains(&pt))
+    }
+
     /// Map a window-space pointer coordinate to the nearest ProseMirror UTF-16 position.
     pub fn pos_at(&self, pt: Point<Pixels>) -> Option<usize> {
+        self.pos_at_with_affinity(pt).map(|(pos, _)| pos)
+    }
+
+    /// Map a window-space pointer coordinate to `(pos, caret_downstream)`.
+    ///
+    /// At a soft-wrap boundary (where visual line `k` ends and line `k + 1`
+    /// starts at the same byte offset), `caret_downstream = true` places the
+    /// caret at the start of line `k + 1`, while `false` places it at the end
+    /// of line `k`.
+    pub fn pos_at_with_affinity(&self, pt: Point<Pixels>) -> Option<(usize, bool)> {
         if self.blocks.is_empty() {
             return None;
         }
@@ -145,11 +160,15 @@ impl ProseLayout {
                     ya.partial_cmp(&yb).unwrap_or(std::cmp::Ordering::Equal)
                 })
             })?;
+        let max_line_y =
+            ((seg.shape.wrap_boundaries.len() + 1) as f32 * f32::from(best.line_height) - 0.5)
+                .max(0.0);
         let local = point(
             (pt.x - seg.origin.x).max(px(0.)),
             (pt.y - seg.origin.y)
                 .max(px(0.))
-                .min((seg.height - px(1.)).max(px(0.))),
+                .min((seg.height - px(1.)).max(px(0.)))
+                .min(px(max_line_y)),
         );
         let seg_text = &best.text[seg.byte_range.clone()];
         let byte_idx = if seg_text.is_empty() {
@@ -164,12 +183,41 @@ impl ProseLayout {
         while safe_byte > 0 && !seg_text.is_char_boundary(safe_byte) {
             safe_byte -= 1;
         }
+        let row_ix = if f32::from(best.line_height) > 0.0 {
+            (f32::from(local.y) / f32::from(best.line_height))
+                .floor()
+                .max(0.0) as usize
+        } else {
+            0
+        };
+        let boundary_index = |k: usize| -> Option<usize> {
+            let b = seg.shape.wrap_boundaries.get(k)?;
+            let run = seg.shape.unwrapped_layout.runs.get(b.run_ix)?;
+            run.glyphs.get(b.glyph_ix).map(|g| g.index)
+        };
+        let downstream = if row_ix > 0 && boundary_index(row_ix - 1) == Some(safe_byte) {
+            true
+        } else {
+            boundary_index(row_ix) != Some(safe_byte)
+        };
         let u16_off = utf16_len(&seg_text[..safe_byte]);
-        Some((best.content_start + seg.u16_range.start + u16_off).min(best.content_end))
+        let pos = (best.content_start + seg.u16_range.start + u16_off).min(best.content_end);
+        Some((pos, downstream))
     }
 
     /// Caret screen rectangle for ProseMirror document position `pos`.
     pub fn caret_bounds(&self, pos: usize) -> Option<Bounds<Pixels>> {
+        self.caret_bounds_with_affinity(pos, true)
+    }
+
+    /// Caret screen rectangle for ProseMirror document position `pos`, respecting
+    /// soft-wrap affinity (`downstream = true` prefers the start of the wrapped
+    /// line; `false` prefers the end of the previous visual line).
+    pub fn caret_bounds_with_affinity(
+        &self,
+        pos: usize,
+        downstream: bool,
+    ) -> Option<Bounds<Pixels>> {
         let block = self
             .blocks
             .iter()
@@ -186,9 +234,7 @@ impl ProseLayout {
         let local_pt = if seg_text.is_empty() {
             point(px(0.), px(0.))
         } else {
-            seg.shape
-                .position_for_index(byte_idx, block.line_height)
-                .unwrap_or_default()
+            caret_position_for_index(&seg.shape, byte_idx, block.line_height, downstream)
         };
         let height = (block.font_size * 1.25).min(block.line_height);
         let top = seg.origin.y + local_pt.y + (block.line_height - height) / 2.;
@@ -220,16 +266,22 @@ impl ProseLayout {
                 let a = if seg_text.is_empty() {
                     point(px(0.), px(0.))
                 } else {
-                    seg.shape
-                        .position_for_index(u16_to_byte(seg_text, s_u16), block.line_height)
-                        .unwrap_or_default()
+                    caret_position_for_index(
+                        &seg.shape,
+                        u16_to_byte(seg_text, s_u16),
+                        block.line_height,
+                        true,
+                    )
                 };
                 let b = if seg_text.is_empty() {
                     point(px(4.), px(0.))
                 } else {
-                    seg.shape
-                        .position_for_index(u16_to_byte(seg_text, e_u16), block.line_height)
-                        .unwrap_or_default()
+                    caret_position_for_index(
+                        &seg.shape,
+                        u16_to_byte(seg_text, e_u16),
+                        block.line_height,
+                        false,
+                    )
                 };
                 let mut y = a.y;
                 while y <= b.y {
@@ -250,9 +302,15 @@ impl ProseLayout {
         rects
     }
 
-    /// Vertical caret movement across blocks with column memory.
-    pub fn move_vertical(&self, pos: usize, down: bool, preferred_x: Pixels) -> Option<usize> {
-        let caret = self.caret_bounds(pos)?;
+    /// Vertical caret movement across blocks with column memory and soft-wrap affinity.
+    pub fn move_vertical(
+        &self,
+        pos: usize,
+        downstream: bool,
+        down: bool,
+        preferred_x: Pixels,
+    ) -> Option<(usize, bool)> {
+        let caret = self.caret_bounds_with_affinity(pos, downstream)?;
         let step = caret.size.height.max(px(18.));
         // Probe vertically in small increments to smoothly cross block margins
         for mult in 1..=12 {
@@ -262,9 +320,10 @@ impl ProseLayout {
             } else {
                 caret.top() - dy * 0.65
             };
-            if let Some(candidate) = self.pos_at(point(preferred_x, probe_y))
-                && candidate != pos
-                && let Some(c_bounds) = self.caret_bounds(candidate)
+            if let Some((candidate, cand_downstream)) =
+                self.pos_at_with_affinity(point(preferred_x, probe_y))
+                && (candidate != pos || cand_downstream != downstream)
+                && let Some(c_bounds) = self.caret_bounds_with_affinity(candidate, cand_downstream)
             {
                 let moved = if down {
                     c_bounds.top() > caret.top() + px(2.)
@@ -272,12 +331,33 @@ impl ProseLayout {
                     c_bounds.top() + px(2.) < caret.top()
                 };
                 if moved {
-                    return Some(candidate);
+                    return Some((candidate, cand_downstream));
                 }
             }
         }
         None
     }
+}
+
+fn caret_position_for_index(
+    shape: &WrappedLine,
+    index: usize,
+    line_height: Pixels,
+    downstream: bool,
+) -> Point<Pixels> {
+    if downstream {
+        for (k, boundary) in shape.wrap_boundaries.iter().enumerate() {
+            if let Some(run) = shape.unwrapped_layout.runs.get(boundary.run_ix)
+                && let Some(glyph) = run.glyphs.get(boundary.glyph_ix)
+                && glyph.index == index
+            {
+                return point(px(0.), (k + 1) as f32 * line_height);
+            }
+        }
+    }
+    shape
+        .position_for_index(index, line_height)
+        .unwrap_or_default()
 }
 
 fn dist_to_bounds(pt: Point<Pixels>, b: Bounds<Pixels>) -> f32 {
@@ -325,6 +405,7 @@ struct TextBlockElement {
     line_height: Pixels,
     base_weight: FontWeight,
     is_code: bool,
+    soft_wrap: bool,
     dimmed: bool,
     align: TextAlign,
     text_color: Hsla,
@@ -371,6 +452,7 @@ impl Element for TextBlockElement {
         let line_height = self.line_height;
         let base_weight = self.base_weight;
         let is_code = self.is_code;
+        let soft_wrap = self.soft_wrap;
         let dimmed = self.dimmed;
         let text_color = self.text_color;
         let view = self.writer.read(cx);
@@ -394,8 +476,14 @@ impl Element for TextBlockElement {
         let mono_font = super::theme::resolve_code_font(&view.code_font_family, cx);
 
         let mut style = Style::default();
-        style.size.width = relative(1.).into();
-        style.min_size.width = px(0.).into();
+        if is_code && !soft_wrap {
+            // Leave width Auto so Taffy honors the measured `max_line_w` inside
+            // `.overflow_x_scroll()`, while still filling at least 100% width.
+            style.min_size.width = relative(1.).into();
+        } else {
+            style.size.width = relative(1.).into();
+            style.min_size.width = px(0.).into();
+        }
 
         let id = window.request_measured_layout(style, move |known, available, window, _| {
             let width = known
@@ -406,7 +494,11 @@ impl Element for TextBlockElement {
                     AvailableSpace::MaxContent => px(640.),
                 })
                 .max(px(24.));
-            let wrap_width = if is_code { None } else { Some(width) };
+            let wrap_width = if is_code && !soft_wrap {
+                None
+            } else {
+                Some(width)
+            };
 
             let base_family = if is_code {
                 mono_font.clone()
@@ -638,7 +730,11 @@ impl Element for TextBlockElement {
 
             *out_clone.borrow_mut() = segments;
             size(
-                if is_code { max_line_w } else { width },
+                if is_code && !soft_wrap {
+                    max_line_w
+                } else {
+                    width
+                },
                 top.max(line_height),
             )
         });
@@ -692,6 +788,7 @@ impl Element for TextBlockElement {
             && writer.blink_on
             && !writer.read_only
             && focus.is_focused(window);
+        let caret_downstream = writer.caret_downstream;
         let preedit = writer.prose.preedit().cloned();
 
         // 1. Paint subtle, feather-light inline code / highlight pills BEFORE selection & text
@@ -755,16 +852,22 @@ impl Element for TextBlockElement {
                 let a = if seg_text.is_empty() {
                     point(px(0.), px(0.))
                 } else {
-                    seg.shape
-                        .position_for_index(u16_to_byte(seg_text, s_u16), self.line_height)
-                        .unwrap_or_default()
+                    caret_position_for_index(
+                        &seg.shape,
+                        u16_to_byte(seg_text, s_u16),
+                        self.line_height,
+                        true,
+                    )
                 };
                 let b = if seg_text.is_empty() {
                     point(px(6.), px(0.))
                 } else {
-                    seg.shape
-                        .position_for_index(u16_to_byte(seg_text, e_u16), self.line_height)
-                        .unwrap_or_default()
+                    caret_position_for_index(
+                        &seg.shape,
+                        u16_to_byte(seg_text, e_u16),
+                        self.line_height,
+                        false,
+                    )
                 };
                 let mut y = a.y;
                 while y <= b.y {
@@ -838,9 +941,12 @@ impl Element for TextBlockElement {
                 let local_pt = if seg_text.is_empty() {
                     point(px(0.), px(0.))
                 } else {
-                    seg.shape
-                        .position_for_index(u16_to_byte(seg_text, local_u16), self.line_height)
-                        .unwrap_or_default()
+                    caret_position_for_index(
+                        &seg.shape,
+                        u16_to_byte(seg_text, local_u16),
+                        self.line_height,
+                        caret_downstream,
+                    )
                 };
                 let height = (self.font_size * 1.25).min(self.line_height);
                 let top = seg.origin.y + local_pt.y + (self.line_height - height) / 2.;
@@ -1202,23 +1308,58 @@ fn collect_code_spans(writer: &Writer, block_id: usize, lang: &str, text: &str) 
 }
 
 /// Detect GitHub-style Callout prefix inside a blockquote (`[!NOTE]`, `[!TIP]`, `[!WARNING]`, `[!CAUTION]`, `[!IMPORTANT]`).
-fn detect_callout(node: &Node, p: Palette) -> Option<(&'static str, u32)> {
+fn detect_callout(node: &Node, p: Palette) -> Option<(&'static str, u32, usize)> {
     let first = node.child_count().gt(&0).then(|| node.child(0))?;
+    if first.ty().name() != "paragraph" {
+        return None;
+    }
     let txt = first.text_content();
-    let trimmed = txt.trim_start();
-    if trimmed.starts_with("[!NOTE]") {
-        Some(("说明 · NOTE", p.info()))
+    let leading_ws = txt.len() - txt.trim_start().len();
+    let trimmed = &txt[leading_ws..];
+    let (marker, label, color) = if trimmed.starts_with("[!NOTE]") {
+        ("[!NOTE]", "说明 · NOTE", p.info())
     } else if trimmed.starts_with("[!TIP]") {
-        Some(("提示 · TIP", p.success()))
+        ("[!TIP]", "提示 · TIP", p.success())
     } else if trimmed.starts_with("[!IMPORTANT]") {
-        Some(("重要 · IMPORTANT", p.important()))
+        ("[!IMPORTANT]", "重要 · IMPORTANT", p.important())
     } else if trimmed.starts_with("[!WARNING]") {
-        Some(("注意 · WARNING", p.warning()))
+        ("[!WARNING]", "注意 · WARNING", p.warning())
     } else if trimmed.starts_with("[!CAUTION]") {
-        Some(("警示 · CAUTION", p.danger()))
+        ("[!CAUTION]", "警示 · CAUTION", p.danger())
+    } else {
+        return None;
+    };
+    let mut skip = leading_ws + marker.len();
+    let rest = &txt[skip..];
+    if rest.starts_with(['\n', ' ']) {
+        skip += 1;
+    }
+    if txt[..skip].is_ascii() {
+        Some((label, color, skip))
     } else {
         None
     }
+}
+
+fn trim_leading_spans(text: &mut String, spans: &mut Vec<StyledSpan>, skip: usize) {
+    if skip == 0 || skip > text.len() || !text.is_char_boundary(skip) {
+        return;
+    }
+    text.drain(..skip);
+    let mut rem = skip;
+    let mut out = Vec::with_capacity(spans.len());
+    for mut sp in spans.drain(..) {
+        if rem == 0 {
+            out.push(sp);
+        } else if sp.len <= rem {
+            rem -= sp.len;
+        } else {
+            sp.len -= rem;
+            rem = 0;
+            out.push(sp);
+        }
+    }
+    *spans = out;
 }
 
 /// Render the entire ProseMirror document tree into native GPUI elements.
@@ -1649,6 +1790,7 @@ pub(super) fn render_prose_canvas(writer: &Writer, cx: &mut Context<Writer>) -> 
                 list_depth: 1,
                 active_table_pos,
                 show_empty_placeholder: false,
+                hide_prefix_bytes: 0,
             };
             for i in 0..item_count {
                 let item = child.child(i).clone();
@@ -1767,6 +1909,7 @@ pub(super) fn render_prose_canvas(writer: &Writer, cx: &mut Context<Writer>) -> 
                     list_depth: 1,
                     active_table_pos,
                     show_empty_placeholder: false,
+                    hide_prefix_bytes: 0,
                 };
                 let mut item_body = div().flex_1().min_w_0().flex().flex_col().gap(px(2.));
                 let mut ipos = item_pos + 1;
@@ -1876,6 +2019,22 @@ pub(super) fn render_prose_canvas(writer: &Writer, cx: &mut Context<Writer>) -> 
             continue;
         }
 
+        // Pure structural HTML wrappers (`<div align="center">`, `</div>`, comments)
+        // take zero visual space when not being edited, so they never leave blank gaps.
+        if name == "codeBlock" && child.attrs().get("raw").and_then(Value::as_str) == Some("html") {
+            let sel = writer.prose.selection();
+            let editing_raw = writer.caret_placed
+                && !writer.read_only
+                && sel.from() >= node_pos
+                && sel.to() <= node_pos + node_size;
+            if !editing_raw && !super::html_preview::html_has_visible_content(&child.text_content())
+            {
+                unit_idx += 1;
+                pos += node_size;
+                continue;
+            }
+        }
+
         // Non-list top-level block: 1 draggable unit with exact first-line handle centering.
         let (outer_mt, handle_top, handle_h) = match name {
             "heading" => {
@@ -1934,6 +2093,7 @@ pub(super) fn render_prose_canvas(writer: &Writer, cx: &mut Context<Writer>) -> 
                 list_depth: 0,
                 active_table_pos,
                 show_empty_placeholder: is_active_empty_para,
+                hide_prefix_bytes: 0,
             },
             &mut code_idx,
             &mut task_idx,
@@ -1990,6 +2150,7 @@ struct BlockCtx {
     list_depth: usize,
     active_table_pos: Option<usize>,
     show_empty_placeholder: bool,
+    hide_prefix_bytes: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2040,9 +2201,16 @@ fn render_block_node(
             } else {
                 rgb(p.heading_ink()).into()
             };
-            let (text, runs_spec) = collect_inline_spans(node);
-            let content_start = node_pos + 1;
+            let (mut text, mut runs_spec) = collect_inline_spans(node);
+            let mut content_start = node_pos + 1;
             let content_end = content_start + node.content().size();
+            if bctx.hide_prefix_bytes > 0
+                && bctx.hide_prefix_bytes <= text.len()
+                && text.is_char_boundary(bctx.hide_prefix_bytes)
+            {
+                trim_leading_spans(&mut text, &mut runs_spec, bctx.hide_prefix_bytes);
+                content_start += bctx.hide_prefix_bytes;
+            }
             let placeholder = if text.is_empty() {
                 Some(SharedString::from(match level {
                     1 => "标题 1",
@@ -2073,6 +2241,7 @@ fn render_block_node(
                     line_height,
                     base_weight: weight,
                     is_code: false,
+                    soft_wrap: true,
                     dimmed,
                     align: TextAlign::Left,
                     text_color: heading_color,
@@ -2091,9 +2260,16 @@ fn render_block_node(
                 } else {
                     writer.line_height_ratio
                 };
-            let (text, runs_spec) = collect_inline_spans(node);
-            let content_start = node_pos + 1;
+            let (mut text, mut runs_spec) = collect_inline_spans(node);
+            let mut content_start = node_pos + 1;
             let content_end = content_start + node.content().size();
+            if bctx.hide_prefix_bytes > 0
+                && bctx.hide_prefix_bytes <= text.len()
+                && text.is_char_boundary(bctx.hide_prefix_bytes)
+            {
+                trim_leading_spans(&mut text, &mut runs_spec, bctx.hide_prefix_bytes);
+                content_start += bctx.hide_prefix_bytes;
+            }
             let placeholder = if bctx.show_empty_placeholder && text.is_empty() {
                 Some(SharedString::from("写下第一句，或输入 / 插入内容…"))
             } else {
@@ -2148,13 +2324,27 @@ fn render_block_node(
                     line_height,
                     base_weight,
                     is_code: false,
+                    soft_wrap: true,
                     dimmed,
                     align: TextAlign::Left,
                     text_color,
                 });
-            for (img_node, img_pos) in inline_images {
+            if inline_images.len() == 1 {
+                let (img_node, img_pos) = &inline_images[0];
                 para_box =
-                    para_box.child(render_image_card(writer, &img_node, img_pos, None, p, cx));
+                    para_box.child(render_image_card(writer, img_node, *img_pos, None, p, cx));
+            } else if inline_images.len() > 1 {
+                let mut row = div()
+                    .w_full()
+                    .my(px(4.))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.));
+                for (img_node, img_pos) in inline_images {
+                    row = row.child(render_inline_badge_image(writer, &img_node, img_pos, p, cx));
+                }
+                para_box = para_box.child(row);
             }
             para_box.into_any_element()
         }
@@ -2165,17 +2355,41 @@ fn render_block_node(
             let child_ctx = BlockCtx {
                 in_quote: callout.is_none(),
                 show_empty_placeholder: false,
+                hide_prefix_bytes: 0,
                 ..bctx
             };
+            let sel = writer.prose.selection();
+            let (sel_from, sel_to) = (sel.from(), sel.to());
             for i in 0..node.child_count() {
                 let c = node.child(i).clone();
                 let sz = c.node_size();
+                if i == 0
+                    && let Some((_, _, prefix_len)) = callout
+                {
+                    let first_start = cpos + 1;
+                    let prefix_end = first_start + prefix_len;
+                    let editing_marker =
+                        !writer.read_only && sel_from < prefix_end && sel_to >= first_start;
+                    if !editing_marker {
+                        if node.child_count() > 1 && prefix_len >= c.text_content().len() {
+                            cpos += sz;
+                            continue;
+                        }
+                        let mut first_ctx = child_ctx;
+                        first_ctx.hide_prefix_bytes = prefix_len;
+                        inner = inner.child(render_block_node(
+                            writer, &c, cpos, first_ctx, code_idx, task_idx, table_idx, cx,
+                        ));
+                        cpos += sz;
+                        continue;
+                    }
+                }
                 inner = inner.child(render_block_node(
                     writer, &c, cpos, child_ctx, code_idx, task_idx, table_idx, cx,
                 ));
                 cpos += sz;
             }
-            if let Some((label, color_hex)) = callout {
+            if let Some((label, color_hex, _)) = callout {
                 div()
                     .w_full()
                     .my(px(6.))
@@ -2396,13 +2610,212 @@ fn render_block_node(
         "codeBlock" => {
             let block_id = *code_idx;
             *code_idx += 1;
+            let raw_kind = node.attrs().get("raw").and_then(Value::as_str);
+            let text = node.text_content();
+            let sel = writer.prose.selection();
+            let editing_raw = writer.caret_placed
+                && !writer.read_only
+                && sel.from() >= node_pos
+                && sel.to() <= node_pos + node.node_size();
+            if raw_kind == Some("html") && !editing_raw {
+                return super::html_preview::render_html_block_preview(
+                    writer, &text, node_pos, dimmed, p, cx,
+                );
+            }
+            if raw_kind == Some("frontmatter") && !editing_raw {
+                let entries = parse_frontmatter_entries(&text);
+                let mut card = div()
+                    .id(("raw-block-preview", node_pos))
+                    .w_full()
+                    .my(px(8.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(9.))
+                    .bg(rgb(p.rail))
+                    .border_1()
+                    .border_color(Hsla {
+                        a: 0.55,
+                        ..rgb(p.edge).into()
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+                    .on_click(cx.listener(move |s, _, w, c| {
+                        if !s.read_only && s.prose.focus_block(node_pos) {
+                            s.caret_placed = true;
+                            s.changed(w, c);
+                            s.focus(w, c);
+                        }
+                    }))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(p.muted))
+                                    .child("文档属性"),
+                            )
+                            .when(!writer.read_only, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(Hsla {
+                                            a: 0.72,
+                                            ..rgb(p.muted).into()
+                                        })
+                                        .child("YAML"),
+                                )
+                            }),
+                    );
+                if entries.is_empty() {
+                    card = card.child(
+                        div()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(px(writer.code_size.clamp(12., 16.) * 0.90))
+                            .line_height(px(writer.code_size.clamp(12., 16.) * 1.48))
+                            .text_color(rgb(p.muted))
+                            .child(text),
+                    );
+                } else {
+                    for (key, values) in entries {
+                        let value_el: AnyElement = if values.len() > 1 {
+                            let mut pills = div().flex_1().min_w_0().flex().flex_wrap().gap(px(5.));
+                            for v in values {
+                                pills = pills.child(
+                                    div()
+                                        .px(px(7.))
+                                        .py(px(1.5))
+                                        .rounded(px(4.))
+                                        .bg(rgb(p.paper))
+                                        .border_1()
+                                        .border_color(Hsla {
+                                            a: 0.55,
+                                            ..rgb(p.edge).into()
+                                        })
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(p.ink))
+                                        .child(v),
+                                );
+                            }
+                            pills.into_any_element()
+                        } else {
+                            let single = values.into_iter().next().unwrap_or_default();
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.5))
+                                .text_color(rgb(p.ink))
+                                .child(single)
+                                .into_any_element()
+                        };
+                        card = card.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_start()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .w(px(96.))
+                                        .flex_shrink_0()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(p.muted))
+                                        .truncate()
+                                        .child(key),
+                                )
+                                .child(value_el),
+                        );
+                    }
+                }
+                return card.into_any_element();
+            }
+            if raw_kind == Some("math") && !editing_raw {
+                return super::math_preview::render_math_block_preview(
+                    writer, &text, node_pos, p, cx,
+                );
+            }
+            if raw_kind == Some("footnote") && !editing_raw {
+                let trimmed = text.trim();
+                let (label, body) = trimmed
+                    .split_once("]:")
+                    .map(|(l, b)| (format!("{l}]"), b.trim().to_owned()))
+                    .unwrap_or_else(|| ("脚注".into(), trimmed.to_owned()));
+                return div()
+                    .id(("footnote-preview", node_pos))
+                    .w_full()
+                    .my(px(4.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(7.))
+                    .bg(Hsla {
+                        a: 0.42,
+                        ..rgb(p.rail).into()
+                    })
+                    .border_l_2()
+                    .border_color(rgb(p.edge))
+                    .when(!writer.read_only, |d| {
+                        d.cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+                            .on_click(cx.listener(move |s, _, w, c| {
+                                if !s.read_only && s.prose.focus_block(node_pos) {
+                                    s.caret_placed = true;
+                                    s.changed(w, c);
+                                    s.focus(w, c);
+                                }
+                            }))
+                    })
+                    .flex()
+                    .items_start()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(rgb(p.paper))
+                            .border_1()
+                            .border_color(Hsla {
+                                a: 0.6,
+                                ..rgb(p.edge).into()
+                            })
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(p.accent))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(13.))
+                            .line_height(px(20.))
+                            .text_color(rgb(p.muted))
+                            .child(body),
+                    )
+                    .into_any_element();
+            }
             let lang = node
                 .attrs()
                 .get("language")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            let text = node.text_content();
+            if raw_kind.is_none()
+                && !editing_raw
+                && lang.eq_ignore_ascii_case("mermaid")
+                && let Some(preview) =
+                    super::mermaid_preview::render_mermaid_preview(writer, &text, node_pos, p, cx)
+            {
+                return preview;
+            }
             let line_count = text.split('\n').count().max(1);
             let runs_spec = collect_code_spans(writer, block_id, &lang, &text);
             let content_start = node_pos + 1;
@@ -2443,6 +2856,7 @@ fn render_block_node(
                 );
             }
 
+            let soft_wrap = raw_kind.is_some();
             div()
                 .w_full()
                 .my(px(10.))
@@ -2556,14 +2970,15 @@ fn render_block_node(
                         .py(px(12.))
                         .flex()
                         .items_start()
-                        .child(gutter)
+                        .when(!soft_wrap, |d| d.child(gutter))
                         .child(
                             div()
                                 .id(("code-scroll", block_id))
                                 .flex_1()
                                 .min_w_0()
-                                .overflow_x_scroll()
-                                .restrict_scroll_to_axis()
+                                .when(!soft_wrap, |d| {
+                                    d.overflow_x_scroll().restrict_scroll_to_axis()
+                                })
                                 .child(TextBlockElement {
                                     writer: cx.entity(),
                                     layout: writer.prose_layout.clone(),
@@ -2576,6 +2991,7 @@ fn render_block_node(
                                     line_height,
                                     base_weight: FontWeight::NORMAL,
                                     is_code: true,
+                                    soft_wrap,
                                     dimmed,
                                     align: TextAlign::Left,
                                     text_color: rgb(p.ink).into(),
@@ -2851,7 +3267,156 @@ fn resolve_local_image_path(
     None
 }
 
-fn render_image_card(
+/// Parse simple top-level YAML/TOML front matter `key: value` / list entries
+/// for the collapsed Document Properties card (leaving the original bytes intact).
+fn parse_frontmatter_entries(raw: &str) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed == "---" || trimmed == "+++" || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(item) = trimmed.strip_prefix("- ") {
+            let clean = item.trim().trim_matches('"').trim_matches('\'').to_owned();
+            if !clean.is_empty()
+                && let Some((_, vals)) = out.last_mut()
+            {
+                vals.push(clean);
+            }
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        if key.is_empty() || key.contains(char::is_whitespace) {
+            continue;
+        }
+        let val = v.trim();
+        let values = if val.is_empty() {
+            Vec::new()
+        } else if val.starts_with('[') && val.ends_with(']') {
+            val[1..val.len() - 1]
+                .split(',')
+                .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            vec![val.trim_matches('"').trim_matches('\'').to_owned()]
+        };
+        out.push((key.to_owned(), values));
+    }
+    out.retain(|(_, vals)| !vals.is_empty());
+    out
+}
+
+/// Compact horizontal inline image/badge renderer (e.g., GitHub shields.io
+/// badge rows inside `<p><a><img ...></a> ...</p>`), without full-width block
+/// wrappers or vertical captions underneath.
+pub(super) fn render_inline_badge_image(
+    writer: &Writer,
+    node: &Node,
+    id_seed: usize,
+    p: Palette,
+    cx: &mut Context<Writer>,
+) -> AnyElement {
+    let src = node
+        .attrs()
+        .get("src")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let alt = node
+        .attrs()
+        .get("alt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let is_http = crate::media::cache::is_allowed_remote_url(&src);
+    let mut ready_path: Option<std::path::PathBuf> = None;
+    let mut remote_state: Option<RemoteImageState> = None;
+
+    if is_http {
+        if writer.load_remote_images {
+            let state = writer.image_cache.state(&src);
+            if let RemoteImageState::Ready(ref path) = state {
+                ready_path = Some(path.clone());
+            } else if matches!(state, RemoteImageState::Idle)
+                && writer.image_cache.begin_fetch(&src, false)
+            {
+                let cache = writer.image_cache.clone();
+                let url_for_task = src.clone();
+                cx.spawn(async move |this, cx| {
+                    let _ = cx
+                        .background_executor()
+                        .spawn(async move { cache.fetch_blocking(&url_for_task) })
+                        .await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+            }
+            remote_state = Some(state);
+        }
+    } else {
+        ready_path = resolve_local_image_path(&src, writer.base_dir.as_deref());
+    }
+
+    if let Some(path) = ready_path {
+        let natural = cached_image_dimensions(writer, &path);
+        let (w, h) = match natural {
+            Some((nw, nh)) if nh > 0 => {
+                let (nw, nh) = (nw as f32, nh as f32);
+                let target_h = nh.clamp(16.0, 28.0);
+                let target_w = (nw * (target_h / nh)).round().max(16.0);
+                (Some(target_w), target_h)
+            }
+            _ => (None, 20.0),
+        };
+        let mut el = img(path)
+            .h(px(h))
+            .object_fit(ObjectFit::Contain)
+            .rounded(px(3.));
+        if let Some(w) = w {
+            el = el.w(px(w));
+        }
+        return div()
+            .id(("inline-badge", id_seed))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .child(el)
+            .into_any_element();
+    }
+
+    // Compact inline fallback pill (never a 720px-wide error box!)
+    let label = if !alt.is_empty() {
+        alt
+    } else {
+        "image".to_owned()
+    };
+    let is_failed = matches!(remote_state, Some(RemoteImageState::Failed(_)));
+    div()
+        .id(("inline-badge-fallback", id_seed))
+        .flex_shrink_0()
+        .h(px(22.))
+        .px(px(8.))
+        .rounded(px(4.))
+        .bg(rgb(p.rail))
+        .border_1()
+        .border_color(Hsla {
+            a: 0.55,
+            ..rgb(if is_failed { p.danger() } else { p.edge }).into()
+        })
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .text_size(px(11.))
+        .text_color(rgb(if is_failed { p.danger() } else { p.muted }))
+        .child(label)
+        .into_any_element()
+}
+
+pub(super) fn render_image_card(
     writer: &Writer,
     node: &Node,
     node_pos: usize,
@@ -3313,45 +3878,78 @@ fn render_image_card(
             .into_any_element()
     } else {
         let caption = if alt.is_empty() { src.clone() } else { alt };
-        card.py(px(24.))
-            .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+        let is_selected =
+            !writer.read_only && delete_pos.is_some() && writer.selected_image == delete_pos;
+        div()
+            .w_full()
+            .my(px(6.))
+            .px(px(12.))
+            .py(px(8.))
+            .rounded(px(7.))
+            .bg(rgb(p.rail))
+            .border_1()
+            .border_color(if is_selected {
+                rgb(p.accent).into()
+            } else {
+                Hsla {
+                    a: 0.50,
+                    ..rgb(p.edge).into()
+                }
+            })
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
             .child(
                 div()
-                    .text_color(rgb(p.muted))
-                    .child(icon("image").with_size(px(20.))),
-            )
-            .child(
-                div()
-                    .max_w(px(480.))
-                    .text_ellipsis()
-                    .text_size(px(12.5))
-                    .text_color(rgb(p.ink))
-                    .child(caption),
-            )
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(rgb(p.muted))
-                    .child(if is_other_remote {
-                        "暂不支持该协议的图片地址，请使用本地路径或 HTTPS 链接"
-                    } else {
-                        "本地图片路径未找到 · 切到源码视图可检查路径"
-                    }),
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(rgb(p.muted))
+                            .child(icon("image").with_size(px(15.))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(rgb(p.ink))
+                            .truncate()
+                            .child(caption),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(p.muted))
+                            .truncate()
+                            .child(if is_other_remote {
+                                "暂不支持该协议"
+                            } else {
+                                "本地图片未找到"
+                            }),
+                    ),
             )
             .when_some(
                 (!writer.read_only).then_some(delete_pos).flatten(),
                 |d, dpos| {
                     d.child(
-                        UiButton::new(("img-missing-del", node_pos), "移除此图片块", p)
-                            .tone(ButtonTone::Ghost)
-                            .scale(ButtonScale::Sm)
-                            .icon("trash")
-                            .on_click(cx.listener(move |s, _, w, c| {
-                                if !s.read_only && s.prose.delete_block_at(dpos) {
-                                    s.after_prose_edit(w, c);
-                                }
-                                s.focus(w, c);
-                            })),
+                        div()
+                            .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+                            .child(
+                                UiButton::new(("img-missing-del", node_pos), "移除", p)
+                                    .tone(ButtonTone::Ghost)
+                                    .scale(ButtonScale::Sm)
+                                    .icon("trash")
+                                    .on_click(cx.listener(move |s, _, w, c| {
+                                        if !s.read_only && s.prose.delete_block_at(dpos) {
+                                            s.after_prose_edit(w, c);
+                                        }
+                                        s.focus(w, c);
+                                    })),
+                            ),
                     )
                 },
             )
