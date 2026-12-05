@@ -1,0 +1,87 @@
+# Mirror MarkVerse repository and GitHub Releases to CNB.cool (China mirror)
+name: Mirror to CNB
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - '**'
+  delete:
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional release tag to synchronize (leave empty to mirror code/tags only), e.g. v0.1.0'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-to-cnb
+  cancel-in-progress: false
+
+env:
+  CNB_REPO_URL: https://cnb.cool/xddcode/markverse.git
+
+jobs:
+  mirror:
+    name: Mirror code and tags to CNB.cool
+    if: github.event_name != 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Push main branch and tags to CNB mirror
+        env:
+          CNB_USERNAME: ${{ secrets.CNB_USERNAME }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CNB_USERNAME}" ] || [ -z "${CNB_TOKEN}" ]; then
+            echo "::error::Missing CNB_USERNAME or CNB_TOKEN repository secrets."
+            exit 1
+          fi
+          git fetch origin main --tags --prune
+          CNB_AUTH_URL="https://${CNB_USERNAME}:${CNB_TOKEN}@cnb.cool/xddcode/markverse.git"
+          git push --force "$CNB_AUTH_URL" refs/remotes/origin/main:refs/heads/main
+          git push --force --prune "$CNB_AUTH_URL" "refs/tags/*:refs/tags/*"
+
+  sync-release:
+    name: Synchronize Release to CNB.cool
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Synchronize release notes and assets
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          CNB_USERNAME: ${{ secrets.CNB_USERNAME }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          GITHUB_USERNAME: x-access-token
+          GITHUB_TOKEN: ${{ github.token }}
+          MPGRM_SHA256: a21b53f64473263c99c37963fc17568ae21b2456a82f4b7e8e2b6afbc64809d8
+        run: |
+          set -euo pipefail
+          if [ -z "${CNB_USERNAME}" ] || [ -z "${CNB_TOKEN}" ]; then
+            echo "::error::Missing CNB_USERNAME or CNB_TOKEN repository secrets."
+            exit 1
+          fi
+          wget -q https://cnb.cool/znb/mpgrm/-/releases/download/v0.1.0/mpgrm_linux_amd64.tar.gz \
+            -O "$RUNNER_TEMP/mpgrm_linux_amd64.tar.gz"
+          echo "$MPGRM_SHA256  $RUNNER_TEMP/mpgrm_linux_amd64.tar.gz" | sha256sum -c -
+          tar -xf "$RUNNER_TEMP/mpgrm_linux_amd64.tar.gz" -C "$RUNNER_TEMP"
+          chmod +x "$RUNNER_TEMP/mpgrm"
+          "$RUNNER_TEMP/mpgrm" releases sync \
+            --repo "https://github.com/${GITHUB_REPOSITORY}.git" \
+            --target-repo "${CNB_REPO_URL}" \
+            --tags "$RELEASE_TAG"
