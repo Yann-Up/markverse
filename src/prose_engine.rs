@@ -316,12 +316,18 @@ impl ProseEngine {
             && let Ok(parsed) = self.markdown.parse(self.state.schema(), &normalized)
             && parsed.child_count() > 0
         {
-            // Case 1: Empty document — replace whole doc content directly for 100% lossless paste
-            if self.is_empty() {
-                let end = self.state.doc().content().size();
+            let doc_size = self.state.doc().content().size();
+            let all_selected =
+                self.state.selection().from() == 0 && self.state.selection().to() >= doc_size;
+
+            // Case 1: Empty document or full-document selection (Ctrl+A) — replace whole doc cleanly
+            if self.is_empty() || all_selected {
                 let mut tr = self.state.tr();
                 tr.set_origin(TransactionOrigin::Paste);
-                if tr.replace_with(0, end, parsed.content().clone()).is_ok() {
+                if tr
+                    .replace_with(0, doc_size, parsed.content().clone())
+                    .is_ok()
+                {
                     let doc_end = tr.doc().content().size();
                     if let Ok(r) = tr
                         .doc()
@@ -332,6 +338,20 @@ impl ProseEngine {
                     if self.apply(tr) {
                         return true;
                     }
+                }
+            }
+
+            // Case 1b: Single standalone image block — insert cleanly via `insert_image`
+            if parsed.child_count() == 1 && Self::is_standalone_image_block(parsed.child(0)) {
+                let img = if parsed.child(0).ty().name() == "image" {
+                    parsed.child(0)
+                } else {
+                    parsed.child(0).child(0)
+                };
+                let src = img.attrs().get("src").and_then(Value::as_str).unwrap_or("");
+                let alt = img.attrs().get("alt").and_then(Value::as_str).unwrap_or("");
+                if !src.is_empty() && self.insert_image(src, alt) {
+                    return true;
                 }
             }
 
@@ -570,9 +590,12 @@ impl ProseEngine {
     }
 
     /// Backspace handler matching NSH's `RichEditor` controller:
-    /// 1. Run ProseMirror plugins & base keymap (selection delete, join_backward,
+    /// 1. Delete an immediately preceding standalone image block (or inline image atom)
+    ///    so pressing Backspace on the line right below an image removes it cleanly instead
+    ///    of skipping over it.
+    /// 2. Run ProseMirror plugins & base keymap (selection delete, join_backward,
     ///    exit empty heading/list/blockquote/codeBlock, clear table cell selection).
-    /// 2. If unhandled inside a textblock (`parent_offset > 0`), delete one full
+    /// 3. If unhandled inside a textblock (`parent_offset > 0`), delete one full
     ///    Unicode grapheme cluster backward (ProseMirror leaves intra-textblock
     ///    character deletion to the host view).
     pub fn delete_backward(&mut self) -> bool {
@@ -580,6 +603,9 @@ impl ProseEngine {
         if !self.last_op_was_delete {
             self.close_history();
             self.last_op_was_delete = true;
+        }
+        if self.state.selection().empty() && self.try_delete_adjacent_image(false) {
+            return true;
         }
         if self.handle_key("Backspace") {
             return true;
@@ -617,14 +643,18 @@ impl ProseEngine {
     }
 
     /// Forward Delete handler matching NSH's `RichEditor` controller:
-    /// 1. Run ProseMirror plugins & base keymap (selection delete, join_forward, etc.).
-    /// 2. If unhandled inside a textblock (`head < block_end`), delete one full
+    /// 1. Delete an immediately following standalone image block (or inline image atom).
+    /// 2. Run ProseMirror plugins & base keymap (selection delete, join_forward, etc.).
+    /// 3. If unhandled inside a textblock (`head < block_end`), delete one full
     ///    Unicode grapheme cluster forward.
     pub fn delete_forward(&mut self) -> bool {
         self.cancel_preedit();
         if !self.last_op_was_delete {
             self.close_history();
             self.last_op_was_delete = true;
+        }
+        if self.state.selection().empty() && self.try_delete_adjacent_image(true) {
+            return true;
         }
         if self.handle_key("Delete") {
             return true;
@@ -655,6 +685,150 @@ impl ProseEngine {
             return false;
         }
         self.apply(tr)
+    }
+
+    fn is_standalone_image_block(node: &Node) -> bool {
+        node.ty().name() == "image"
+            || (node.ty().name() == "paragraph"
+                && node.child_count() == 1
+                && node.child(0).ty().name() == "image")
+    }
+
+    /// If the collapsed caret sits directly after (`forward == false`) or directly before
+    /// (`forward == true`) a standalone image block, return that block's position so the
+    /// UI can select it on the first Backspace/Delete press before deleting on the second.
+    pub fn adjacent_image_block(&self, forward: bool) -> Option<usize> {
+        let sel = self.state.selection();
+        if !sel.empty() {
+            return None;
+        }
+        let head = sel.head();
+        let rpos = self.state.doc().resolve(head).ok()?;
+
+        // Inside a standalone image paragraph directly beside the image atom
+        if rpos.depth >= 1 && Self::is_standalone_image_block(rpos.parent()) {
+            let beside = if forward {
+                rpos.node_after()
+            } else {
+                rpos.node_before()
+            };
+            if beside.is_some_and(|n| n.ty().name() == "image") {
+                return Some(rpos.before(rpos.depth));
+            }
+        }
+
+        if rpos.depth < 1 || !rpos.parent().inline_content() {
+            return None;
+        }
+        let parent_depth = rpos.depth - 1;
+        let container = rpos.node(parent_depth);
+        let child_index = rpos.index(parent_depth);
+
+        if !forward && head == rpos.start(rpos.depth) && child_index > 0 {
+            let prev = container.child(child_index - 1);
+            if Self::is_standalone_image_block(prev) {
+                return Some(rpos.before(rpos.depth).saturating_sub(prev.node_size()));
+            }
+        } else if forward
+            && head == rpos.end(rpos.depth)
+            && child_index + 1 < container.child_count()
+        {
+            let next = container.child(child_index + 1);
+            if Self::is_standalone_image_block(next) {
+                return Some(rpos.after(rpos.depth));
+            }
+        }
+        None
+    }
+
+    /// Delete an adjacent inline image atom or standalone image block before (`forward == false`)
+    /// or after (`forward == true`) the collapsed caret in one undoable transaction.
+    fn try_delete_adjacent_image(&mut self, forward: bool) -> bool {
+        let head = self.state.selection().head();
+        let Ok(rpos) = self.state.doc().resolve(head) else {
+            return false;
+        };
+
+        // Case 1: Inline image atom directly beside the caret inside the same textblock
+        if forward {
+            if let Some(after_node) = rpos.node_after()
+                && after_node.ty().name() == "image"
+            {
+                if rpos.depth >= 1 && Self::is_standalone_image_block(rpos.parent()) {
+                    return self.delete_block_at(rpos.before(rpos.depth));
+                }
+                let mut tr = self.state.tr();
+                tr.set_origin(TransactionOrigin::Input);
+                if tr.delete(head, head + after_node.node_size()).is_ok() {
+                    return self.apply(tr);
+                }
+            }
+        } else if let Some(before_node) = rpos.node_before()
+            && before_node.ty().name() == "image"
+        {
+            if rpos.depth >= 1 && Self::is_standalone_image_block(rpos.parent()) {
+                return self.delete_block_at(rpos.before(rpos.depth));
+            }
+            let mut tr = self.state.tr();
+            tr.set_origin(TransactionOrigin::Input);
+            if tr.delete(head - before_node.node_size(), head).is_ok() {
+                return self.apply(tr);
+            }
+        }
+
+        // Case 2: Caret at the very start/end of a textblock adjacent to a standalone image block
+        if rpos.depth < 1 || !rpos.parent().inline_content() {
+            return false;
+        }
+        let parent_depth = rpos.depth - 1;
+        let container = rpos.node(parent_depth);
+        let child_index = rpos.index(parent_depth);
+
+        if !forward && head == rpos.start(rpos.depth) && child_index > 0 {
+            let prev = container.child(child_index - 1);
+            if Self::is_standalone_image_block(prev) {
+                let block_end = rpos.before(rpos.depth);
+                let block_start = block_end.saturating_sub(prev.node_size());
+                let mut tr = self.state.tr();
+                tr.set_origin(TransactionOrigin::Input);
+                if tr.delete(block_start, block_end).is_ok() {
+                    let target = (block_start + 1).min(tr.doc().content().size());
+                    if let Ok(r) = tr.doc().resolve(target) {
+                        tr.set_selection(Selection::near(&r, 1));
+                    }
+                    return self.apply(tr);
+                }
+            }
+        } else if forward
+            && head == rpos.end(rpos.depth)
+            && child_index + 1 < container.child_count()
+        {
+            let next = container.child(child_index + 1);
+            if Self::is_standalone_image_block(next) {
+                let block_start = rpos.after(rpos.depth);
+                let block_end = block_start + next.node_size();
+                let mut tr = self.state.tr();
+                tr.set_origin(TransactionOrigin::Input);
+                if tr.delete(block_start, block_end).is_ok() {
+                    return self.apply(tr);
+                }
+            }
+        }
+
+        false
+    }
+
+    /// Serialize the standalone block at `node_pos` to Markdown (for copying a selected image block).
+    pub fn block_markdown_at(&self, node_pos: usize) -> Option<String> {
+        let node = self.state.doc().node_at(node_pos)?;
+        let temp = self
+            .state
+            .schema()
+            .top_node_type()
+            .create_checked(None, Fragment::from(node), vec![])
+            .ok()?;
+        let md = self.markdown.serialize(&temp).ok()?;
+        Some(md.trim().to_owned())
     }
 
     /// Leave an exitable inline mark (`code`, `bold`, `italic`, `strike`, `highlight`, `link`)
@@ -981,37 +1155,12 @@ impl ProseEngine {
             return self.set_text_selection(block_start, block_start);
         }
         let byte_idx = u16_offset_to_byte(&text, rpos.parent_offset).min(text.len());
-        let probe = if byte_idx == text.len() {
-            text.char_indices().next_back().map_or(0, |(i, _)| i)
-        } else {
-            byte_idx
-        };
-        let Some((at, ch)) = text
-            .char_indices()
-            .find(|(i, c)| *i <= probe && probe < i + c.len_utf8())
-        else {
+        let Some(range) = crate::editing::word_range_at(&text, byte_idx) else {
             return false;
         };
-        let cls = crate::editing::char_class(ch);
-        let mut start = at;
-        while start > 0 {
-            let (prev, c) = text[..start].char_indices().next_back().unwrap();
-            if crate::editing::char_class(c) != cls {
-                break;
-            }
-            start = prev;
-        }
-        let mut end = at + ch.len_utf8();
-        while end < text.len() {
-            let c = text[end..].chars().next().unwrap();
-            if crate::editing::char_class(c) != cls {
-                break;
-            }
-            end += c.len_utf8();
-        }
         self.set_text_selection(
-            block_start + utf16_len(&text[..start]),
-            block_start + utf16_len(&text[..end]),
+            block_start + utf16_len(&text[..range.start]),
+            block_start + utf16_len(&text[..range.end]),
         )
     }
 
@@ -1108,6 +1257,40 @@ impl ProseEngine {
         Some((start, end, rpos.parent().text_content()))
     }
 
+    /// Update an `image` node's alignment (`None` / `"left"` | `"center"` | `"right"`) in one undo step.
+    pub fn set_image_align(&mut self, img_pos: usize, align: Option<&str>) -> bool {
+        let Some(node) = self.state.doc().node_at(img_pos) else {
+            return false;
+        };
+        if node.ty().name() != "image" {
+            return false;
+        }
+        let val = match align {
+            Some("center") => Value::String("center".into()),
+            Some("right") => Value::String("right".into()),
+            _ => Value::Null,
+        };
+        self.close_history();
+        let mut tr = self.state.tr();
+        let _ = tr.set_node_attribute(img_pos, "align", val);
+        self.apply(tr)
+    }
+
+    /// Update an `image` node's display width in DIP (`None` = natural/auto fit) in one undo step.
+    pub fn set_image_width(&mut self, img_pos: usize, width: Option<u32>) -> bool {
+        let Some(node) = self.state.doc().node_at(img_pos) else {
+            return false;
+        };
+        if node.ty().name() != "image" {
+            return false;
+        }
+        let val = width.map_or(Value::Null, |w| Value::from(u64::from(w.clamp(80, 1200))));
+        self.close_history();
+        let mut tr = self.state.tr();
+        let _ = tr.set_node_attribute(img_pos, "width", val);
+        self.apply(tr)
+    }
+
     /// Update a `codeBlock`'s language attribute at ProseMirror node position `node_pos`.
     pub fn set_code_language(&mut self, node_pos: usize, language: &str) -> bool {
         let Some(node) = self.state.doc().node_at(node_pos) else {
@@ -1169,6 +1352,7 @@ impl ProseEngine {
         let Some(node) = self.state.doc().node_at(node_pos) else {
             return false;
         };
+        self.close_history();
         let end = node_pos + node.node_size();
         let mut tr = self.state.tr();
         let _ = tr.delete(node_pos, end);
@@ -1464,19 +1648,65 @@ impl ProseEngine {
         preview_label_for_node(doc.child(child_index), None)
     }
 
-    /// Insert a Markdown image node at the current selection.
+    /// Insert a standalone Markdown image block at the current selection (in one
+    /// undoable transaction) and place the caret ready to continue writing below it.
     pub fn insert_image(&mut self, src: &str, alt: &str) -> bool {
-        let Some(img_ty) = self.state.schema().node_type("image") else {
+        let schema = self.state.schema();
+        let Some(img_ty) = schema.node_type("image") else {
+            return false;
+        };
+        let Some(para_ty) = schema.node_type("paragraph") else {
             return false;
         };
         let mut attrs = Attrs::new();
         attrs.insert("src".into(), Value::String(src.to_owned()));
         attrs.insert("alt".into(), Value::String(alt.to_owned()));
-        let Ok(node) = img_ty.create(Some(attrs), Fragment::empty(), vec![]) else {
+        let Ok(img_node) = img_ty.create(Some(attrs), Fragment::empty(), vec![]) else {
             return false;
         };
+        let Ok(img_para) = para_ty.create(None, Fragment::from(img_node), vec![]) else {
+            return false;
+        };
+        let Some(trailing_para) = para_ty.create_and_fill(None, Fragment::empty(), vec![]) else {
+            return false;
+        };
+
+        let sel = self.state.selection();
+        let head = sel.head();
+        let Ok(rpos) = self.state.doc().resolve(head) else {
+            return false;
+        };
+
+        self.close_history();
         let mut tr = self.state.tr();
-        tr.replace_selection_with(node, true);
+        tr.set_origin(TransactionOrigin::Paste);
+        if rpos.depth >= 1
+            && rpos.parent().ty().name() == "paragraph"
+            && rpos.parent().content().size() == 0
+        {
+            let before = rpos.before(rpos.depth);
+            let after = rpos.after(rpos.depth);
+            let frag = Fragment::from(vec![img_para.clone(), trailing_para]);
+            if tr.replace_with(before, after, frag).is_err() {
+                return false;
+            }
+            let caret = (before + img_para.node_size() + 1).min(tr.doc().content().size());
+            if let Ok(r) = tr.doc().resolve(caret) {
+                tr.set_selection(Selection::near(&r, 1));
+            }
+        } else if rpos.depth >= 1 {
+            let insert_at = rpos.after(1);
+            let frag = Fragment::from(vec![img_para.clone(), trailing_para]);
+            if tr.insert(insert_at, frag).is_err() {
+                return false;
+            }
+            let caret = (insert_at + img_para.node_size() + 1).min(tr.doc().content().size());
+            if let Ok(r) = tr.doc().resolve(caret) {
+                tr.set_selection(Selection::near(&r, 1));
+            }
+        } else {
+            tr.replace_selection_with(img_para, true);
+        }
         self.apply(tr)
     }
 
@@ -2015,6 +2245,147 @@ mod tests {
             drag_doc.to_markdown().contains("- 列表乙✓\n- 列表甲"),
             "dragged list item caret should land at end: {:?}",
             drag_doc.to_markdown()
+        );
+    }
+
+    #[test]
+    fn insert_image_creates_standalone_block_and_undoes_cleanly() {
+        // 1. Inserting into an empty document places the image block + writable paragraph below
+        let mut empty = ProseEngine::from_markdown("");
+        assert!(empty.insert_image("./assets/demo.png", "封面图"));
+        assert!(empty.insert_text("图片说明"));
+        let md = empty.to_markdown();
+        assert!(
+            md.contains("![封面图](./assets/demo.png)") && md.contains("图片说明"),
+            "md={md:?}"
+        );
+
+        // 2. Inserting from a non-empty paragraph creates a standalone image block below & undoes in one step
+        let mut doc = ProseEngine::from_markdown("第一段文字\n");
+        let end = doc.textblock_end(1);
+        doc.set_text_selection(end, end);
+        assert!(doc.insert_image("https://img.example.com/a.webp", "架构图"));
+        let after = doc.to_markdown();
+        assert!(
+            after.contains("第一段文字")
+                && after.contains("![架构图](https://img.example.com/a.webp)"),
+            "after={after:?}"
+        );
+        assert!(doc.undo());
+        assert_eq!(doc.to_markdown().trim(), "第一段文字");
+
+        // 3. Two-step protective deletion: caret below image detects adjacent image block
+        //    (1st Backspace selects it in Writer; 2nd Backspace deletes it via delete_block_at)
+        assert!(doc.insert_image("./assets/pic.png", "示例"));
+        assert!(doc.to_markdown().contains("![示例](./assets/pic.png)"));
+        let img_block = doc.adjacent_image_block(false);
+        assert!(
+            img_block.is_some(),
+            "caret below image should detect image block"
+        );
+        assert!(doc.delete_block_at(img_block.unwrap()));
+        assert!(
+            !doc.to_markdown().contains("pic.png"),
+            "deleting selected image block should remove it: {:?}",
+            doc.to_markdown()
+        );
+        assert!(doc.undo());
+        assert!(doc.to_markdown().contains("![示例](./assets/pic.png)"));
+
+        // 4. Caret at end of paragraph above image detects adjacent image block for Delete too
+        let p1_end = doc.textblock_end(1);
+        doc.set_text_selection(p1_end, p1_end);
+        let next_img = doc.adjacent_image_block(true);
+        assert!(
+            next_img.is_some(),
+            "caret above image should detect image block"
+        );
+        assert!(doc.delete_forward());
+        assert!(
+            !doc.to_markdown().contains("pic.png"),
+            "delete before image should delete it: {:?}",
+            doc.to_markdown()
+        );
+
+        // 5. Select All (Ctrl+A) + Copy (Ctrl+C) + Paste (Ctrl+V) preserves images cleanly
+        let mut img_doc = ProseEngine::from_markdown("# 封面\n");
+        assert!(img_doc.insert_image("C:/Users/demo/images/test.png", "示例图"));
+        assert!(img_doc.select_all());
+        let copied = img_doc.selected_markdown();
+        assert!(
+            copied.contains("![示例图](C:/Users/demo/images/test.png)"),
+            "Ctrl+A copy must include image markdown: {copied:?}"
+        );
+        // Paste into an empty document
+        let mut target_empty = ProseEngine::from_markdown("");
+        assert!(target_empty.paste_text(&copied));
+        assert!(
+            target_empty
+                .to_markdown()
+                .contains("![示例图](C:/Users/demo/images/test.png)"),
+            "paste into empty doc lost image: {:?}",
+            target_empty.to_markdown()
+        );
+        // Paste over an AllSelection in a non-empty document
+        let mut target_all = ProseEngine::from_markdown("旧内容\n");
+        assert!(target_all.select_all());
+        assert!(target_all.paste_text(&copied));
+        assert!(
+            target_all
+                .to_markdown()
+                .contains("![示例图](C:/Users/demo/images/test.png)"),
+            "paste over Ctrl+A lost image: {:?}",
+            target_all.to_markdown()
+        );
+        // Copy & paste a document containing ONLY an image
+        let mut solo = ProseEngine::from_markdown("");
+        assert!(solo.insert_image("./assets/only.png", ""));
+        assert!(solo.select_all());
+        let solo_md = solo.selected_markdown();
+        assert!(
+            solo_md.contains("![](./assets/only.png)"),
+            "solo image Ctrl+A copy failed: {solo_md:?}"
+        );
+        let mut solo_dest = ProseEngine::from_markdown("段落文字\n");
+        let end = solo_dest.textblock_end(1);
+        solo_dest.set_text_selection(end, end);
+        assert!(solo_dest.paste_text(&solo_md));
+        assert!(
+            solo_dest.to_markdown().contains("![](./assets/only.png)"),
+            "pasting solo image markdown into text doc failed: {:?}",
+            solo_dest.to_markdown()
+        );
+
+        // 6. Image alignment & width round-trip cleanly through GFM HTML and revert to pure Markdown
+        let mut aligned = ProseEngine::from_markdown("");
+        assert!(aligned.insert_image("./assets/fig.png", "结构图"));
+        assert!(aligned.set_image_align(1, Some("center")));
+        assert!(aligned.set_image_width(1, Some(480)));
+        let md_html = aligned.to_markdown();
+        assert!(
+            md_html.contains("<p align=\"center\"><img src=\"./assets/fig.png\" alt=\"结构图\" width=\"480\" /></p>"),
+            "aligned/resized image markdown={md_html:?}"
+        );
+        let reparsed = ProseEngine::from_markdown(&md_html);
+        let img_node = reparsed.doc().child(0).child(0);
+        assert_eq!(img_node.ty().name(), "image");
+        assert_eq!(
+            img_node.attrs().get("align").and_then(Value::as_str),
+            Some("center")
+        );
+        assert_eq!(
+            img_node.attrs().get("width").and_then(Value::as_u64),
+            Some(480)
+        );
+        // Resetting back to default left + auto width returns to pure Markdown `![...](...)`
+        assert!(aligned.set_image_align(1, None));
+        assert!(aligned.set_image_width(1, None));
+        assert!(
+            aligned
+                .to_markdown()
+                .contains("![结构图](./assets/fig.png)"),
+            "default align/width should stay pure markdown: {:?}",
+            aligned.to_markdown()
         );
     }
 }

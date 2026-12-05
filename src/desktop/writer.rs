@@ -192,6 +192,14 @@ pub enum Changed {
     Code(usize),
     Link,
     ContextMenu(Point<Pixels>),
+    PasteImage(crate::media::ImagePayload),
+    PasteImageFiles(Vec<std::path::PathBuf>),
+    PickImage,
+    Lightbox {
+        path: std::path::PathBuf,
+        caption: String,
+        url: String,
+    },
 }
 impl EventEmitter<Changed> for Writer {}
 
@@ -222,11 +230,16 @@ pub struct Writer {
     pub paragraph_focus: bool,
     pub typewriter: bool,
     pub base_dir: Option<std::path::PathBuf>,
+    pub image_cache: crate::media::RemoteImageCache,
+    pub load_remote_images: bool,
     focus: FocusHandle,
     pub(super) scroll: ScrollHandle,
     layout: Vec<Row>,
     pub(super) prose_layout: Rc<RefCell<super::prose_view::ProseLayout>>,
     pub(super) hovered_block: Option<usize>,
+    pub(super) selected_image: Option<usize>,
+    pub(super) image_dims:
+        RefCell<std::collections::HashMap<std::path::PathBuf, Option<(u32, u32)>>>,
     pub(super) block_drag: Option<super::prose_view::BlockDrag>,
     pub(super) prose_overlay_dirty: bool,
     bounds: Bounds<Pixels>,
@@ -273,7 +286,7 @@ pub struct BlockEntry {
     pub suffix: &'static str,
 }
 
-pub const BLOCKS: [BlockEntry; 11] = [
+pub const BLOCKS: [BlockEntry; 12] = [
     BlockEntry {
         group: "基础块",
         icon: "paragraph",
@@ -400,11 +413,21 @@ pub const BLOCKS: [BlockEntry; 11] = [
         prefix: "| 列 1 | 列 2 |\n| --- | --- |\n| ",
         suffix: " |  |",
     },
+    BlockEntry {
+        group: "插入",
+        icon: "image",
+        title: "图片",
+        description: "从本地选择图片并按配置存储或上传 S3",
+        keywords: "图片 图像 image img photo picture",
+        hint: "![ ]",
+        prefix: "![图片](",
+        suffix: ")",
+    },
 ];
 
 /// Display order for the grouped `/` Slash Menu (Style -> Lists -> Insert),
 /// matching Notion & NSH Block editor while preserving `BLOCKS` indices.
-const SLASH_ORDER: [usize; 11] = [0, 1, 2, 3, 6, 4, 5, 8, 7, 10, 9];
+const SLASH_ORDER: [usize; 12] = [0, 1, 2, 3, 6, 4, 5, 8, 11, 7, 10, 9];
 
 /// Table operations, offered by the format menu while the caret is in a
 /// table. Indices passed to `block` start at `BLOCKS.len()`.
@@ -461,11 +484,15 @@ impl Writer {
             paragraph_focus: false,
             typewriter: false,
             base_dir: None,
+            image_cache: crate::media::RemoteImageCache::new(true),
+            load_remote_images: true,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             layout: vec![],
             prose_layout: Rc::new(RefCell::new(super::prose_view::ProseLayout::default())),
             hovered_block: None,
+            selected_image: None,
+            image_dims: RefCell::new(std::collections::HashMap::new()),
             block_drag: None,
             prose_overlay_dirty: false,
             bounds: Bounds::default(),
@@ -506,6 +533,7 @@ impl Writer {
             self.editor.cancel_composition();
             let len = self.editor.document.source().len();
             let _ = self.editor.document.replace(0..len, &md);
+            self.editor.reproject();
         }
     }
     pub(super) fn after_prose_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -526,6 +554,25 @@ impl Writer {
             self.after_prose_edit(window, cx);
         }
         self.focus(window, cx);
+    }
+    pub(super) fn request_remote_image(
+        &mut self,
+        url: String,
+        force_retry: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.image_cache.begin_fetch(&url, force_retry) {
+            return;
+        }
+        let cache = self.image_cache.clone();
+        let worker = cx
+            .background_executor()
+            .spawn(async move { cache.fetch_blocking(&url) });
+        cx.spawn(async move |this, cx| {
+            let _ = worker.await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         window.focus(&self.focus, cx);
@@ -658,6 +705,7 @@ impl Writer {
         if !was_source && source {
             self.prose.cancel_preedit();
             self.sync_prose_to_editor();
+            self.editor.reproject();
         }
         self.editor.set_source_mode(source);
         self.read_only = read_only;
@@ -667,6 +715,7 @@ impl Writer {
         self.slash = None;
         self.block_drag = None;
         self.hovered_block = None;
+        self.selected_image = None;
         self.prose_overlay_dirty = true;
         self.changed(window, cx);
         self.focus(window, cx);
@@ -736,6 +785,12 @@ impl Writer {
                         "insertTable",
                         serde_json::json!({ "rows": 3, "cols": 3, "withHeaderRow": true }),
                     ),
+                    11 => {
+                        self.slash = None;
+                        self.after_prose_edit(window, cx);
+                        cx.emit(Changed::PickImage);
+                        return;
+                    }
                     op if op >= BLOCKS.len() => {
                         let cmd = match op - BLOCKS.len() {
                             0 => Some("addRowAfter"),
@@ -757,6 +812,11 @@ impl Writer {
                     self.changed(window, cx);
                 }
             } else {
+                if index == 11 {
+                    self.slash = None;
+                    cx.emit(Changed::PickImage);
+                    return;
+                }
                 if index < BLOCKS.len() {
                     let block = &BLOCKS[index];
                     self.editor.block(block.prefix, block.suffix);
@@ -927,6 +987,7 @@ impl Writer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.selected_image = None;
         if self.is_prose_mode() {
             self.prose.move_horizontal(forward, extend);
             self.slash = None;
@@ -945,6 +1006,7 @@ impl Writer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.selected_image = None;
         if let Some(selected) = self.slash {
             let choices = self.choices();
             let count = choices.len();
@@ -1102,11 +1164,12 @@ impl Writer {
     }
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.scroll_anim = None;
+        self.selected_image = None;
         if self.uses_prose_canvas() {
             self.prose.cancel_preedit();
             self.slash = None;
             self.focus(window, cx);
-            self.dragging = true;
+            self.dragging = event.click_count == 1;
             let hit = self.prose_layout.borrow().pos_at(event.position);
             if let Some(pos) = hit {
                 if event.click_count == 2 {
@@ -1138,7 +1201,7 @@ impl Writer {
         self.editor.cancel_composition();
         self.slash = None;
         self.focus(window, cx);
-        self.dragging = true;
+        self.dragging = event.click_count == 1;
         let selection = self.editor.selection();
         let mut next = Selection {
             anchor: if event.modifiers.shift {
@@ -1150,32 +1213,10 @@ impl Writer {
         };
         if event.click_count == 2 {
             let text = self.editor.text();
-            // Select the whole run of the character's class: a run of Chinese
-            // as one word, not a single character.
-            if let Some((at, ch)) = text
-                .char_indices()
-                .find(|(i, ch)| *i <= index && index < i + ch.len_utf8())
-            {
-                let class = crate::editing::char_class(ch);
-                let mut start = at;
-                while start > 0 {
-                    let (previous, ch) = text[..start].char_indices().next_back().unwrap();
-                    if crate::editing::char_class(ch) != class {
-                        break;
-                    }
-                    start = previous;
-                }
-                let mut end = at + ch.len_utf8();
-                while end < text.len() {
-                    let ch = text[end..].chars().next().unwrap();
-                    if crate::editing::char_class(ch) != class {
-                        break;
-                    }
-                    end += ch.len_utf8();
-                }
+            if let Some(range) = crate::editing::word_range_at(&text, index) {
                 next = Selection {
-                    anchor: start,
-                    head: end,
+                    anchor: range.start,
+                    head: range.end,
                 };
             }
         } else if event.click_count >= 3 {
@@ -1270,6 +1311,18 @@ impl Writer {
     }
     fn copy(&mut self, cut: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.uses_prose_canvas() {
+            if let Some(img_pos) = self.selected_image {
+                if let Some(md) = self.prose.block_markdown_at(img_pos) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(md));
+                    if cut && !self.read_only {
+                        self.selected_image = None;
+                        if self.prose.delete_block_at(img_pos) {
+                            self.after_prose_edit(window, cx);
+                        }
+                    }
+                }
+                return;
+            }
             self.prose.cancel_preedit();
             let text = self.prose.selected_markdown();
             if text.is_empty() {
@@ -1296,6 +1349,14 @@ impl Writer {
     }
     fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.read_only {
+            return;
+        }
+        if let Some(img_pos) = self.selected_image.take() {
+            if self.is_prose_mode() && self.prose.continue_after_block(img_pos) {
+                self.after_prose_edit(window, cx);
+            } else {
+                cx.notify();
+            }
             return;
         }
         if let Some(selected) = self.slash {
@@ -1437,6 +1498,7 @@ impl EntityInputHandler for Writer {
         if self.read_only {
             return;
         }
+        self.selected_image = None;
         if self.is_prose_mode() {
             let trigger = text == "/" && self.prose.can_open_slash();
             let had_preedit = self.prose.preedit().is_some();
@@ -1658,7 +1720,8 @@ impl Render for Writer {
             )
             .on_action(cx.listener(|s, _: &DocumentEnd, w, c| s.line_edge(true, false, true, w, c)))
             .on_action(cx.listener(|s, _: &SelectAll, w, c| {
-                if s.is_prose_mode() {
+                s.selected_image = None;
+                if s.uses_prose_canvas() {
                     s.prose.select_all();
                     s.prose_overlay_dirty = true;
                     s.changed(w, c);
@@ -1674,7 +1737,22 @@ impl Render for Writer {
             }))
             .on_action(cx.listener(|s, _: &Backspace, w, c| {
                 if !s.read_only {
+                    if let Some(img_pos) = s.selected_image.take() {
+                        if s.is_prose_mode() && s.prose.delete_block_at(img_pos) {
+                            s.after_prose_edit(w, c);
+                        } else {
+                            c.notify();
+                        }
+                        return;
+                    }
                     if s.is_prose_mode() {
+                        // First Backspace below an image selects it; second press deletes it.
+                        if let Some(img_pos) = s.prose.adjacent_image_block(false) {
+                            s.slash = None;
+                            s.selected_image = Some(img_pos);
+                            c.notify();
+                            return;
+                        }
                         if s.prose.delete_backward() {
                             s.after_prose_edit(w, c);
                         }
@@ -1686,7 +1764,22 @@ impl Render for Writer {
             }))
             .on_action(cx.listener(|s, _: &Delete, w, c| {
                 if !s.read_only {
+                    if let Some(img_pos) = s.selected_image.take() {
+                        if s.is_prose_mode() && s.prose.delete_block_at(img_pos) {
+                            s.after_prose_edit(w, c);
+                        } else {
+                            c.notify();
+                        }
+                        return;
+                    }
                     if s.is_prose_mode() {
+                        // First Delete above an image selects it; second press deletes it.
+                        if let Some(img_pos) = s.prose.adjacent_image_block(true) {
+                            s.slash = None;
+                            s.selected_image = Some(img_pos);
+                            c.notify();
+                            return;
+                        }
                         if s.prose.delete_forward() {
                             s.after_prose_edit(w, c);
                         }
@@ -1815,6 +1908,7 @@ impl Render for Writer {
             .on_action(cx.listener(|s, _: &Escape, w, c| {
                 s.slash = None;
                 s.block_drag = None;
+                s.selected_image = None;
                 s.editor.cancel_composition();
                 s.prose.cancel_preedit();
                 s.changed(w, c);
@@ -1822,9 +1916,55 @@ impl Render for Writer {
             .on_action(cx.listener(|s, _: &Copy, w, c| s.copy(false, w, c)))
             .on_action(cx.listener(|s, _: &Cut, w, c| s.copy(true, w, c)))
             .on_action(cx.listener(|s, _: &Paste, w, c| {
-                if !s.read_only
-                    && let Some(text) = c.read_from_clipboard().and_then(|i| i.text())
-                {
+                if s.read_only {
+                    return;
+                }
+                let Some(item) = c.read_from_clipboard() else {
+                    return;
+                };
+                // 1. Clipboard bitmap image (e.g. screenshot / copied image)
+                for entry in item.entries() {
+                    if let ClipboardEntry::Image(img) = entry
+                        && !img.bytes.is_empty()
+                        && let Some(format) = crate::media::MediaFormat::sniff(&img.bytes, None).or(
+                            match img.format {
+                                ImageFormat::Png => Some(crate::media::MediaFormat::Png),
+                                ImageFormat::Jpeg => Some(crate::media::MediaFormat::Jpeg),
+                                ImageFormat::Webp => Some(crate::media::MediaFormat::Webp),
+                                ImageFormat::Gif => Some(crate::media::MediaFormat::Gif),
+                                ImageFormat::Svg => Some(crate::media::MediaFormat::Svg),
+                                _ => None,
+                            },
+                        )
+                    {
+                        s.slash = None;
+                        c.emit(Changed::PasteImage(crate::media::ImagePayload {
+                            bytes: img.bytes.clone(),
+                            format,
+                            alt: String::new(),
+                            original_name: None,
+                        }));
+                        return;
+                    }
+                }
+                // 2. Copied image file(s) from Finder / File Explorer
+                let mut pasted_images = Vec::new();
+                for entry in item.entries() {
+                    if let ClipboardEntry::ExternalPaths(ext) = entry {
+                        for path in ext.paths() {
+                            if crate::media::is_image_path(path) {
+                                pasted_images.push(path.clone());
+                            }
+                        }
+                    }
+                }
+                if !pasted_images.is_empty() {
+                    s.slash = None;
+                    c.emit(Changed::PasteImageFiles(pasted_images));
+                    return;
+                }
+                // 3. Standard text / Markdown paste
+                if let Some(text) = item.text() {
                     s.slash = None;
                     if s.is_prose_mode() {
                         if s.prose.paste_text(&text) {
@@ -1872,6 +2012,28 @@ impl Render for Writer {
             }
             .into_any_element()
         };
+        let box_w = if is_prose_canvas {
+            self.column + 172.
+        } else {
+            self.column + 96.
+        };
+        // Optical window-compensated centering: gently pull the prose column toward the
+        // true window center when asymmetric side chrome (sidebar/TOC on left, or future
+        // AI drawer on right) is open, while keeping comfortable clearance and a flush
+        // right-edge scrollbar.
+        let viewport_w = f32::from(window.viewport_size().width);
+        let scroll_bounds = self.scroll.bounds();
+        let avail_w = f32::from(scroll_bounds.size.width);
+        let optical_shift = if avail_w > 1.0 && viewport_w > 1.0 {
+            let left_chrome = f32::from(scroll_bounds.left()).max(0.0);
+            let right_chrome = (viewport_w - f32::from(scroll_bounds.right())).max(0.0);
+            let imbalance = left_chrome - right_chrome;
+            let free_half = ((avail_w - box_w) * 0.5).max(0.0);
+            let max_pull = (free_half - 16.0).max(0.0);
+            (imbalance * 0.45).clamp(-max_pull, max_pull)
+        } else {
+            0.0
+        };
         root = root
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(
@@ -1897,91 +2059,94 @@ impl Render for Writer {
                             c.notify();
                         }
                     }))
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|_, event: &MouseDownEvent, _, c| {
+                            c.emit(Changed::ContextMenu(event.position));
+                        }),
+                    )
                     .child(
                         div()
                             .w_full()
-                            .max_w(px(if is_prose_canvas {
-                                self.column + 134.
-                            } else {
-                                self.column + 96.
-                            }))
-                            .mx_auto()
-                            .pl(px(if is_prose_canvas { 12. } else { 48. }))
-                            .pr(px(48.))
-                            .pt(pad_top)
-                            .pb(pad_bottom)
-                            .when(self.block_drag.is_some(), |d| {
-                                #[cfg(target_os = "windows")]
-                                {
-                                    d.cursor_pointer()
-                                }
-                                #[cfg(not(target_os = "windows"))]
-                                {
-                                    d.cursor_grabbing()
-                                }
-                            })
-                            .when(self.block_drag.is_none(), |d| d.cursor_text())
-                            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(|_, event: &MouseDownEvent, _, c| {
-                                    c.emit(Changed::ContextMenu(event.position));
-                                }),
-                            )
-                            .child(canvas_body)
-                            .when(
-                                canvas_empty && !self.read_only && self.slash.is_none(),
-                                |d| {
-                                    let kbd = |key: &'static str, label: &'static str| {
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.))
-                                            .child(
+                            .flex()
+                            .justify_center()
+                            .when(optical_shift > 0.5, |d| d.pr(px(optical_shift * 2.0)))
+                            .when(optical_shift < -0.5, |d| d.pl(px((-optical_shift) * 2.0)))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(box_w))
+                                    .pl(px(if is_prose_canvas { 12. } else { 48. }))
+                                    .pr(px(if is_prose_canvas { 86. } else { 48. }))
+                                    .pt(pad_top)
+                                    .pb(pad_bottom)
+                                    .when(self.block_drag.is_some(), |d| {
+                                        #[cfg(target_os = "windows")]
+                                        {
+                                            d.cursor_pointer()
+                                        }
+                                        #[cfg(not(target_os = "windows"))]
+                                        {
+                                            d.cursor_grabbing()
+                                        }
+                                    })
+                                    .when(self.block_drag.is_none(), |d| d.cursor_text())
+                                    .child(canvas_body)
+                                    .when(
+                                        canvas_empty && !self.read_only && self.slash.is_none(),
+                                        |d| {
+                                            let kbd = |key: &'static str, label: &'static str| {
                                                 div()
-                                                    .px(px(6.))
-                                                    .py(px(2.))
-                                                    .rounded(px(5.))
-                                                    .bg(rgb(p.rail))
-                                                    .border_1()
-                                                    .border_color(rgb(p.edge))
-                                                    .font_family(
-                                                        cx.theme().mono_font_family.clone(),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        div()
+                                                            .px(px(6.))
+                                                            .py(px(2.))
+                                                            .rounded(px(5.))
+                                                            .bg(rgb(p.rail))
+                                                            .border_1()
+                                                            .border_color(rgb(p.edge))
+                                                            .font_family(
+                                                                cx.theme().mono_font_family.clone(),
+                                                            )
+                                                            .text_size(px(11.))
+                                                            .text_color(rgb(p.muted))
+                                                            .child(key),
                                                     )
-                                                    .text_size(px(11.))
-                                                    .text_color(rgb(p.muted))
-                                                    .child(key),
-                                            )
-                                            .child(
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.))
+                                                            .text_color(Hsla {
+                                                                a: 0.72,
+                                                                ..rgb(p.muted).into()
+                                                            })
+                                                            .child(label),
+                                                    )
+                                            };
+                                            d.child(
                                                 div()
-                                                    .text_size(px(12.))
-                                                    .text_color(Hsla {
-                                                        a: 0.72,
-                                                        ..rgb(p.muted).into()
-                                                    })
-                                                    .child(label),
+                                                    .mt(px(28.))
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap(px(18.))
+                                                    .child(kbd("/", "插入标题、表格、代码"))
+                                                    .child(kbd(
+                                                        if cfg!(target_os = "macos") {
+                                                            "⌘P"
+                                                        } else {
+                                                            "Ctrl+P"
+                                                        },
+                                                        "命令面板",
+                                                    ))
+                                                    .child(kbd("F8", "段落聚焦"))
+                                                    .child(kbd("F9", "打字机模式")),
                                             )
-                                    };
-                                    d.child(
-                                        div()
-                                            .mt(px(28.))
-                                            .flex()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap(px(18.))
-                                            .child(kbd("/", "插入标题、表格、代码"))
-                                            .child(kbd(
-                                                if cfg!(target_os = "macos") {
-                                                    "⌘P"
-                                                } else {
-                                                    "Ctrl+P"
-                                                },
-                                                "命令面板",
-                                            ))
-                                            .child(kbd("F8", "段落聚焦"))
-                                            .child(kbd("F9", "打字机模式")),
-                                    )
-                                },
+                                        },
+                                    ),
                             ),
                     ),
             );
@@ -2249,8 +2414,9 @@ impl Render for Writer {
                             self.editor.projection().syntax.tables.get(ti).cloned()
                         {
                             let source = self.editor.document.source();
-                            let head_cells =
-                                crate::markdown::table_cells(&source[table.head.clone()]);
+                            let head_cells = crate::markdown::table_cells(
+                                source.get(table.head.clone()).unwrap_or_default(),
+                            );
                             let cols = table.alignments.len().max(head_cells.len()).max(1);
                             let mut grid = div()
                                 .id(("visual-table", ti))
@@ -2317,8 +2483,9 @@ impl Render for Writer {
                             grid = grid.child(header_row);
                             // Body rows
                             for (r_idx, row_range) in table.rows.iter().enumerate() {
-                                let cells =
-                                    crate::markdown::table_cells(&source[row_range.clone()]);
+                                let cells = crate::markdown::table_cells(
+                                    source.get(row_range.clone()).unwrap_or_default(),
+                                );
                                 let mut body_row = div()
                                     .h(px(38.))
                                     .w_full()
