@@ -61,7 +61,9 @@ actions!(
         Paragraph,
         HeadingOne,
         HeadingTwo,
-        HeadingThree
+        HeadingThree,
+        InlineAi,
+        GhostContinue
     ]
 );
 
@@ -113,6 +115,10 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-2", HeadingTwo, Some("MarkVerseWriter")),
         KeyBinding::new("cmd-3", HeadingThree, Some("MarkVerseWriter")),
         KeyBinding::new("ctrl-3", HeadingThree, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-shift-k", InlineAi, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-shift-k", InlineAi, Some("MarkVerseWriter")),
+        KeyBinding::new("alt-space", InlineAi, Some("MarkVerseWriter")),
+        KeyBinding::new("alt-\\", GhostContinue, Some("MarkVerseWriter")),
     ]);
     for modifier in ["cmd", "ctrl"] {
         cx.bind_keys([
@@ -200,6 +206,18 @@ pub enum Changed {
         caption: String,
         url: String,
     },
+    InlineAiRun {
+        generation: u64,
+        extra_system: String,
+        messages: Vec<crate::ai::ChatMessage>,
+        abort: crate::ai::AbortHandle,
+    },
+    GhostContinueRun {
+        generation: u64,
+        extra_system: String,
+        messages: Vec<crate::ai::ChatMessage>,
+        abort: crate::ai::AbortHandle,
+    },
 }
 impl EventEmitter<Changed> for Writer {}
 
@@ -232,6 +250,7 @@ pub struct Writer {
     pub base_dir: Option<std::path::PathBuf>,
     pub image_cache: crate::media::RemoteImageCache,
     pub load_remote_images: bool,
+    pub ai_enabled: bool,
     focus: FocusHandle,
     pub(super) scroll: ScrollHandle,
     layout: Vec<Row>,
@@ -241,6 +260,12 @@ pub struct Writer {
     pub(super) image_dims:
         RefCell<std::collections::HashMap<std::path::PathBuf, Option<(u32, u32)>>>,
     pub(super) block_drag: Option<super::prose_view::BlockDrag>,
+    pub(super) inline_ai: Option<crate::ai::InlineAiSession>,
+    pub(super) inline_ai_prompt: Option<Entity<gpui_kit::component::input::InputState>>,
+    inline_ai_prompt_sub: Option<Subscription>,
+    pub(super) ghost_ink: Option<crate::ai::GhostInkSession>,
+    pub(super) ai_generation: u64,
+    pub(super) ai_settle_flash: Option<(usize, std::time::Instant)>,
     pub(super) prose_overlay_dirty: bool,
     bounds: Bounds<Pixels>,
     pub(super) dragging: bool,
@@ -253,6 +278,7 @@ pub struct Writer {
     slash_scroll: ScrollHandle,
     slash_resume: bool,
     pub(super) blink_on: bool,
+    pub(super) caret_placed: bool,
     last_typing: Option<(std::time::Instant, u64, usize)>,
     pub(super) copied_code: Option<(usize, std::time::Instant)>,
     pub(super) highlights: crate::desktop::highlight::Highlights,
@@ -286,7 +312,7 @@ pub struct BlockEntry {
     pub suffix: &'static str,
 }
 
-pub const BLOCKS: [BlockEntry; 12] = [
+pub const BLOCKS: [BlockEntry; 13] = [
     BlockEntry {
         group: "基础块",
         icon: "paragraph",
@@ -423,11 +449,21 @@ pub const BLOCKS: [BlockEntry; 12] = [
         prefix: "![图片](",
         suffix: ")",
     },
+    BlockEntry {
+        group: "插入",
+        icon: "sparkles",
+        title: "AI 写作",
+        description: "根据上下文起草段落、整理结构或生成表格",
+        keywords: "ai 写作 起草 续写 润色 助手 write draft sparkles",
+        hint: "⌘⇧K",
+        prefix: "",
+        suffix: "",
+    },
 ];
 
 /// Display order for the grouped `/` Slash Menu (Style -> Lists -> Insert),
-/// matching Notion & NSH Block editor while preserving `BLOCKS` indices.
-const SLASH_ORDER: [usize; 12] = [0, 1, 2, 3, 6, 4, 5, 8, 11, 7, 10, 9];
+/// preserving `BLOCKS` indices and top Style muscle-memory positions.
+const SLASH_ORDER: [usize; 13] = [0, 1, 2, 3, 6, 4, 5, 8, 12, 11, 7, 10, 9];
 
 /// Table operations, offered by the format menu while the caret is in a
 /// table. Indices passed to `block` start at `BLOCKS.len()`.
@@ -446,6 +482,7 @@ pub const TABLE_OPS: [(&str, &str); 9] = [
 impl Writer {
     pub fn new(source: impl Into<String>, palette: Palette, cx: &mut Context<Self>) -> Self {
         let initial = source.into();
+        let start_empty = initial.is_empty();
         let prose = crate::prose_engine::ProseEngine::from_markdown(&initial);
         let blink = cx.spawn(async move |this, cx| {
             loop {
@@ -454,7 +491,7 @@ impl Writer {
                     .await;
                 if this
                     .update(cx, |this, cx| {
-                        if !this.read_only {
+                        if !this.read_only && this.caret_placed {
                             this.blink_on = !this.blink_on;
                             cx.notify();
                         }
@@ -486,6 +523,7 @@ impl Writer {
             base_dir: None,
             image_cache: crate::media::RemoteImageCache::new(true),
             load_remote_images: true,
+            ai_enabled: true,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             layout: vec![],
@@ -494,6 +532,12 @@ impl Writer {
             selected_image: None,
             image_dims: RefCell::new(std::collections::HashMap::new()),
             block_drag: None,
+            inline_ai: None,
+            inline_ai_prompt: None,
+            inline_ai_prompt_sub: None,
+            ghost_ink: None,
+            ai_generation: 0,
+            ai_settle_flash: None,
             prose_overlay_dirty: false,
             bounds: Bounds::default(),
             dragging: false,
@@ -506,6 +550,7 @@ impl Writer {
             slash_scroll: ScrollHandle::new(),
             slash_resume: false,
             blink_on: true,
+            caret_placed: start_empty,
             last_typing: None,
             copied_code: None,
             highlights: Default::default(),
@@ -537,6 +582,7 @@ impl Writer {
         }
     }
     pub(super) fn after_prose_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.caret_placed = true;
         self.sync_prose_to_editor();
         if !self.prose.selection().empty() || self.slash.is_some() {
             self.prose_overlay_dirty = true;
@@ -574,15 +620,373 @@ impl Writer {
         })
         .detach();
     }
+
+    /// Open the in-editor Inline AI staging bar on the current selection, enclosing block,
+    /// or an explicit `block_override` (e.g. from the left gutter sparkle button).
+    pub(super) fn open_inline_ai(
+        &mut self,
+        block_override: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only || !self.ai_enabled || !self.is_prose_mode() {
+            return;
+        }
+        self.caret_placed = true;
+        self.slash = None;
+        self.selected_image = None;
+        self.dismiss_ghost_ink(cx);
+        if let Some(prev) = self.inline_ai.as_mut() {
+            prev.cancel_inflight();
+        }
+        let sel = self.prose.selection();
+        let (block_index, selection_range, original_text) = if let Some(b_idx) = block_override {
+            let md = self.prose.top_block_markdown(b_idx).unwrap_or_default();
+            (b_idx, None, md)
+        } else if !sel.empty() {
+            let b_idx = self
+                .prose
+                .top_block_index_at(sel.to())
+                .or_else(|| self.prose.top_block_index_at(sel.from()))
+                .unwrap_or(0);
+            let sel_md = self.prose.selected_markdown();
+            (b_idx, Some((sel.from(), sel.to())), sel_md)
+        } else {
+            let b_idx = self.prose.top_block_index_at(sel.head()).unwrap_or(0);
+            let md = self.prose.top_block_markdown(b_idx).unwrap_or_default();
+            (b_idx, None, md)
+        };
+        let (before, after) = self.prose.surrounding_context(block_index);
+        self.ai_generation = self.ai_generation.wrapping_add(1);
+        let session = crate::ai::InlineAiSession::new(
+            block_index,
+            selection_range,
+            original_text,
+            before,
+            after,
+            self.ai_generation,
+        );
+        let placeholder = if session.is_draft() {
+            "告诉 AI 想写什么…（例如：写一段项目架构总结，或生成对比表格）"
+        } else {
+            "告诉 AI 如何修改…（或点击下方快捷指令，Enter 发送 / Esc 关闭）"
+        };
+        if self.inline_ai_prompt.is_none() {
+            let input = cx.new(|c| {
+                gpui_kit::component::input::InputState::new(window, c).placeholder(placeholder)
+            });
+            let sub = cx.subscribe_in(
+                &input,
+                window,
+                |s, _, ev: &gpui_kit::component::input::InputEvent, w, c| {
+                    if matches!(
+                        ev,
+                        gpui_kit::component::input::InputEvent::PressEnter { .. }
+                    ) {
+                        s.submit_inline_ai_input(w, c);
+                    }
+                },
+            );
+            self.inline_ai_prompt = Some(input);
+            self.inline_ai_prompt_sub = Some(sub);
+        } else if let Some(input) = &self.inline_ai_prompt {
+            input.update(cx, |st, c| {
+                st.set_value("", window, c);
+            });
+        }
+        self.inline_ai = Some(session);
+        if let Some(input) = &self.inline_ai_prompt {
+            window.focus(&input.focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn submit_inline_ai(
+        &mut self,
+        instruction: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = instruction.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(session) = self.inline_ai.as_mut() else {
+            return;
+        };
+        let (extra_system, messages) = session.build_messages(&trimmed);
+        self.ai_generation = self.ai_generation.wrapping_add(1);
+        let generation = self.ai_generation;
+        let abort = crate::ai::AbortHandle::new();
+        session.generation = generation;
+        session.begin_thinking(trimmed, abort.clone());
+        if let Some(input) = &self.inline_ai_prompt {
+            input.update(cx, |st, c| st.set_value("", window, c));
+        }
+        self.focus(window, cx);
+        cx.emit(Changed::InlineAiRun {
+            generation,
+            extra_system,
+            messages,
+            abort,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn submit_inline_ai_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.inline_ai_prompt.clone() else {
+            return;
+        };
+        let text = input.read(cx).value().trim().to_owned();
+        if !text.is_empty() {
+            self.submit_inline_ai(text, window, cx);
+        }
+    }
+
+    pub(super) fn retry_inline_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(inst) = self.inline_ai.as_ref().map(|s| s.instruction.clone()) else {
+            return;
+        };
+        if !inst.trim().is_empty() {
+            if let Some(s) = self.inline_ai.as_mut() {
+                s.phase = crate::ai::InlineAiPhase::Prompting;
+            }
+            self.submit_inline_ai(inst, window, cx);
+        }
+    }
+
+    pub(super) fn focus_inline_ai_refine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = &self.inline_ai_prompt {
+            input.update(cx, |st, c| st.set_value("", window, c));
+            window.focus(&input.focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn accept_inline_ai(
+        &mut self,
+        append: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only {
+            return;
+        }
+        let Some(mut session) = self.inline_ai.take() else {
+            return;
+        };
+        session.cancel_inflight();
+        let md = session.commit_markdown();
+        if md.is_empty() {
+            self.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        let settled_block = if append {
+            self.prose
+                .insert_markdown_after_block(session.block_index, &md)
+        } else if let Some((from, to)) = session.selection_range {
+            if self.prose.replace_range_with_markdown(from, to, &md) {
+                Some(session.block_index)
+            } else {
+                None
+            }
+        } else {
+            self.prose
+                .replace_top_block_with_markdown(session.block_index, &md)
+        };
+        if let Some(b_idx) = settled_block {
+            self.ai_settle_flash = Some((b_idx, cx.background_executor().now()));
+            self.after_prose_edit(window, cx);
+        } else {
+            cx.notify();
+        }
+        self.focus(window, cx);
+    }
+
+    pub(super) fn dismiss_inline_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(mut session) = self.inline_ai.take() {
+            session.cancel_inflight();
+            self.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn on_inline_ai_delta(
+        &mut self,
+        generation: u64,
+        delta: &str,
+        reasoning: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(session) = self.inline_ai.as_mut()
+            && session.generation == generation
+        {
+            if reasoning {
+                session.push_reasoning(delta);
+            } else {
+                session.push_delta(delta);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn on_inline_ai_finish(
+        &mut self,
+        generation: u64,
+        err: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(session) = self.inline_ai.as_mut()
+            && session.generation == generation
+        {
+            match err {
+                Some(msg) => session.fail(msg),
+                None => session.finish_stream(),
+            }
+            cx.notify();
+        }
+    }
+
+    /// Trigger quiet Ghost Ink continuation (`Alt+\`) at the current caret position.
+    pub(super) fn trigger_ghost_continue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only || !self.ai_enabled || !self.is_prose_mode() {
+            return;
+        }
+        self.caret_placed = true;
+        self.slash = None;
+        self.selected_image = None;
+        self.dismiss_inline_ai(window, cx);
+        self.dismiss_ghost_ink(cx);
+
+        let caret_pos = self.prose.selection().head();
+        let block_index = self.prose.top_block_index_at(caret_pos).unwrap_or(0);
+        let (before_blocks, after_blocks) = self.prose.surrounding_context(block_index);
+        let current_block = self
+            .prose
+            .top_block_markdown(block_index)
+            .unwrap_or_default();
+        let before = if before_blocks.is_empty() {
+            current_block
+        } else if current_block.is_empty() {
+            before_blocks
+        } else {
+            format!("{before_blocks}\n\n{current_block}")
+        };
+        if before.trim().is_empty() {
+            return;
+        }
+        let (extra_system, messages) =
+            crate::ai::GhostInkSession::build_continuation_messages(&before, &after_blocks);
+        self.ai_generation = self.ai_generation.wrapping_add(1);
+        let generation = self.ai_generation;
+        let abort = crate::ai::AbortHandle::new();
+        self.ghost_ink = Some(crate::ai::GhostInkSession::new(
+            caret_pos,
+            block_index,
+            abort.clone(),
+            generation,
+        ));
+        cx.emit(Changed::GhostContinueRun {
+            generation,
+            extra_system,
+            messages,
+            abort,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn accept_ghost_ink(
+        &mut self,
+        all: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only {
+            return;
+        }
+        let Some(mut ghost) = self.ghost_ink.take() else {
+            return;
+        };
+        let chunk = if all {
+            ghost.cancel();
+            std::mem::take(&mut ghost.text)
+        } else {
+            let next = ghost.take_next_sentence().unwrap_or_default();
+            if !ghost.text.is_empty() || ghost.streaming || ghost.thinking {
+                let inserted_u16 = crate::rich_editor::model::utf16_len(&next);
+                ghost.caret_pos = ghost.caret_pos.saturating_add(inserted_u16);
+                self.ghost_ink = Some(ghost);
+            } else {
+                ghost.cancel();
+            }
+            next
+        };
+        if !chunk.is_empty() {
+            let pos = self.prose.selection().head();
+            if self.prose.insert_ghost_ink_at(pos, &chunk) {
+                let b_idx = self.prose.top_block_index_at(pos).unwrap_or(0);
+                self.ai_settle_flash = Some((b_idx, cx.background_executor().now()));
+                self.after_prose_edit(window, cx);
+                return;
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn dismiss_ghost_ink(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut ghost) = self.ghost_ink.take() {
+            ghost.cancel();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn on_ghost_ink_delta(
+        &mut self,
+        generation: u64,
+        delta: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ghost) = self.ghost_ink.as_mut()
+            && ghost.generation == generation
+        {
+            ghost.push_delta(delta);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn on_ghost_ink_finish(
+        &mut self,
+        generation: u64,
+        err: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ghost) = self.ghost_ink.as_mut()
+            && ghost.generation == generation
+        {
+            if err.is_some() || ghost.text.trim().is_empty() {
+                self.ghost_ink = None;
+            } else {
+                ghost.finish();
+            }
+            cx.notify();
+        }
+    }
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         window.focus(&self.focus, cx);
     }
     pub fn cancel_composition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_active = self.editor.marked_range().is_some()
+            || self.prose.preedit().is_some()
+            || self.slash.is_some()
+            || self.slash_resume;
         self.editor.cancel_composition();
         self.prose.cancel_preedit();
         self.slash = None;
         self.slash_resume = false;
-        self.changed(window, cx);
+        if had_active {
+            self.changed(window, cx);
+        }
     }
     pub(super) fn active_prose_pos(&self) -> usize {
         if self.scroll_anim.is_some() {
@@ -682,7 +1086,7 @@ impl Writer {
     }
     pub(super) fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.blink_on = true;
-        self.reveal = true;
+        self.reveal = self.caret_placed;
         self.preferred_x = None;
         if self.editor.marked_range().is_some() || self.prose.preedit().is_some() {
             self.slash = None;
@@ -735,6 +1139,7 @@ impl Writer {
                     self.after_prose_edit(window, cx);
                 }
             } else {
+                self.caret_placed = true;
                 self.editor.format_inline(marker);
                 self.changed(window, cx);
             }
@@ -791,6 +1196,12 @@ impl Writer {
                         cx.emit(Changed::PickImage);
                         return;
                     }
+                    12 => {
+                        self.slash = None;
+                        self.after_prose_edit(window, cx);
+                        self.open_inline_ai(None, window, cx);
+                        return;
+                    }
                     op if op >= BLOCKS.len() => {
                         let cmd = match op - BLOCKS.len() {
                             0 => Some("addRowAfter"),
@@ -823,6 +1234,7 @@ impl Writer {
                 } else {
                     self.table_op(index - BLOCKS.len());
                 }
+                self.caret_placed = true;
                 self.slash = None;
                 self.changed(window, cx);
             }
@@ -924,6 +1336,7 @@ impl Writer {
                     self.changed(window, cx);
                 }
             } else {
+                self.caret_placed = true;
                 if redo {
                     self.editor.redo()
                 } else {
@@ -956,6 +1369,7 @@ impl Writer {
             head: range.end,
         });
         self.changed(window, cx);
+        self.reveal = true;
     }
     fn slash_query(&self) -> Option<String> {
         if self.is_prose_mode() {
@@ -974,6 +1388,9 @@ impl Writer {
         SLASH_ORDER
             .into_iter()
             .filter(|&index| {
+                if index == 12 && !self.ai_enabled {
+                    return false;
+                }
                 let b = &BLOCKS[index];
                 b.keywords.to_lowercase().contains(&query)
                     || (1..=3).contains(&index) && query == format!("h{index}")
@@ -988,6 +1405,7 @@ impl Writer {
         cx: &mut Context<Self>,
     ) {
         self.selected_image = None;
+        self.caret_placed = true;
         if self.is_prose_mode() {
             self.prose.move_horizontal(forward, extend);
             self.slash = None;
@@ -1033,6 +1451,7 @@ impl Writer {
             return;
         }
         if self.is_prose_mode() {
+            self.caret_placed = true;
             self.prose.cancel_preedit();
             let head = self.prose.selection().head();
             let anchor = self.prose.selection().anchor();
@@ -1058,6 +1477,7 @@ impl Writer {
             self.changed(window, cx);
             return;
         }
+        self.caret_placed = true;
         self.editor.cancel_composition();
         let selection = self.editor.selection();
         if let Some(bounds) = self.caret(selection.head) {
@@ -1090,6 +1510,7 @@ impl Writer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.caret_placed = true;
         if self.is_prose_mode() {
             if whole {
                 self.prose.cancel_preedit();
@@ -1172,6 +1593,7 @@ impl Writer {
             self.dragging = event.click_count == 1;
             let hit = self.prose_layout.borrow().pos_at(event.position);
             if let Some(pos) = hit {
+                self.caret_placed = true;
                 if event.click_count == 2 {
                     self.prose.select_word_at(pos);
                 } else if event.click_count >= 3 {
@@ -1200,6 +1622,7 @@ impl Writer {
             .committed_display_offset(self.hit(event.position), false);
         self.editor.cancel_composition();
         self.slash = None;
+        self.caret_placed = true;
         self.focus(window, cx);
         self.dragging = event.click_count == 1;
         let selection = self.editor.selection();
@@ -1359,6 +1782,13 @@ impl Writer {
             }
             return;
         }
+        if matches!(
+            self.inline_ai.as_ref().map(|s| &s.phase),
+            Some(crate::ai::InlineAiPhase::Reviewing)
+        ) {
+            self.accept_inline_ai(false, window, cx);
+            return;
+        }
         if let Some(selected) = self.slash {
             if let Some(&index) = self.choices().get(selected) {
                 self.block(index, window, cx);
@@ -1373,6 +1803,7 @@ impl Writer {
             }
             return;
         }
+        self.caret_placed = true;
         let _ = self.editor.enter();
         self.changed(window, cx);
     }
@@ -1435,6 +1866,7 @@ impl EntityInputHandler for Writer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.caret_placed = true;
         if self.is_prose_mode() {
             if let Some((start, end, _)) = self.prose.active_textblock_snapshot() {
                 let a = (start + range.start).min(end);
@@ -1498,7 +1930,11 @@ impl EntityInputHandler for Writer {
         if self.read_only {
             return;
         }
+        self.caret_placed = true;
         self.selected_image = None;
+        if let Some(mut ghost) = self.ghost_ink.take() {
+            ghost.cancel();
+        }
         if self.is_prose_mode() {
             let trigger = text == "/" && self.prose.can_open_slash();
             let had_preedit = self.prose.preedit().is_some();
@@ -1590,6 +2026,7 @@ impl EntityInputHandler for Writer {
         if self.read_only {
             return;
         }
+        self.caret_placed = true;
         if self.is_prose_mode() {
             if let Some(r) = range
                 && self.prose.preedit().is_none()
@@ -1693,6 +2130,27 @@ impl Render for Writer {
                 self.heading_flash = None;
             }
         }
+        if let Some((_, started)) = self.ai_settle_flash {
+            let elapsed = cx
+                .background_executor()
+                .now()
+                .saturating_duration_since(started)
+                .as_secs_f32();
+            if elapsed < 0.48 && !cx.reduce_motion() {
+                window.request_animation_frame();
+            } else {
+                self.ai_settle_flash = None;
+            }
+        }
+        if !cx.reduce_motion()
+            && (self.inline_ai.as_ref().is_some_and(|s| s.is_busy())
+                || self
+                    .ghost_ink
+                    .as_ref()
+                    .is_some_and(|g| g.thinking || g.streaming))
+        {
+            window.request_animation_frame();
+        }
         let p = self.palette;
         let mut root = div()
             .id("writer")
@@ -1758,6 +2216,7 @@ impl Render for Writer {
                         }
                         return;
                     }
+                    s.caret_placed = true;
                     s.editor.delete(false);
                     s.changed(w, c);
                 }
@@ -1785,11 +2244,13 @@ impl Render for Writer {
                         }
                         return;
                     }
+                    s.caret_placed = true;
                     s.editor.delete(true);
                     s.changed(w, c);
                 }
             }))
             .on_action(cx.listener(|s, _: &WordLeft, w, c| {
+                s.caret_placed = true;
                 if s.is_prose_mode() {
                     s.prose.word_move(false, false);
                     s.prose_overlay_dirty = true;
@@ -1800,6 +2261,11 @@ impl Render for Writer {
                 s.changed(w, c);
             }))
             .on_action(cx.listener(|s, _: &WordRight, w, c| {
+                if s.ghost_ink.as_ref().is_some_and(|g| !g.text.is_empty()) {
+                    s.accept_ghost_ink(false, w, c);
+                    return;
+                }
+                s.caret_placed = true;
                 if s.is_prose_mode() {
                     s.prose.word_move(true, false);
                     s.prose_overlay_dirty = true;
@@ -1810,6 +2276,7 @@ impl Render for Writer {
                 s.changed(w, c);
             }))
             .on_action(cx.listener(|s, _: &SelectWordLeft, w, c| {
+                s.caret_placed = true;
                 if s.is_prose_mode() {
                     s.prose.word_move(false, true);
                     s.prose_overlay_dirty = true;
@@ -1820,6 +2287,7 @@ impl Render for Writer {
                 s.changed(w, c);
             }))
             .on_action(cx.listener(|s, _: &SelectWordRight, w, c| {
+                s.caret_placed = true;
                 if s.is_prose_mode() {
                     s.prose.word_move(true, true);
                     s.prose_overlay_dirty = true;
@@ -1837,6 +2305,7 @@ impl Render for Writer {
                         }
                         return;
                     }
+                    s.caret_placed = true;
                     s.editor.delete_word(false);
                     s.changed(w, c);
                 }
@@ -1849,13 +2318,21 @@ impl Render for Writer {
                         }
                         return;
                     }
+                    s.caret_placed = true;
                     s.editor.delete_word(true);
                     s.changed(w, c);
                 }
             }))
             .on_action(cx.listener(|s, _: &Enter, w, c| s.enter(w, c)))
             .on_action(cx.listener(|s, _: &Tab, w, c| {
-                if s.slash.is_some() {
+                if s.ghost_ink.as_ref().is_some_and(|g| !g.text.is_empty()) {
+                    s.accept_ghost_ink(true, w, c);
+                } else if matches!(
+                    s.inline_ai.as_ref().map(|a| &a.phase),
+                    Some(crate::ai::InlineAiPhase::Reviewing)
+                ) {
+                    s.accept_inline_ai(false, w, c);
+                } else if s.slash.is_some() {
                     s.enter(w, c)
                 } else if !s.read_only {
                     if s.is_prose_mode() {
@@ -1867,6 +2344,7 @@ impl Render for Writer {
                         }
                         return;
                     }
+                    s.caret_placed = true;
                     if !s.editor.table_tab(false) {
                         s.editor.indent(false);
                     }
@@ -1881,6 +2359,7 @@ impl Render for Writer {
                         }
                         return;
                     }
+                    s.caret_placed = true;
                     if !s.editor.table_tab(true) {
                         s.editor.indent(true);
                     }
@@ -1906,6 +2385,14 @@ impl Render for Writer {
                 }
             }))
             .on_action(cx.listener(|s, _: &Escape, w, c| {
+                if s.inline_ai.is_some() {
+                    s.dismiss_inline_ai(w, c);
+                    return;
+                }
+                if s.ghost_ink.is_some() {
+                    s.dismiss_ghost_ink(c);
+                    return;
+                }
                 s.slash = None;
                 s.block_drag = None;
                 s.selected_image = None;
@@ -1972,6 +2459,7 @@ impl Render for Writer {
                         }
                         return;
                     }
+                    s.caret_placed = true;
                     let _ = s.editor.insert(&text);
                     s.changed(w, c);
                 }
@@ -1986,7 +2474,9 @@ impl Render for Writer {
             .on_action(cx.listener(|s, _: &Paragraph, w, c| s.block(0, w, c)))
             .on_action(cx.listener(|s, _: &HeadingOne, w, c| s.block(1, w, c)))
             .on_action(cx.listener(|s, _: &HeadingTwo, w, c| s.block(2, w, c)))
-            .on_action(cx.listener(|s, _: &HeadingThree, w, c| s.block(3, w, c)));
+            .on_action(cx.listener(|s, _: &HeadingThree, w, c| s.block(3, w, c)))
+            .on_action(cx.listener(|s, _: &InlineAi, w, c| s.open_inline_ai(None, w, c)))
+            .on_action(cx.listener(|s, _: &GhostContinue, w, c| s.trigger_ghost_continue(w, c)));
         let pad_top = if self.typewriter && !self.read_only {
             px(240.)
         } else {
@@ -3567,7 +4057,8 @@ impl Element for Surface {
         let p = writer.palette;
         let caret = writer.caret(selection.head);
         let marked = writer.editor.marked_range();
-        let caret_visible = writer.blink_on && !writer.read_only && focus.is_focused(window);
+        let caret_visible =
+            writer.caret_placed && writer.blink_on && !writer.read_only && focus.is_focused(window);
         let read_only = writer.read_only;
         let active_table = if writer.editor.source_mode() {
             None

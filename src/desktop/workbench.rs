@@ -8,7 +8,7 @@ use crate::preferences::{
 };
 use crate::storage::{self, FileSnapshot, FolderEntry};
 use gpui_kit::{
-    component::input::{InputEvent, InputState},
+    component::input::{InputEvent, InputState, TextareaState},
     *,
 };
 use std::{ops::Range, path::PathBuf, sync::Arc};
@@ -74,6 +74,10 @@ pub(super) enum FontPickerTarget {
     Ui,
     Prose,
     Code,
+    S3Preset,
+    AiProvider,
+    AiPrimaryModel,
+    AiFastModel,
 }
 
 impl FontPickerTarget {
@@ -82,6 +86,10 @@ impl FontPickerTarget {
             Self::Ui => 0,
             Self::Prose => 1,
             Self::Code => 2,
+            Self::S3Preset => 3,
+            Self::AiProvider => 4,
+            Self::AiPrimaryModel => 5,
+            Self::AiFastModel => 6,
         }
     }
 }
@@ -102,7 +110,7 @@ pub struct Workbench {
     pub(super) settings_tab: usize,
     pub(super) settings_scroll: ScrollHandle,
     pub(super) font_picker: Option<FontPickerTarget>,
-    pub(super) font_picker_anchors: [std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>; 3],
+    pub(super) font_picker_anchors: [std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>; 7],
     pub(super) font_picker_highlight: usize,
     pub(super) font_search: Entity<InputState>,
     pub(super) font_picker_scroll: ScrollHandle,
@@ -173,6 +181,30 @@ pub struct Workbench {
     pub(super) s3_public_domain: Entity<InputState>,
     pub(super) s3_access_key: Entity<InputState>,
     pub(super) s3_secret_key: Entity<InputState>,
+    pub(super) ai_key_generation: u64,
+    pub(super) ai_key_has_saved: bool,
+    pub(super) ai_probe_busy: bool,
+    pub(super) ai_probe_abort: Option<crate::ai::AbortHandle>,
+    pub(super) ai_probe_status: Option<(bool, String)>,
+    pub(super) ai_models_busy: bool,
+    pub(super) ai_models_generation: u64,
+    pub(super) ai_models_fetched: Vec<String>,
+    pub(super) ai_models_status: Option<(bool, String)>,
+    pub(super) ai_base_url: Entity<InputState>,
+    pub(super) ai_api_key: Entity<InputState>,
+    pub(super) ai_system_prompt: Entity<TextareaState>,
+    pub(super) ai_drawer_open: bool,
+    pub(super) ai_drawer_width: f32,
+    pub(super) ai_drawer_resizing: bool,
+    pub(super) ai_drawer_resize_hover: bool,
+    pub(super) ai_drawer_resize_anchor: Option<(f32, f32)>,
+    pub(super) ai_context_picker_open: bool,
+    pub(super) ai_chat: crate::ai::ChatConversation,
+    pub(super) ai_chat_input: Entity<TextareaState>,
+    pub(super) ai_chat_scroll: ScrollHandle,
+    pub(super) ai_chat_busy: bool,
+    pub(super) ai_chat_abort: Option<crate::ai::AbortHandle>,
+    pub(super) ai_chat_active_turn: Option<u64>,
     _subscriptions: Vec<Subscription>,
     preferences_store: Option<preferences::Store>,
     preferences_generation: u64,
@@ -288,7 +320,7 @@ impl Workbench {
         let command_query =
             cx.new(|c| InputState::new(window, c).placeholder("搜索命令、文档、大纲或主题…"));
         let new_file_name = cx.new(|c| InputState::new(window, c).placeholder("例如 读书笔记.md"));
-        let font_search = cx.new(|c| InputState::new(window, c).placeholder("搜索字体…"));
+        let font_search = cx.new(|c| InputState::new(window, c).placeholder("搜索或输入自定义项…"));
         let media_custom_dir =
             cx.new(|c| InputState::new(window, c).placeholder("例如 ./images 或 D:/Notes/Assets"));
         let s3_endpoint = cx.new(|c| {
@@ -305,6 +337,21 @@ impl Workbench {
             InputState::new(window, c)
                 .masked(true)
                 .placeholder("保存在系统密钥链，不写入明文配置")
+        });
+        let ai_base_url =
+            cx.new(|c| InputState::new(window, c).placeholder("https://api.deepseek.com/v1"));
+        let ai_api_key = cx.new(|c| {
+            InputState::new(window, c)
+                .masked(true)
+                .placeholder("保存在系统密钥链，不写入明文配置")
+        });
+        let ai_system_prompt = cx.new(|c| {
+            TextareaState::new(window, c)
+                .placeholder("例如：\n- 保持克制、准确的中文技术写作风格\n- 优先使用简洁短句与清晰列表（支持多行）")
+        });
+        let ai_chat_input = cx.new(|c| {
+            TextareaState::new(window, c)
+                .placeholder("向 AI 提问、讨论或起草内容…（点下方 @ 添加文档，Ctrl+Enter 发送）")
         });
         let secrets = crate::secrets::default_store(preview);
         let image_cache = crate::media::RemoteImageCache::new(preview);
@@ -451,6 +498,42 @@ impl Workbench {
                     s.persist_s3_secret(c);
                 }
             }),
+            cx.subscribe(&ai_base_url, |s, state, event: &InputEvent, c| {
+                if matches!(event, InputEvent::Change | InputEvent::Blur) {
+                    let val = state.read(c).value().trim().to_owned();
+                    let def = crate::ai::ai_preset(s.prefs.ai.preset).default_base_url;
+                    let normalized = if val == def { String::new() } else { val };
+                    if s.prefs.ai.base_url != normalized {
+                        s.prefs.ai.base_url = normalized;
+                        s.ai_probe_status = None;
+                        s.persist_preferences(c);
+                    }
+                }
+            }),
+            cx.subscribe(&ai_api_key, |s, _, event: &InputEvent, c| {
+                if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    s.ai_probe_status = None;
+                    s.persist_ai_api_key(c);
+                }
+            }),
+            cx.subscribe(&ai_system_prompt, |s, state, event: &InputEvent, c| {
+                if matches!(event, InputEvent::Change | InputEvent::Blur) {
+                    let val = state.read(c).value().trim().to_owned();
+                    if s.prefs.ai.system_prompt != val {
+                        s.prefs.ai.system_prompt = val;
+                        s.persist_preferences(c);
+                    }
+                }
+            }),
+            cx.subscribe(&ai_chat_input, |s, state, event: &InputEvent, c| {
+                if matches!(event, InputEvent::Change) {
+                    let val = state.read(c).value();
+                    if val.ends_with('@') && !s.ai_context_picker_open {
+                        s.ai_context_picker_open = true;
+                        c.notify();
+                    }
+                }
+            }),
         ];
         let mut s = Self {
             tabs: vec![],
@@ -468,6 +551,10 @@ impl Workbench {
             settings_scroll: ScrollHandle::new(),
             font_picker: None,
             font_picker_anchors: [
+                std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+                std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+                std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+                std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
                 std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
                 std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
                 std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
@@ -543,6 +630,30 @@ impl Workbench {
             s3_public_domain,
             s3_access_key,
             s3_secret_key,
+            ai_key_generation: 0,
+            ai_key_has_saved: false,
+            ai_probe_busy: false,
+            ai_probe_abort: None,
+            ai_probe_status: None,
+            ai_models_busy: false,
+            ai_models_generation: 0,
+            ai_models_fetched: Vec::new(),
+            ai_models_status: None,
+            ai_base_url,
+            ai_api_key,
+            ai_system_prompt,
+            ai_drawer_open: false,
+            ai_drawer_width: super::ai_drawer::AI_DRAWER_WIDTH_DEFAULT,
+            ai_drawer_resizing: false,
+            ai_drawer_resize_hover: false,
+            ai_drawer_resize_anchor: None,
+            ai_context_picker_open: false,
+            ai_chat: crate::ai::ChatConversation::new(),
+            ai_chat_input,
+            ai_chat_scroll: ScrollHandle::new(),
+            ai_chat_busy: false,
+            ai_chat_abort: None,
+            ai_chat_active_turn: None,
             _subscriptions: subscriptions,
             preferences_store: None,
             preferences_generation: 0,
@@ -594,6 +705,7 @@ impl Workbench {
         s.focus_writer(window, cx);
         s.restoring = false;
         s.sync_media_inputs_from_prefs(window, cx);
+        s.sync_ai_inputs_from_prefs(window, cx);
         if !preview {
             s.load_preferences(window, cx);
             s.load_s3_secret(window, cx);
@@ -712,10 +824,11 @@ impl Workbench {
                 .and_then(|f| f.path.parent().map(PathBuf::from));
             writer.image_cache = self.image_cache.clone();
             writer.load_remote_images = self.prefs.media.load_remote_images;
+            writer.ai_enabled = self.prefs.ai.enabled;
         });
         let id = self.next_id;
         self.next_id += 1;
-        let sub = c.subscribe_in(&entity, w, |s, _, event, w, c| {
+        let sub = c.subscribe_in(&entity, w, |s, writer_entity, event, w, c| {
             match event {
                 super::writer::Changed::Code(index) => {
                     s.open_code(*index, w, c);
@@ -755,6 +868,44 @@ impl Workbench {
                             url: url.clone(),
                         },
                         w,
+                        c,
+                    );
+                    return;
+                }
+                super::writer::Changed::InlineAiRun {
+                    generation,
+                    extra_system,
+                    messages,
+                    abort,
+                } => {
+                    s.dispatch_writer_ai_stream(
+                        super::ai_actions::WriterAiJob {
+                            writer: writer_entity.clone(),
+                            generation: *generation,
+                            extra_system: extra_system.clone(),
+                            messages: messages.clone(),
+                            abort: abort.clone(),
+                            ghost_mode: false,
+                        },
+                        c,
+                    );
+                    return;
+                }
+                super::writer::Changed::GhostContinueRun {
+                    generation,
+                    extra_system,
+                    messages,
+                    abort,
+                } => {
+                    s.dispatch_writer_ai_stream(
+                        super::ai_actions::WriterAiJob {
+                            writer: writer_entity.clone(),
+                            generation: *generation,
+                            extra_system: extra_system.clone(),
+                            messages: messages.clone(),
+                            abort: abort.clone(),
+                            ghost_mode: true,
+                        },
                         c,
                     );
                     return;
@@ -1558,6 +1709,7 @@ impl Workbench {
             c,
         );
         self.sync_media_inputs_from_prefs(w, c);
+        self.sync_ai_inputs_from_prefs(w, c);
         self.sync_writers_preferences(c);
     }
     fn apply_active_palette(&mut self, w: &mut Window, c: &mut Context<Self>) {
@@ -1588,12 +1740,14 @@ impl Workbench {
         let auto_pairs = self.prefs.auto_pairs;
         let tab_size = self.prefs.tab_size;
         let load_remote_images = self.prefs.media.load_remote_images;
+        let ai_enabled = self.prefs.ai.enabled;
         for tab in &self.tabs {
             tab.writer.update(c, |writer, c| {
                 writer.palette = p;
                 writer.prose_size = self.prose;
                 writer.line_height_ratio = lh;
                 writer.code_size = code_size;
+                writer.ai_enabled = ai_enabled;
                 writer.column = self.column;
                 writer.serif = self.serif;
                 writer.prose_font = prose_font;
@@ -2183,6 +2337,16 @@ impl Workbench {
                 CommandAction::ToggleSidebar,
             ),
             (
+                "sparkles",
+                if self.ai_drawer_open {
+                    "收起 AI 伴写对话"
+                } else {
+                    "打开 AI 伴写对话"
+                },
+                if mac { "⌘J" } else { "Ctrl+J" },
+                CommandAction::ToggleAiDrawer,
+            ),
+            (
                 "format",
                 if self.show_toolbar {
                     "隐藏格式工具栏"
@@ -2314,6 +2478,7 @@ impl Workbench {
                 self.focus_writer(w, c);
                 c.notify();
             }
+            CommandAction::ToggleAiDrawer => self.toggle_ai_drawer(w, c),
             CommandAction::ToggleToolbar => {
                 self.show_toolbar = !self.show_toolbar;
                 self.focus_writer(w, c);
@@ -2359,6 +2524,7 @@ pub(super) enum CommandAction {
     InsertBlock(usize),
     ExportHtml,
     ToggleSidebar,
+    ToggleAiDrawer,
     ToggleToolbar,
     ToggleSource,
     OpenAppearance,
