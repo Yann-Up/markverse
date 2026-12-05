@@ -4,9 +4,21 @@ updates:
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 3
+    groups:
+      cargo-patch-and-minor:
+        update-types:
+          - minor
+          - patch
+    ignore:
+      # html5ever 0.27.0 requires markup5ever_rcdom 0.3.0; 0.40+unofficial is incompatible.
+      - dependency-name: markup5ever_rcdom
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 3
+    groups:
+      github-actions:
+        patterns:
+          - "*"
