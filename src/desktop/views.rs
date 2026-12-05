@@ -196,13 +196,6 @@ impl Workbench {
             )
             .on_click(cx.listener(move |s, _, w, c| s.set_mode(false, !is_preview, w, c)));
 
-        let sidebar_title = self
-            .folder
-            .as_ref()
-            .and_then(|f| f.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "文档书架".into());
-
         // Centered smart breadcrumb path (ancestors in soft muted ink, filename in crisp ink)
         let mut crumb_inner = div()
             .flex()
@@ -261,11 +254,13 @@ impl Workbench {
         let focus_left_spacer = platform::titlebar_left_inset(is_macos, is_fullscreen, false, true);
         let actions_right_pad = platform::titlebar_right_padding(has_right_controls);
 
+        let show_inline_tabs = multi_tab && !self.focus_mode;
+
         TitleBar::new()
             .h(px(platform::TITLEBAR_HEIGHT))
             .pl_0()
             .border_b_0()
-            .bg(rgb(p.paper))
+            .bg(rgb(if show_inline_tabs { p.rail } else { p.paper }))
             .on_close_window(cx.listener(|s, _, w, c| {
                 if s.request_window_close(w, c) {
                     w.remove_window();
@@ -273,6 +268,7 @@ impl Workbench {
             }))
             .child(
                 div()
+                    .relative()
                     .flex()
                     .items_center()
                     .flex_1()
@@ -312,27 +308,24 @@ impl Workbench {
                                         .pl(px(brand_left_pad))
                                         .pr(px(8.))
                                         .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.))
-                                                .text_size(px(ui - 0.5))
-                                                .font_weight(FontWeight::NORMAL)
-                                                .text_color(rgb(p.muted))
-                                                .child(
-                                                    icon("folder")
-                                                        .with_size(px(14.))
-                                                        .flex_shrink_0(),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .text_ellipsis()
-                                                        .child(sidebar_title),
+                                            button(
+                                                "view-menu",
+                                                "menu",
+                                                format!(
+                                                    "主菜单与视图 ({} 命令面板)",
+                                                    platform::shortcut("P")
                                                 ),
+                                                p,
+                                                cx,
+                                            )
+                                            .compact()
+                                            .quiet()
+                                            .active(matches!(self.panel, Some(Panel::View)))
+                                            .on_click(
+                                                cx.listener(|s, _, w, c| {
+                                                    s.show_panel(Panel::View, w, c)
+                                                }),
+                                            ),
                                         )
                                         .child(
                                             button(
@@ -370,6 +363,24 @@ impl Workbench {
                                 .gap(px(2.))
                                 .child(
                                     button(
+                                        "view-menu",
+                                        "menu",
+                                        format!(
+                                            "主菜单与视图 ({} 命令面板)",
+                                            platform::shortcut("P")
+                                        ),
+                                        p,
+                                        cx,
+                                    )
+                                    .compact()
+                                    .quiet()
+                                    .active(matches!(self.panel, Some(Panel::View)))
+                                    .on_click(
+                                        cx.listener(|s, _, w, c| s.show_panel(Panel::View, w, c)),
+                                    ),
+                                )
+                                .child(
+                                    button(
                                         "sidebar",
                                         "sidebar",
                                         platform::labeled_shortcut("打开文件栏", "\\"),
@@ -405,39 +416,47 @@ impl Workbench {
                         focus_left_spacer > 0.5 && sidebar_w <= 0.5 && self.focus_mode,
                         |d| d.child(div().w(px(focus_left_spacer)).flex_shrink_0()),
                     )
-                    .child(div().flex_1().min_w(px(12.)))
-                    .child(
-                        div()
-                            .id("doc-breadcrumb")
-                            .occlude()
-                            .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |s, _, w, c| {
-                                    s.show_panel(Panel::Document(active_id), w, c)
-                                }),
-                            )
-                            .min_w_0()
+                    .when(show_inline_tabs, |d| {
+                        d.child(self.inline_tab_strip(chrome_opacity, window, cx))
+                            .child(div().w(px(12.)).flex_shrink_0())
+                    })
+                    .when(!show_inline_tabs, |d| {
+                        d.child(div().flex_1().min_w(px(12.)))
                             .child(
-                                Button::new("breadcrumb-trigger")
-                                    .custom(
-                                        ButtonCustomVariant::new(cx)
-                                            .color(transparent_black())
-                                            .foreground(rgb(p.ink).into())
-                                            .hover(rgb(p.hover).into())
-                                            .active(rgb(p.pressed).into()),
+                                div()
+                                    .id("doc-breadcrumb")
+                                    .occlude()
+                                    .on_mouse_down(MouseButton::Left, |_, _, c| {
+                                        c.stop_propagation()
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |s, _, w, c| {
+                                            s.show_panel(Panel::Document(active_id), w, c)
+                                        }),
                                     )
-                                    .h(px(26.))
-                                    .px(px(10.))
-                                    .rounded(px(6.))
-                                    .tooltip(full_tooltip)
-                                    .child(crumb_inner)
-                                    .on_click(cx.listener(move |s, _, w, c| {
-                                        s.show_panel(Panel::Document(active_id), w, c)
-                                    })),
-                            ),
-                    )
-                    .child(div().flex_1().min_w(px(12.)))
+                                    .min_w_0()
+                                    .child(
+                                        Button::new("breadcrumb-trigger")
+                                            .custom(
+                                                ButtonCustomVariant::new(cx)
+                                                    .color(transparent_black())
+                                                    .foreground(rgb(p.ink).into())
+                                                    .hover(rgb(p.hover).into())
+                                                    .active(rgb(p.pressed).into()),
+                                            )
+                                            .h(px(26.))
+                                            .px(px(10.))
+                                            .rounded(px(6.))
+                                            .tooltip(full_tooltip)
+                                            .child(crumb_inner)
+                                            .on_click(cx.listener(move |s, _, w, c| {
+                                                s.show_panel(Panel::Document(active_id), w, c)
+                                            })),
+                                    ),
+                            )
+                            .child(div().flex_1().min_w(px(12.)))
+                    })
                     .child(
                         div()
                             .id("titlebar-actions")
@@ -477,10 +496,34 @@ impl Workbench {
                                 .active(self.search_open)
                                 .on_click(cx.listener(|s, _, w, c| s.open_search(w, c))),
                             )
+                            .child({
+                                use crate::preferences::AppearanceMode;
+                                let (mode_icon, mode_tip, next_mode) = match self.prefs.appearance {
+                                    AppearanceMode::Light => {
+                                        ("sun", "浅色模式（点击切换深色）", AppearanceMode::Dark)
+                                    }
+                                    AppearanceMode::Dark => (
+                                        "moon",
+                                        "深色模式（点击切换跟随系统）",
+                                        AppearanceMode::System,
+                                    ),
+                                    AppearanceMode::System => (
+                                        "appearance",
+                                        "跟随系统（点击切换浅色）",
+                                        AppearanceMode::Light,
+                                    ),
+                                };
+                                button("appearance-cycle", mode_icon, mode_tip, p, cx)
+                                    .compact()
+                                    .quiet()
+                                    .on_click(cx.listener(move |s, _, w, c| {
+                                        s.set_appearance(next_mode, w, c);
+                                    }))
+                            })
                             .child(
                                 button(
                                     "appearance",
-                                    "appearance",
+                                    "settings",
                                     if self.prefs.language == crate::preferences::UiLanguage::En {
                                         platform::labeled_shortcut("Settings", ",")
                                     } else {
@@ -497,19 +540,12 @@ impl Workbench {
                                 ),
                             )
                             .child(
-                                button(
-                                    "view-menu",
-                                    "more",
-                                    format!("更多选项 ({} 命令面板)", platform::shortcut("P")),
-                                    p,
-                                    cx,
-                                )
-                                .compact()
-                                .quiet()
-                                .active(matches!(self.panel, Some(Panel::View)))
-                                .on_click(
-                                    cx.listener(|s, _, w, c| s.show_panel(Panel::View, w, c)),
-                                ),
+                                button("github-repo", "github", "GitHub 开源仓库", p, cx)
+                                    .compact()
+                                    .quiet()
+                                    .on_click(cx.listener(|_, _, _, c| {
+                                        c.open_url("https://github.com/markverse-app/markverse");
+                                    })),
                             )
                             .when(has_right_controls, |d| {
                                 d.child(div().w(px(1.)).h(px(14.)).ml(px(5.)).mr(px(2.)).bg(Hsla {
@@ -521,22 +557,16 @@ impl Workbench {
             )
     }
 
-    /// Conditional secondary multi-tab strip shown ONLY when 2+ documents are open.
-    /// Lives cleanly below the centered breadcrumb titlebar so tabs never fight window controls.
-    fn tab_strip(
+    /// Inline multi-tab strip embedded directly inside the unified TitleBar when
+    /// 2+ documents are open (Obsidian / Chrome folder-tab silhouette).
+    fn inline_tab_strip(
         &self,
         chrome_opacity: f32,
-        progress: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = self.p();
         let ui = f32::from(self.prefs.ui_scale);
-        let shift = if cx.reduce_motion() {
-            0.
-        } else {
-            (1. - progress) * -4.
-        };
         let tabs = self
             .tabs
             .iter()
@@ -554,19 +584,19 @@ impl Workbench {
                 let bg = motion::transition(
                     ElementId::from(("tab-color", id)),
                     if active {
-                        Hsla {
-                            a: if p.dark { 0.42 } else { 0.52 },
-                            ..rgb(p.rail).into()
-                        }
+                        rgb(p.paper).into()
                     } else if hovered {
                         Hsla {
                             a: 0.65,
                             ..rgb(p.hover).into()
                         }
                     } else {
-                        transparent_black()
+                        Hsla {
+                            a: 0.0,
+                            ..rgb(p.hover).into()
+                        }
                     },
-                    Transition::new(Duration::from_millis(100)),
+                    Transition::new(Duration::from_millis(90)),
                     window,
                     cx,
                 );
@@ -585,19 +615,52 @@ impl Workbench {
                 let close_icon = if dirty && !hovered { "dirty" } else { "close" };
                 div()
                     .id(("tab", id))
+                    .occlude()
                     .relative()
-                    .h(px(32.))
+                    .h(px(33.))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
+                    .rounded_tl(px(10.))
+                    .rounded_tr(px(10.))
+                    .rounded_bl(px(0.))
+                    .rounded_br(px(0.))
                     .bg(bg)
+                    .when(active, |d| {
+                        // Silky Chrome/Edge-style inverted concave bottom fillets (11px) on
+                        // both sides of the active tab so it flares seamlessly into the page.
+                        d.child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left(px(-11.))
+                                .size(px(11.))
+                                .bg(rgb(p.paper))
+                                .child(div().size_full().rounded_br(px(11.)).bg(rgb(p.rail))),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .right(px(-11.))
+                                .size(px(11.))
+                                .bg(rgb(p.paper))
+                                .child(div().size_full().rounded_bl(px(11.)).bg(rgb(p.rail))),
+                        )
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
                     .on_hover(cx.listener(move |s, is_hovered: &bool, _, c| {
-                        if *is_hovered {
-                            s.hovered_tab = Some(id);
+                        let next = if *is_hovered {
+                            Some(id)
                         } else if s.hovered_tab == Some(id) {
-                            s.hovered_tab = None;
+                            None
+                        } else {
+                            s.hovered_tab
+                        };
+                        if next != s.hovered_tab {
+                            s.hovered_tab = next;
+                            c.notify();
                         }
-                        c.notify();
                     }))
                     .on_mouse_down(
                         MouseButton::Middle,
@@ -652,38 +715,18 @@ impl Workbench {
                             .on_click(cx.listener(move |s, _, w, c| s.request_close(index, w, c))),
                         ),
                     )
-                    .when(active, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .bottom(px(0.))
-                                .left(px(10.))
-                                .right(px(10.))
-                                .h(px(2.))
-                                .rounded_full()
-                                .bg(rgb(p.accent)),
-                        )
-                    })
             })
             .collect::<Vec<_>>();
 
         div()
             .id("tab-strip")
-            .relative()
-            .top(px(shift))
-            .h(px(33.))
-            .flex_shrink_0()
-            .px(px(10.))
-            .bg(rgb(p.paper))
-            .border_t_1()
-            .border_b_1()
-            .border_color(Hsla {
-                a: 0.48 * chrome_opacity * progress,
-                ..rgb(p.edge).into()
-            })
-            .opacity(chrome_opacity * progress)
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .pt(px(7.))
+            .pl(px(6.))
             .flex()
-            .items_center()
+            .items_end()
             .child(
                 div()
                     .id("tabs")
@@ -691,9 +734,10 @@ impl Workbench {
                     .flex_1()
                     .min_w_0()
                     .h_full()
+                    .px(px(11.))
                     .flex()
-                    .items_center()
-                    .gap(px(2.))
+                    .items_end()
+                    .gap(px(6.))
                     .overflow_x_scroll()
                     .track_scroll(&self.tab_scroll)
                     .on_scroll(cx.listener(|s, ev: &ScrollEvent, _w, c| {
@@ -715,11 +759,15 @@ impl Workbench {
             )
             .child(
                 div()
+                    .id("tab-strip-actions")
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+                    .h(px(33.))
                     .pl(px(6.))
                     .ml(px(2.))
                     .border_l_1()
                     .border_color(Hsla {
-                        a: 0.42 * chrome_opacity * progress,
+                        a: 0.42 * chrome_opacity,
                         ..rgb(p.edge).into()
                     })
                     .flex_shrink_0()
@@ -1994,14 +2042,6 @@ impl Render for Workbench {
                 cx,
             )
         };
-        let show_tabs = self.tabs.len() > 1 && !self.focus_mode;
-        let tab_presence = Presence::new("tab-strip-presence", show_tabs)
-            .transition(Transition::new(Duration::from_millis(if show_tabs {
-                140
-            } else {
-                90
-            })))
-            .sample(window, cx);
         let peek_open = has_headings
             && !self.focus_mode
             && !wide_toc_open
@@ -2226,14 +2266,6 @@ impl Render for Workbench {
                             .flex()
                             .flex_col()
                             .bg(rgb(p.paper))
-                            .when(tab_presence.should_render(), |d| {
-                                d.child(self.tab_strip(
-                                    chrome_opacity,
-                                    tab_presence.progress,
-                                    window,
-                                    cx,
-                                ))
-                            })
                             .when(self.show_toolbar && !self.focus_mode, |d| {
                                 d.child(self.toolbar(cx))
                             })

@@ -495,7 +495,13 @@ impl Workbench {
             // ── Anchored floating menus (UiMenu + UiMenuRow + UiKbd) ─────────
             Panel::View => {
                 let width = 304.0;
-                let anchor = point(viewport.width - px(width + 16.), px(48.));
+                let left_x = platform::titlebar_left_inset(
+                    cfg!(target_os = "macos"),
+                    window.is_fullscreen(),
+                    self.sidebar,
+                    false,
+                );
+                let anchor = point(px(left_x), px(44.));
                 let writer = self.writer();
                 let writer = writer.read(cx);
                 let source = writer.editor.source_mode();
@@ -715,6 +721,13 @@ impl Workbench {
                 )
                 .on_key_down(make_menu_keys(true));
 
+                let mut tab_rows = div()
+                    .id("tabs-popover-list")
+                    .max_h(px(360.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col();
+
                 for (index, tab) in self.tabs.iter().enumerate() {
                     let detail = tab
                         .path
@@ -736,7 +749,7 @@ impl Workbench {
                         rgb(p.hover).into()
                     };
                     let hover_cb = hover_sync(index);
-                    menu = menu.child(
+                    tab_rows = tab_rows.child(
                         div()
                             .id(("all-tab-wrap", tab.id))
                             .w_full()
@@ -814,6 +827,44 @@ impl Workbench {
                             ),
                     );
                 }
+                let active_idx = self.active;
+                let has_multi = self.tabs.len() > 1;
+                menu = menu.child(tab_rows).when(has_multi, |m| {
+                    m.separator(p).child(
+                        div()
+                            .w_full()
+                            .px(px(4.))
+                            .py(px(2.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.))
+                            .child(
+                                UiButton::new("tabs-close-others", "关闭其他", p)
+                                    .tone(ButtonTone::Ghost)
+                                    .scale(ButtonScale::Sm)
+                                    .on_click(cx.listener(move |s, _, w, c| {
+                                        s.close_other_tabs(active_idx, w, c);
+                                    })),
+                            )
+                            .child(
+                                UiButton::new("tabs-close-right", "关闭右侧", p)
+                                    .tone(ButtonTone::Ghost)
+                                    .scale(ButtonScale::Sm)
+                                    .on_click(cx.listener(move |s, _, w, c| {
+                                        s.close_tabs_right(active_idx, w, c);
+                                    })),
+                            )
+                            .child(
+                                UiButton::new("tabs-close-clean", "关闭未修改", p)
+                                    .tone(ButtonTone::Ghost)
+                                    .scale(ButtonScale::Sm)
+                                    .on_click(cx.listener(|s, _, w, c| {
+                                        s.close_clean_tabs(w, c);
+                                    })),
+                            ),
+                    )
+                });
                 menu.into_any_element()
             }
 
@@ -887,7 +938,31 @@ impl Workbench {
                                 .on_click(
                                     cx.listener(move |s, _, w, c| s.request_close(index, w, c)),
                                 ),
-                        );
+                        )
+                        .when(self.tabs.len() > 1, |m| {
+                            m.child(
+                                UiMenuRow::new("context-close-others", "关闭其他标签", p)
+                                    .icon("close")
+                                    .on_click(cx.listener(move |s, _, w, c| {
+                                        s.close_other_tabs(index, w, c);
+                                    })),
+                            )
+                            .child(
+                                UiMenuRow::new("context-close-right", "关闭右侧标签", p)
+                                    .icon("close")
+                                    .disabled(index + 1 >= self.tabs.len())
+                                    .on_click(cx.listener(move |s, _, w, c| {
+                                        s.close_tabs_right(index, w, c);
+                                    })),
+                            )
+                            .child(
+                                UiMenuRow::new("context-close-clean", "关闭所有未修改标签", p)
+                                    .icon("close")
+                                    .on_click(cx.listener(|s, _, w, c| {
+                                        s.close_clean_tabs(w, c);
+                                    })),
+                            )
+                        });
                 }
                 menu.into_any_element()
             }
