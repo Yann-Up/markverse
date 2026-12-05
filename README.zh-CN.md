@@ -1,6 +1,7 @@
 # MarkVerse
 
 > **落笔如诗，存稿如初。**
+> 纯 Rust 与 GPUI 原生驱动，轻如一页纸。
 
 [English](README.md) · [写作指南](docs/writing.md) · [构建说明](docs/development/setup.md)
 

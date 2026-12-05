@@ -1,6 +1,7 @@
 # MarkVerse
 
 > **Write like poetry. Save as plain text.**
+> Pure Rust & GPUI — light as a single sheet of paper.
 
 [简体中文](README.zh-CN.md) · [Writing guide](docs/writing.md) · [Build instructions](docs/development/setup.md)
 
