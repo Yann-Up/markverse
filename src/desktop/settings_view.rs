@@ -1,6 +1,6 @@
 use super::assets::icon;
 use super::theme::{
-    Palette, THEME_FAMILIES, curated_code_fonts, curated_prose_fonts, curated_ui_fonts,
+    Palette, all_theme_families, curated_code_fonts, curated_prose_fonts, curated_ui_fonts,
     default_mono_font, default_prose_font, default_serif_font, default_ui_font, installed_fonts,
     resolve_code_font, resolve_prose_font, resolve_ui_font,
 };
@@ -872,6 +872,32 @@ impl Workbench {
                         fp,
                     ))
                     .child(self.theme_swatch_grid(en, cx))
+                    .child(setting_row(
+                        if en {
+                            "Custom Themes"
+                        } else {
+                            "自定义主题"
+                        },
+                        if en {
+                            "Drop .toml palette files into the themes folder and restart MarkVerse"
+                        } else {
+                            "将 .toml 配色文件放入主题目录后重启生效（附示例模板）"
+                        },
+                        fp,
+                        UiButton::new(
+                            "settings-open-themes-dir",
+                            if en {
+                                "Open Folder"
+                            } else {
+                                "打开主题目录"
+                            },
+                            fp,
+                        )
+                        .scale(ButtonScale::Sm)
+                        .tone(ButtonTone::Secondary)
+                        .icon("folder")
+                        .on_click(cx.listener(|s, _, _, c| s.open_custom_themes_folder(c))),
+                    ))
                     .child(div().h(px(6.)))
                     .child(setting_row(
                         if en { "Language" } else { "界面语言" },
@@ -2760,7 +2786,7 @@ impl Workbench {
             .absolute()
             .inset_0()
             .bg(Hsla {
-                a: progress * if base.dark { 0.48 } else { 0.20 },
+                a: progress * if base.dark { 0.36 } else { 0.14 },
                 ..rgb(0x000000).into()
             })
             .flex()
@@ -2775,7 +2801,7 @@ impl Workbench {
 
     fn theme_swatch_grid(&self, en: bool, cx: &mut Context<Self>) -> Div {
         let mut grid = div().flex().flex_wrap().gap(px(10.)).pb(px(6.));
-        for (index, family) in THEME_FAMILIES.iter().enumerate() {
+        for (index, family) in all_theme_families().iter().enumerate() {
             let theme = family.resolve(self.dark);
             let selected = self.palette == index;
             let hovered = self.hovered_theme == Some(index);

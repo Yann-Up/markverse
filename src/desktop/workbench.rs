@@ -1,6 +1,6 @@
 use super::{
     sample_document,
-    theme::{Palette, THEME_FAMILIES, family_index, resolve_palette},
+    theme::{Palette, all_theme_families, family_index, resolve_palette},
     writer::Writer,
 };
 use crate::preferences::{
@@ -199,6 +199,8 @@ pub struct Workbench {
     pub(super) files: Vec<FolderEntry>,
     pub(super) folder_filter: Entity<InputState>,
     pub(super) recent_filter: Entity<InputState>,
+    pub(super) file_tree_focus: FocusHandle,
+    pub(super) file_tree_cursor: Option<usize>,
     pub(super) collapsed: std::collections::HashSet<PathBuf>,
     pub(super) sec_open_collapsed: bool,
     pub(super) sec_folder_collapsed: bool,
@@ -319,7 +321,8 @@ impl Workbench {
         self.preferences_writing = true;
         let generation = self.preferences_generation;
         let mut prefs = self.prefs.clone();
-        prefs.theme = THEME_FAMILIES[self.palette].id.into();
+        let families = all_theme_families();
+        prefs.theme = families.get(self.palette).unwrap_or(&families[0]).id.into();
         prefs.prose = self.prose as u8;
         prefs.column = self.column as u16;
         prefs.sidebar_width = self.sidebar_width.round().clamp(
@@ -690,6 +693,8 @@ impl Workbench {
             files: vec![],
             folder_filter,
             recent_filter,
+            file_tree_focus: cx.focus_handle(),
+            file_tree_cursor: None,
             collapsed: Default::default(),
             sec_open_collapsed: false,
             sec_folder_collapsed: false,
@@ -1573,9 +1578,18 @@ impl Workbench {
     fn find_matches(&mut self, c: &mut Context<Self>) {
         let query = self.search.read(c).value();
         let writer = self.writer();
-        let source = writer.read(c).editor.document.source();
-        self.search_options.reconcile(source);
-        match self.search_options.matches(source, query.as_str()) {
+        let prose_mode = writer.read(c).is_prose_mode();
+        let outcome = if prose_mode {
+            writer
+                .read(c)
+                .prose
+                .find_visual_matches(&self.search_options, query.as_str())
+        } else {
+            let source = writer.read(c).editor.document.source();
+            self.search_options.reconcile(source);
+            self.search_options.matches(source, query.as_str())
+        };
+        match outcome {
             Ok(matches) => {
                 self.matches = matches;
                 self.search_error = None;
@@ -1590,8 +1604,16 @@ impl Workbench {
     }
     fn reveal_match(&mut self, w: &mut Window, c: &mut Context<Self>) {
         if let Some(range) = self.matches.get(self.match_index).cloned() {
-            self.writer()
-                .update(c, |writer, c| writer.select_source(range, w, c));
+            self.writer().update(c, |writer, c| {
+                if writer.is_prose_mode() {
+                    writer.prose.set_text_selection(range.start, range.end);
+                    writer.caret_placed = true;
+                    writer.reveal = true;
+                    c.notify();
+                } else {
+                    writer.select_source(range, w, c);
+                }
+            });
         }
     }
     pub(super) fn next_match(&mut self, forward: bool, w: &mut Window, c: &mut Context<Self>) {
@@ -1612,6 +1634,22 @@ impl Workbench {
         }
         let replacement = self.replace.read(c).value().to_string();
         let entity = self.writer();
+        if entity.read(c).is_prose_mode() {
+            let targets: Vec<std::ops::Range<usize>> = if all {
+                self.matches.clone()
+            } else if let Some(r) = self.matches.get(self.match_index).cloned() {
+                vec![r]
+            } else {
+                return;
+            };
+            self.writer().update(c, |writer, c| {
+                if writer.prose.replace_visual_matches(&targets, &replacement) {
+                    writer.after_prose_edit(w, c);
+                }
+            });
+            self.find_matches(c);
+            return;
+        }
         let result = self.search_options.replacement(
             entity.read(c).editor.document.source(),
             self.search.read(c).value().as_str(),
@@ -1631,9 +1669,6 @@ impl Workbench {
             writer.editor.cancel_composition();
             let _ = writer.editor.document.replace(range, &replacement);
             writer.editor.reproject();
-            if writer.is_prose_mode() {
-                writer.replace_prose_from_source();
-            }
             writer.select_source(writer.editor.document.selection().range(), w, c);
         });
         self.find_matches(c);
@@ -1928,8 +1963,9 @@ impl Workbench {
         }
     }
     pub fn set_palette(&mut self, index: usize, w: &mut Window, c: &mut Context<Self>) {
-        self.palette = index.min(THEME_FAMILIES.len() - 1);
-        self.prefs.theme = THEME_FAMILIES[self.palette].id.into();
+        let families = all_theme_families();
+        self.palette = index.min(families.len().saturating_sub(1));
+        self.prefs.theme = families[self.palette].id.into();
         self.apply_active_palette(w, c);
         self.persist_preferences(c);
     }
@@ -2143,8 +2179,119 @@ impl Workbench {
         c.notify();
         self.persist_preferences(c);
     }
+    pub(super) fn visible_folder_file_indices(&self, cx: &App) -> Vec<usize> {
+        let query = self.folder_filter.read(cx).value().trim().to_lowercase();
+        let mut out = Vec::new();
+        for (index, file) in self.files.iter().enumerate() {
+            if !query.is_empty() {
+                let rel = self
+                    .folder
+                    .as_ref()
+                    .and_then(|root| file.path.strip_prefix(root).ok())
+                    .unwrap_or(&file.path);
+                if !rel.to_string_lossy().to_lowercase().contains(&query) {
+                    continue;
+                }
+            }
+            if query.is_empty()
+                && self
+                    .collapsed
+                    .iter()
+                    .any(|dir| dir != &file.path && file.path.starts_with(dir))
+            {
+                continue;
+            }
+            out.push(index);
+        }
+        out
+    }
+
+    pub(super) fn handle_file_tree_key(
+        &mut self,
+        event: &KeyDownEvent,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        let visible = self.visible_folder_file_indices(c);
+        if visible.is_empty() {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        match key {
+            "down" => {
+                let next = match self.file_tree_cursor {
+                    Some(cur) => (cur + 1).min(visible.len() - 1),
+                    None => 0,
+                };
+                self.file_tree_cursor = Some(next);
+                c.stop_propagation();
+                c.notify();
+            }
+            "up" => {
+                let next = match self.file_tree_cursor {
+                    Some(cur) => cur.saturating_sub(1),
+                    None => visible.len() - 1,
+                };
+                self.file_tree_cursor = Some(next);
+                c.stop_propagation();
+                c.notify();
+            }
+            "right" => {
+                if let Some(pos) = self.file_tree_cursor
+                    && let Some(&file_idx) = visible.get(pos)
+                    && let Some(file) = self.files.get(file_idx)
+                    && file.directory
+                    && self.collapsed.remove(&file.path)
+                {
+                    c.stop_propagation();
+                    c.notify();
+                }
+            }
+            "left" => {
+                if let Some(pos) = self.file_tree_cursor
+                    && let Some(&file_idx) = visible.get(pos)
+                    && let Some(file) = self.files.get(file_idx)
+                    && file.directory
+                    && self.collapsed.insert(file.path.clone())
+                {
+                    c.stop_propagation();
+                    c.notify();
+                }
+            }
+            "enter" | "space" => {
+                if let Some(pos) = self.file_tree_cursor
+                    && let Some(&file_idx) = visible.get(pos)
+                    && let Some(file) = self.files.get(file_idx).cloned()
+                {
+                    c.stop_propagation();
+                    if file.directory {
+                        if !self.collapsed.remove(&file.path) {
+                            self.collapsed.insert(file.path);
+                        }
+                        c.notify();
+                    } else {
+                        let keep_write = !self.writer().read(c).read_only;
+                        self.open_path_with_mode(file.path, !keep_write, w, c);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn resize_prose(&mut self, delta: f32, c: &mut Context<Self>) {
         self.prose = (self.prose + delta).clamp(14., 24.);
+        for t in &self.tabs {
+            t.writer.update(c, |w, c| {
+                w.prose_size = self.prose;
+                c.notify();
+            });
+        }
+        c.notify();
+        self.persist_preferences(c);
+    }
+    pub(super) fn reset_prose_size(&mut self, c: &mut Context<Self>) {
+        self.prose = 16.0;
         for t in &self.tabs {
             t.writer.update(c, |w, c| {
                 w.prose_size = self.prose;
@@ -2396,6 +2543,46 @@ impl Workbench {
         })
         .detach();
     }
+    pub(super) fn open_custom_themes_folder(&mut self, cx: &mut Context<Self>) {
+        if self.ephemeral {
+            self.notice = Some("预览模式下不访问本地主题目录".into());
+            cx.notify();
+            return;
+        }
+        let Some(dir) = crate::preferences::themes_dir() else {
+            self.notice = Some("无法定位本地配置目录".into());
+            cx.notify();
+            return;
+        };
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.notice = Some(format!("无法创建主题目录：{err}"));
+            cx.notify();
+            return;
+        }
+        let sample = dir.join("nord-paper.toml.example");
+        if !sample.exists() {
+            let template = r##"# Rename this file to `nord-paper.toml` and restart MarkVerse to load it.
+id = "nord-paper"
+name = "北欧纸"
+name_en = "Nord Paper"
+
+[light]
+paper = "#f7f9fc"
+rail = "#ecf0f6"
+ink = "#2e3440"
+accent = "#5e81ac"
+
+[dark]
+paper = "#2e3440"
+rail = "#252a34"
+ink = "#eceff4"
+accent = "#88c0d0"
+"##;
+            let _ = std::fs::write(&sample, template);
+        }
+        self.reveal_in_file_manager(&dir);
+    }
+
     pub(super) fn reveal_in_file_manager(&self, path: &std::path::Path) {
         #[cfg(target_os = "windows")]
         {
@@ -3304,7 +3491,7 @@ impl Workbench {
                 action: CommandAction::SetAppearance(mode),
             });
         }
-        for (idx, family) in THEME_FAMILIES.iter().enumerate() {
+        for (idx, family) in all_theme_families().iter().enumerate() {
             items.push(CommandItem {
                 icon: "appearance",
                 category: "主题",
@@ -3320,11 +3507,33 @@ impl Workbench {
             });
         }
 
-        if query.is_empty() {
-            items
+        // Support Raycast/VS Code style prefix scopes: `>` commands, `#` headings, `@` documents.
+        let (scope, rest) = if let Some(r) = query.strip_prefix('>') {
+            (Some("cmd"), r.trim())
+        } else if let Some(r) = query.strip_prefix('#') {
+            (Some("heading"), r.trim())
+        } else if let Some(r) = query.strip_prefix('@') {
+            (Some("doc"), r.trim())
         } else {
-            let tokens: Vec<&str> = query.split_whitespace().collect();
-            items
+            (None, query.as_str())
+        };
+        let scoped: Vec<CommandItem> = match scope {
+            Some("cmd") => items
+                .into_iter()
+                .filter(|i| matches!(i.category, "命令" | "外观" | "主题"))
+                .collect(),
+            Some("heading") => items.into_iter().filter(|i| i.category == "大纲").collect(),
+            Some("doc") => items
+                .into_iter()
+                .filter(|i| matches!(i.category, "标签" | "文档" | "文件" | "最近"))
+                .collect(),
+            _ => items,
+        };
+        if rest.is_empty() {
+            scoped
+        } else {
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            scoped
                 .into_iter()
                 .filter(|item| {
                     let hay = format!(
