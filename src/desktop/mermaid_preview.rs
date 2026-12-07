@@ -397,7 +397,7 @@ pub(super) fn render_mermaid_preview(
                         .text_color(rgb(p.muted))
                         .opacity(0.)
                         .group_hover(group_id, |s| s.opacity(1.))
-                        .child("Mermaid · 点击编辑"),
+                        .child(crate::i18n::current().mermaid_click_edit),
                 )
             })
             .into_any_element(),
