@@ -103,8 +103,8 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  draft-release:
-    name: Publish draft GitHub Release
+  publish-release:
+    name: Publish GitHub Release
     needs: package
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -121,12 +121,16 @@ jobs:
         run: |
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: Create draft release
+      - name: Publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
+          EXTRA_FLAGS=""
+          if [[ "$TAG" == *-* ]]; then
+            EXTRA_FLAGS="--prerelease"
+          fi
           gh release create "$TAG" dist/* \
-            --draft \
+            $EXTRA_FLAGS \
             --title "MarkVerse $TAG" \
             --generate-notes
