@@ -9,19 +9,23 @@ use super::ui::{
     UiSegmented, UiSelectPopover, UiSelectTrigger, UiStepper, UiSwitch, UiTextArea, UiTextField,
 };
 use super::views::button;
-use super::workbench::{FontPickerTarget, Workbench};
+use super::workbench::{FontPickerTarget, Panel, UpdateDownloadState, Workbench};
 use crate::ai::{AI_PRESETS, AiProtocol, ai_preset};
 use crate::media::{S3_PRESETS, preview_local_markdown_path, s3_preset};
 use crate::preferences::{
     AiProviderPresetId, AppearanceMode, ImageNamingRule, ImageStorageMode, LineEndingPref,
     LocalImageLayout, ProseFont, S3PresetId, UiLanguage,
 };
+use crate::updater::{CURRENT_VERSION, SemVer, UpdateSource, find_latest_update, format_bytes};
 use gpui_kit::{
     component::{
-        Sizable,
+        ActiveTheme, Disableable, Sizable,
         button::{Button, ButtonVariants},
+        collapsible::Collapsible,
         group_box::{GroupBox, GroupBoxVariants},
+        progress::Progress,
         scroll::ScrollableElement,
+        spinner::Spinner,
     },
     prelude::*,
     *,
@@ -583,7 +587,7 @@ impl Workbench {
             (1. - progress) * if interactive { -5. } else { -2. }
         };
 
-        let tabs: [(&str, &str, &str); 7] = [
+        let tabs: [(&str, &str, &str); 8] = [
             ("appearance", t.set_tab_appearance, t.set_tab_appearance_sub),
             ("paragraph", t.set_tab_typography, t.set_tab_typography_sub),
             ("read", t.set_tab_reading, t.set_tab_reading_sub),
@@ -591,6 +595,7 @@ impl Workbench {
             ("image", t.set_tab_media, t.set_tab_media_sub),
             ("sparkles", t.set_tab_ai, t.set_tab_ai_sub),
             ("folder", t.set_tab_files, t.set_tab_files_sub),
+            ("refresh", t.set_tab_updates, t.set_tab_updates_sub),
         ];
 
         let active_tab = self.settings_tab.min(tabs.len() - 1);
@@ -688,6 +693,13 @@ impl Workbench {
                         s.settings_tab = idx;
                         s.font_picker = None;
                         s.settings_scroll.set_offset(point(px(0.), px(0.)));
+                        if idx == 7
+                            && s.update.fetched_source.is_none()
+                            && !s.update.checking
+                            && !s.ephemeral
+                        {
+                            s.check_for_updates(c);
+                        }
                         c.notify();
                     })),
             );
@@ -1927,7 +1939,7 @@ impl Workbench {
                         );
                 }
             }
-            _ => {
+            6 => {
                 // ── Tab 6: 文件与快捷键 ──────────────────────────────────────
                 let mod_key = if cfg!(target_os = "macos") {
                     "⌘"
@@ -2074,6 +2086,479 @@ impl Workbench {
                 body = body
                     .child(section_heading(t.set_sec_shortcuts, fp))
                     .child(grid);
+            }
+            _ => {
+                // ── Tab 7: 软件更新（更新源切换、下载校验与版本更新日志）────────
+                let source = self.prefs.update_source;
+                let current_ver = SemVer::current();
+                let latest_update = find_latest_update(
+                    &self.update.releases,
+                    &current_ver,
+                    self.prefs.update_include_prerelease,
+                );
+                let latest_tag = latest_update.map(|r| r.tag_name.clone());
+                let is_downloading = matches!(
+                    self.update.download,
+                    UpdateDownloadState::Downloading { .. }
+                );
+
+                let status_note: AnyElement = if self.update.checking {
+                    div().into_any_element()
+                } else if let Some(ref tag) = latest_tag {
+                    div()
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded_full()
+                        .bg(fp.accent_soft(if fp.dark { 0.22 } else { 0.12 }))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(fp.accent))
+                        .child(div().size(px(6.)).rounded_full().bg(rgb(fp.accent)))
+                        .child(format!("{} {tag}", t.upd_new_available))
+                        .into_any_element()
+                } else if self.update.fetched_source.is_some() && self.update.error.is_none() {
+                    let ok_rgb = if fp.dark { 0x4ade80 } else { 0x15803d };
+                    div()
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded_full()
+                        .bg(Hsla {
+                            a: if fp.dark { 0.16 } else { 0.11 },
+                            ..rgb(0x16a34a).into()
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(ok_rgb))
+                        .child(div().size(px(6.)).rounded_full().bg(rgb(ok_rgb)))
+                        .child(t.upd_up_to_date)
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                };
+
+                let check_btn: AnyElement = if self.update.checking {
+                    Button::new("upd-check-btn")
+                        .outline()
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded(px(7.))
+                        .disabled(true)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(px(12.))
+                                .text_color(rgb(fp.muted))
+                                .child(Spinner::new().xsmall())
+                                .child(t.upd_check_now),
+                        )
+                        .into_any_element()
+                } else {
+                    UiButton::new("upd-check-btn", t.upd_check_now, fp)
+                        .scale(ButtonScale::Sm)
+                        .tone(ButtonTone::Secondary)
+                        .icon("refresh")
+                        .disabled(is_downloading)
+                        .on_click(cx.listener(|s, _, _, c| s.check_for_updates(c)))
+                        .into_any_element()
+                };
+
+                let mut action_row = div().flex().items_center().gap(px(8.)).child(check_btn);
+
+                match &self.update.download {
+                    UpdateDownloadState::Ready { .. } => {
+                        action_row = action_row.child(
+                            UiButton::new("upd-install-btn", t.upd_restart_to_update, fp)
+                                .scale(ButtonScale::Sm)
+                                .tone(ButtonTone::Primary)
+                                .on_click(cx.listener(|s, _, w, c| {
+                                    s.show_panel(Panel::UpdateCenter, w, c);
+                                })),
+                        );
+                    }
+                    UpdateDownloadState::Downloading { .. } => {
+                        action_row = action_row.child(
+                            UiButton::new("upd-progress-btn", t.upd_center_title, fp)
+                                .scale(ButtonScale::Sm)
+                                .tone(ButtonTone::Primary)
+                                .on_click(cx.listener(|s, _, w, c| {
+                                    s.show_panel(Panel::UpdateCenter, w, c);
+                                })),
+                        );
+                    }
+                    UpdateDownloadState::Idle | UpdateDownloadState::Error(_)
+                        if latest_update.is_some() =>
+                    {
+                        action_row = action_row.child(
+                            UiButton::new("upd-download-btn", t.upd_download_install, fp)
+                                .scale(ButtonScale::Sm)
+                                .tone(ButtonTone::Primary)
+                                .on_click(cx.listener(|s, _, w, c| {
+                                    s.show_panel(Panel::UpdateCenter, w, c);
+                                })),
+                        );
+                    }
+                    _ => {}
+                }
+
+                let mut status_group = setting_group(
+                    "set-grp-update-status",
+                    Some(t.set_sec_update_status.into()),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .py(px(10.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(fp.ink))
+                                        .child(format!("MarkVerse v{CURRENT_VERSION}")),
+                                )
+                                .child(status_note),
+                        )
+                        .child(action_row),
+                );
+
+                if let UpdateDownloadState::Downloading {
+                    tag,
+                    downloaded,
+                    total,
+                } = &self.update.download
+                {
+                    let pct = if *total > 0 {
+                        ((*downloaded as f64 / *total as f64) * 100.0).clamp(0.0, 100.0) as f32
+                    } else {
+                        0.0
+                    };
+                    let detail = if *total > 0 {
+                        format!(
+                            "{} {tag} — {} / {} ({:.0}%)",
+                            t.upd_downloading,
+                            format_bytes(*downloaded),
+                            format_bytes(*total),
+                            pct
+                        )
+                    } else {
+                        format!(
+                            "{} {tag} — {}",
+                            t.upd_downloading,
+                            format_bytes(*downloaded)
+                        )
+                    };
+                    status_group = status_group.child(
+                        div()
+                            .w_full()
+                            .pb(px(10.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(fp.muted))
+                                    .child(detail),
+                            )
+                            .child(
+                                Progress::new("upd-download-progress")
+                                    .small()
+                                    .value(pct)
+                                    .loading(*total == 0),
+                            ),
+                    );
+                }
+
+                if let Some(err) = self.update.error.as_deref() {
+                    status_group = status_group.child(div().pb(px(8.)).child(UiInlineNotice::new(
+                        "upd-fetch-error",
+                        FeedbackTone::Error,
+                        err.to_owned(),
+                        fp,
+                    )));
+                } else if let UpdateDownloadState::Error(ref err) = self.update.download {
+                    status_group = status_group.child(div().pb(px(8.)).child(UiInlineNotice::new(
+                        "upd-download-error",
+                        FeedbackTone::Error,
+                        err.clone(),
+                        fp,
+                    )));
+                } else if let Some(rel) = latest_update
+                    && rel.current_platform_asset().is_none()
+                {
+                    status_group = status_group.child(div().pb(px(8.)).child(UiInlineNotice::new(
+                        "upd-no-asset-info",
+                        FeedbackTone::Info,
+                        t.upd_no_platform_asset,
+                        fp,
+                    )));
+                }
+
+                // ── Update Source & Channel ─────────────────────────────────
+                let config_group = setting_group(
+                    "set-grp-update-config",
+                    Some(t.set_sec_update_config.into()),
+                )
+                .child(setting_row(
+                    t.upd_source_label,
+                    t.upd_source_desc,
+                    fp,
+                    UiSegmented::render(
+                        "update-source",
+                        &[
+                            (t.upd_source_github, UpdateSource::GitHub),
+                            (t.upd_source_cnb, UpdateSource::Cnb),
+                        ],
+                        source,
+                        fp,
+                        |s: &mut Self, src, _, c| s.set_update_source(src, c),
+                        window,
+                        cx,
+                    ),
+                ))
+                .child(
+                    setting_row(
+                        t.upd_prerelease_label,
+                        t.upd_prerelease_desc,
+                        fp,
+                        UiSwitch::new(
+                            "upd-prerelease-switch",
+                            self.prefs.update_include_prerelease,
+                            t.upd_prerelease_label,
+                            fp,
+                        )
+                        .on_click(cx.listener(|s, _, _, c| s.toggle_update_prerelease(c))),
+                    )
+                    .border_b_0(),
+                );
+
+                // ── Release Changelog List (follows selected UpdateSource) ──
+                let web_url = source.releases_web_url();
+                let changelog_header = div()
+                    .w_full()
+                    .pt(px(14.))
+                    .pb(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(fp.muted))
+                            .child(t.set_sec_changelog),
+                    )
+                    .child(
+                        UiButton::new("upd-open-releases-web", t.upd_open_release_page, fp)
+                            .scale(ButtonScale::Sm)
+                            .tone(ButtonTone::Ghost)
+                            .icon("link")
+                            .on_click(cx.listener(move |_, _, _, c| {
+                                c.open_url(web_url);
+                            })),
+                    );
+
+                let mut changelog_group = setting_group("set-grp-update-changelog", None);
+                if self.update.releases.is_empty() {
+                    changelog_group = changelog_group.child(
+                        div()
+                            .w_full()
+                            .py(px(18.))
+                            .text_size(px(12.5))
+                            .text_color(rgb(fp.muted))
+                            .text_center()
+                            .child(if self.update.checking {
+                                t.upd_checking
+                            } else {
+                                t.upd_empty_releases
+                            }),
+                    );
+                } else {
+                    let visible_releases: Vec<_> = self
+                        .update
+                        .releases
+                        .iter()
+                        .filter(|r| self.prefs.update_include_prerelease || !r.prerelease)
+                        .take(12)
+                        .cloned()
+                        .collect();
+                    let rel_count = visible_releases.len();
+                    for (idx, rel) in visible_releases.into_iter().enumerate() {
+                        let is_open = self.update.expanded_tag.as_deref() == Some(&rel.tag_name);
+                        let is_current = rel.version().is_some_and(|v| v == current_ver);
+                        let is_latest = idx == 0;
+                        let tag_toggle = rel.tag_name.clone();
+                        let body_md = if rel.body.trim().is_empty() {
+                            t.upd_no_notes.to_owned()
+                        } else {
+                            rel.body.clone()
+                        };
+                        let rendered_notes: AnyElement = if is_open {
+                            let engine = crate::prose_engine::ProseEngine::from_markdown(&body_md);
+                            let doc_node = engine.doc().clone();
+                            div()
+                                .w_full()
+                                .pt(px(6.))
+                                .pb(px(10.))
+                                .px(px(6.))
+                                .child(super::prose_view::render_markdown_preview_blocks(
+                                    &doc_node, fp, 12.5, 1.56, cx,
+                                ))
+                                .into_any_element()
+                        } else {
+                            div().into_any_element()
+                        };
+
+                        let row_header = div()
+                            .w_full()
+                            .py(px(9.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id(("upd-rel-toggle", idx))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(28.))
+                                    .px(px(4.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(Hsla {
+                                            a: if fp.dark { 0.08 } else { 0.04 },
+                                            ..rgb(fp.ink).into()
+                                        })
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_start()
+                                    .gap(px(7.))
+                                    .on_click(cx.listener(move |s, _, _, c| {
+                                        if s.update.expanded_tag.as_deref() == Some(&tag_toggle) {
+                                            s.update.expanded_tag = None;
+                                        } else {
+                                            s.update.expanded_tag = Some(tag_toggle.clone());
+                                        }
+                                        c.notify();
+                                    }))
+                                    .child(
+                                        div().flex_shrink_0().text_color(rgb(fp.muted)).child(
+                                            icon(if is_open { "chevron" } else { "chevron-right" })
+                                                .with_size(px(13.)),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(fp.ink))
+                                            .child(rel.tag_name.clone()),
+                                    )
+                                    .when(is_latest, |d| {
+                                        d.child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded_full()
+                                                .bg(fp.accent_soft(if fp.dark {
+                                                    0.22
+                                                } else {
+                                                    0.12
+                                                }))
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(fp.accent))
+                                                .child("NEW"),
+                                        )
+                                    })
+                                    .when(is_current, |d| {
+                                        d.child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded_full()
+                                                .bg(fp.accent_soft(if fp.dark {
+                                                    0.24
+                                                } else {
+                                                    0.14
+                                                }))
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(fp.accent))
+                                                .child(t.upd_badge_current),
+                                        )
+                                    })
+                                    .when(rel.prerelease, |d| {
+                                        d.child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded_full()
+                                                .bg(rgb(fp.rail))
+                                                .border_1()
+                                                .border_color(rgb(fp.edge))
+                                                .text_size(px(10.))
+                                                .text_color(rgb(fp.muted))
+                                                .child(t.upd_badge_beta),
+                                        )
+                                    }),
+                            )
+                            .when(!rel.short_date().is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .pr(px(4.))
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(fp.muted))
+                                        .child(rel.short_date().to_owned()),
+                                )
+                            });
+
+                        changelog_group = changelog_group.child(
+                            div()
+                                .w_full()
+                                .when(idx + 1 < rel_count, |d| {
+                                    d.border_b_1().border_color(Hsla {
+                                        a: 0.45,
+                                        ..rgb(fp.edge).into()
+                                    })
+                                })
+                                .child(
+                                    Collapsible::new()
+                                        .w_full()
+                                        .open(is_open)
+                                        .motion_id(("upd-rel-collapse", idx))
+                                        .child(row_header)
+                                        .content(rendered_notes),
+                                ),
+                        );
+                    }
+                }
+
+                body = body
+                    .child(status_group)
+                    .child(div().h(px(12.)))
+                    .child(config_group)
+                    .child(changelog_header)
+                    .child(changelog_group);
             }
         }
 
@@ -2413,5 +2898,541 @@ impl Workbench {
             );
         }
         grid
+    }
+
+    /// Centered DBX-style Update Center modal opened from the titlebar Update pill.
+    pub(super) fn update_center_modal(
+        &self,
+        progress: f32,
+        interactive: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.p();
+        let fp = p.floating();
+        let t = crate::i18n::t(self.prefs.language);
+        let viewport = window.viewport_size();
+        let modal_w = (viewport.width - px(48.)).min(px(580.)).max(px(360.));
+        let max_h = (viewport.height - px(72.)).max(px(360.));
+        let shift = (1.0 - progress) * 12.0;
+
+        let latest_update = self.available_update().cloned();
+        let primary_release = latest_update
+            .clone()
+            .or_else(|| self.update.releases.first().cloned());
+        let primary_tag = primary_release
+            .as_ref()
+            .map(|r| r.tag_name.clone())
+            .unwrap_or_default();
+        let history_releases: Vec<_> = self
+            .update
+            .releases
+            .iter()
+            .filter(|r| r.tag_name != primary_tag)
+            .cloned()
+            .collect();
+
+        // Header status badge
+        let header_badge: AnyElement = if latest_update.is_some() {
+            div()
+                .px(px(8.))
+                .py(px(2.))
+                .rounded_full()
+                .bg(fp.accent_soft(if fp.dark { 0.22 } else { 0.12 }))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(fp.accent))
+                .child(div().size(px(6.)).rounded_full().bg(rgb(fp.accent)))
+                .child(t.upd_one_available)
+                .into_any_element()
+        } else if self.update.checking {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .text_size(px(11.5))
+                .text_color(rgb(fp.muted))
+                .child(Spinner::new().xsmall())
+                .child(t.upd_checking)
+                .into_any_element()
+        } else {
+            let ok_rgb = if fp.dark { 0x4ade80 } else { 0x15803d };
+            div()
+                .px(px(8.))
+                .py(px(2.))
+                .rounded_full()
+                .bg(Hsla {
+                    a: if fp.dark { 0.16 } else { 0.11 },
+                    ..rgb(0x16a34a).into()
+                })
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(ok_rgb))
+                .child(div().size(px(6.)).rounded_full().bg(rgb(ok_rgb)))
+                .child(t.upd_up_to_date)
+                .into_any_element()
+        };
+
+        // Release notes scrollable box
+        let notes_lines: Vec<AnyElement> = match primary_release.as_ref() {
+            Some(rel) if !rel.body.trim().is_empty() => rel
+                .body
+                .lines()
+                .take(80)
+                .map(|raw| {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        div().h(px(6.)).into_any_element()
+                    } else if let Some(heading) = trimmed
+                        .strip_prefix("### ")
+                        .or_else(|| trimmed.strip_prefix("## "))
+                        .or_else(|| trimmed.strip_prefix("# "))
+                    {
+                        div()
+                            .pt(px(4.))
+                            .pb(px(2.))
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(fp.ink))
+                            .child(heading.to_owned())
+                            .into_any_element()
+                    } else if let Some(item) = trimmed
+                        .strip_prefix("- ")
+                        .or_else(|| trimmed.strip_prefix("* "))
+                    {
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(6.))
+                            .pl(px(4.))
+                            .text_size(px(12.5))
+                            .line_height(px(19.))
+                            .text_color(rgb(fp.ink))
+                            .child(div().text_color(rgb(fp.muted)).child("•"))
+                            .child(div().flex_1().min_w_0().child(item.to_owned()))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .text_size(px(12.5))
+                            .line_height(px(19.))
+                            .text_color(rgb(fp.ink))
+                            .child(trimmed.to_owned())
+                            .into_any_element()
+                    }
+                })
+                .collect(),
+            _ => vec![
+                div()
+                    .text_size(px(12.5))
+                    .text_color(rgb(fp.muted))
+                    .child(t.upd_no_notes)
+                    .into_any_element(),
+            ],
+        };
+
+        let notes_box = div()
+            .id("uc-release-notes")
+            .w_full()
+            .min_h(px(140.))
+            .max_h(px(260.))
+            .overflow_y_scroll()
+            .p(px(14.))
+            .rounded(px(10.))
+            .bg(rgb(fp.rail))
+            .border_1()
+            .border_color(Hsla {
+                a: 0.6,
+                ..rgb(fp.edge).into()
+            })
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .children(notes_lines);
+
+        // Collapsible "Previous Versions" section
+        let history_section = if !history_releases.is_empty() {
+            let open = self.update.history_open;
+            let mut list = div()
+                .pt(px(6.))
+                .max_h(px(140.))
+                .id("uc-history-list")
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(6.));
+            for rel in history_releases.iter().take(12) {
+                let snippet = rel
+                    .body
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| l.trim().trim_start_matches('#').trim())
+                    .unwrap_or(t.upd_no_notes)
+                    .to_owned();
+                list = list.child(
+                    div()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(8.))
+                        .bg(rgb(fp.rail))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(fp.ink))
+                                        .child(rel.tag_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(fp.muted))
+                                        .child(rel.short_date().to_owned()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb(fp.muted))
+                                .child(snippet),
+                        ),
+                );
+            }
+            Some(
+                div()
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(Hsla {
+                        a: 0.5,
+                        ..rgb(fp.edge).into()
+                    })
+                    .child(
+                        Collapsible::new()
+                            .open(open)
+                            .child(
+                                div()
+                                    .id("uc-history-toggle")
+                                    .w_full()
+                                    .py(px(4.))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(px(12.5))
+                                    .text_color(rgb(fp.muted))
+                                    .on_click(cx.listener(|s, _, _, c| {
+                                        s.update.history_open = !s.update.history_open;
+                                        c.notify();
+                                    }))
+                                    .child(t.upd_history_versions)
+                                    .child(
+                                        icon(if open { "chevron" } else { "chevron-right" })
+                                            .with_size(px(13.)),
+                                    ),
+                            )
+                            .content(list),
+                    ),
+            )
+        } else {
+            None
+        };
+
+        // Inline error notice (if any)
+        let err_notice = self
+            .update
+            .error
+            .as_ref()
+            .or(match &self.update.download {
+                UpdateDownloadState::Error(e) => Some(e),
+                _ => None,
+            })
+            .map(|msg| {
+                UiInlineNotice::new("uc-error-notice", FeedbackTone::Error, msg.clone(), fp)
+            });
+
+        // Footer: left = source switcher, right = open release page + cancel + primary action
+        let source_seg = UiSegmented::render(
+            "uc-source-seg",
+            &[
+                (t.upd_source_github, crate::updater::UpdateSource::GitHub),
+                (t.upd_source_cnb, crate::updater::UpdateSource::Cnb),
+            ],
+            self.prefs.update_source,
+            fp,
+            |s: &mut Self, src, _, c| s.set_update_source(src, c),
+            window,
+            cx,
+        );
+
+        let release_page_url = primary_release
+            .as_ref()
+            .map(|r| r.html_url.clone())
+            .unwrap_or_else(|| self.prefs.update_source.releases_web_url().to_owned());
+
+        let ready_banner = match &self.update.download {
+            UpdateDownloadState::Ready { tag, .. } => {
+                let ok_rgb = if fp.dark { 0x4ade80 } else { 0x15803d };
+                Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(fp.ink))
+                        .child(div().size(px(7.)).rounded_full().bg(rgb(ok_rgb)))
+                        .child(format!("MarkVerse {tag} {}", t.upd_ready_to_restart_hint)),
+                )
+            }
+            _ => None,
+        };
+
+        let is_downloading = matches!(
+            self.update.download,
+            UpdateDownloadState::Downloading { .. }
+        );
+        let primary_btn: AnyElement = match &self.update.download {
+            UpdateDownloadState::Downloading {
+                downloaded, total, ..
+            } => {
+                let label = if let Some(pct) = downloaded.saturating_mul(100).checked_div(*total) {
+                    format!("{} {}%", t.upd_downloading_short, pct.min(100))
+                } else {
+                    format!("{}…", t.upd_downloading_short)
+                };
+                Button::new("uc-downloading-btn")
+                    .primary()
+                    .disabled(true)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(Spinner::new().xsmall())
+                            .child(label),
+                    )
+                    .into_any_element()
+            }
+            UpdateDownloadState::Ready { .. } => Button::new("uc-restart-update-btn")
+                .primary()
+                .label(t.upd_restart_to_update)
+                .on_click(cx.listener(|s, _, w, c| s.install_downloaded_update(w, c)))
+                .into_any_element(),
+            UpdateDownloadState::Installing => Button::new("uc-installing-btn")
+                .primary()
+                .disabled(true)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(Spinner::new().xsmall())
+                        .child(t.upd_installing),
+                )
+                .into_any_element(),
+            _ if latest_update.is_some() => Button::new("uc-download-install-btn")
+                .primary()
+                .label(t.upd_download_install)
+                .on_click(cx.listener(|s, _, w, c| s.download_latest_update(w, c)))
+                .into_any_element(),
+            _ => Button::new("uc-recheck-btn")
+                .outline()
+                .disabled(self.update.checking)
+                .label(t.upd_check_now)
+                .on_click(cx.listener(|s, _, _, c| s.check_for_updates(c)))
+                .into_any_element(),
+        };
+
+        let summary_text = if let Some(ref rel) = primary_release {
+            format!(
+                "MarkVerse {}  ·  {} v{}",
+                rel.tag_name,
+                t.upd_current_version,
+                crate::updater::CURRENT_VERSION
+            )
+        } else {
+            format!("MarkVerse v{}", crate::updater::CURRENT_VERSION)
+        };
+
+        let modal = div()
+            .id("update-center-modal")
+            .w(modal_w)
+            .max_h(max_h)
+            .bg(rgb(fp.paper))
+            .border_1()
+            .border_color(rgb(fp.edge))
+            .rounded(px(14.))
+            .shadow_lg()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .opacity(progress)
+            .relative()
+            .top(px(shift))
+            .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+            .on_scroll(|_, _, c| c.stop_propagation())
+            // Header
+            .child(
+                div()
+                    .px(px(20.))
+                    .pt(px(16.))
+                    .pb(px(12.))
+                    .border_b_1()
+                    .border_color(Hsla {
+                        a: 0.5,
+                        ..rgb(fp.edge).into()
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .text_size(px(15.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(fp.ink))
+                                    .child(t.upd_center_title),
+                            )
+                            .child(header_badge),
+                    )
+                    .child(
+                        button("close-update-center", "close", t.set_close_tooltip, fp, cx)
+                            .compact()
+                            .quiet()
+                            .on_click(cx.listener(|s, _, w, c| s.dismiss(w, c))),
+                    ),
+            )
+            // Body
+            .child(
+                div()
+                    .px(px(20.))
+                    .py(px(16.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(rgb(fp.ink))
+                                    .child(summary_text),
+                            )
+                            .when(
+                                primary_release.as_ref().is_some_and(|r| r.prerelease),
+                                |d| {
+                                    d.child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(fp.accent_soft(if fp.dark { 0.2 } else { 0.12 }))
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(fp.accent))
+                                            .child(t.upd_badge_beta),
+                                    )
+                                },
+                            ),
+                    )
+                    .child(notes_box)
+                    .when_some(ready_banner, |d, b| d.child(b))
+                    .when_some(history_section, |d, h| d.child(h))
+                    .when_some(err_notice, |d, n| d.child(n)),
+            )
+            // Footer
+            .child(
+                div()
+                    .px(px(20.))
+                    .py(px(12.))
+                    .border_t_1()
+                    .border_color(Hsla {
+                        a: 0.5,
+                        ..rgb(fp.edge).into()
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(fp.muted))
+                                    .child(t.upd_source_label),
+                            )
+                            .child(source_seg),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                UiButton::new("uc-open-page", t.upd_open_release_page, fp)
+                                    .scale(ButtonScale::Sm)
+                                    .tone(ButtonTone::Secondary)
+                                    .icon("link")
+                                    .on_click(cx.listener(move |_, _, _, c| {
+                                        c.open_url(&release_page_url);
+                                    })),
+                            )
+                            .when(is_downloading, |d| {
+                                d.child(
+                                    Button::new("uc-cancel-dl")
+                                        .ghost()
+                                        .label(t.upd_cancel_download)
+                                        .on_click(cx.listener(|s, _, _, c| {
+                                            s.cancel_update_download(c);
+                                        })),
+                                )
+                            })
+                            .child(primary_btn),
+                    ),
+            );
+
+        let weak = cx.entity().downgrade();
+        div()
+            .id("update-center-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(Hsla {
+                h: 0.,
+                s: 0.,
+                l: 0.,
+                a: (if p.dark { 0.48 } else { 0.24 }) * progress,
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(interactive, |d| {
+                d.on_mouse_down(MouseButton::Left, move |_, w, c| {
+                    let _ = weak.update(c, |s, c| s.dismiss(w, c));
+                })
+            })
+            .child(modal)
+            .into_any_element()
     }
 }
