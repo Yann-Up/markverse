@@ -173,6 +173,7 @@ impl Workbench {
         match target {
             FontPickerTarget::Language => {
                 let mut rows = Vec::new();
+                let committed = self.committed_language();
                 for lang in UiLanguage::ALL {
                     let lbl = lang.native_name();
                     let hint = lang.as_str();
@@ -181,7 +182,7 @@ impl Workbench {
                             label: lbl.into(),
                             hint: Some(hint.into()),
                             preview_font: None,
-                            selected: self.prefs.language == lang,
+                            selected: committed == lang,
                             action: FontOptionAction::Language(lang),
                         }));
                     }
@@ -489,6 +490,19 @@ impl Workbench {
             .count()
     }
 
+    pub(super) fn highlighted_language_option(&self, cx: &App) -> Option<UiLanguage> {
+        self.build_font_menu_rows(FontPickerTarget::Language, cx)
+            .into_iter()
+            .filter_map(|r| match r {
+                FontMenuRow::Item(FontOptionItem {
+                    action: FontOptionAction::Language(lang),
+                    ..
+                }) => Some(lang),
+                _ => None,
+            })
+            .nth(self.font_picker_highlight)
+    }
+
     pub(super) fn confirm_highlighted_font(&mut self, w: &mut Window, c: &mut Context<Self>) {
         let Some(target) = self.font_picker else {
             return;
@@ -697,9 +711,10 @@ impl Workbench {
                                     .child(*label),
                             ),
                     )
-                    .on_click(cx.listener(move |s, _, _, c| {
+                    .on_click(cx.listener(move |s, _, w, c| {
                         s.settings_tab = idx;
                         s.font_picker = None;
+                        s.revert_language_preview(w, c);
                         s.recording_shortcut = None;
                         s.shortcut_conflict = None;
                         s.settings_scroll.set_offset(point(px(0.), px(0.)));
@@ -2852,6 +2867,21 @@ impl Workbench {
                             FontOptionAction::Language(lang) => Some(language_leading(*lang)),
                             _ => None,
                         };
+                        let on_hover = match &item.action {
+                            FontOptionAction::Language(lang) => {
+                                let lang = *lang;
+                                let weak_hover = weak.clone();
+                                Some(Rc::new(move |hovered: bool, w: &mut Window, c: &mut App| {
+                                    if hovered {
+                                        let _ = weak_hover.update(c, |s, c| {
+                                            s.preview_language_hover(lang, w, c);
+                                        });
+                                    }
+                                })
+                                    as super::ui::select::SelectHoverCallback)
+                            }
+                            _ => None,
+                        };
                         let action = item.action;
                         SelectEntry::Item {
                             label: item.label,
@@ -2886,6 +2916,7 @@ impl Workbench {
                                     }
                                 });
                             }),
+                            on_hover,
                         }
                     }
                 })
@@ -2900,7 +2931,7 @@ impl Workbench {
                 }
                 _ => t.set_popover_no_options,
             };
-            UiSelectPopover::new(
+            let popover = UiSelectPopover::new(
                 "font-select-popover",
                 anchor,
                 fp,
@@ -2911,13 +2942,24 @@ impl Workbench {
                 move |w, c| {
                     let _ = weak_dismiss.update(c, |s, c| {
                         s.font_picker = None;
+                        s.revert_language_preview(w, c);
                         w.focus(&s.panel_focus, c);
                         c.notify();
                     });
                 },
             )
             .width(304.)
-            .search(&self.font_search)
+            .search(&self.font_search);
+            if target == FontPickerTarget::Language {
+                let weak_leave = weak.clone();
+                popover.on_hover_leave(move |w, c| {
+                    let _ = weak_leave.update(c, |s, c| {
+                        s.revert_language_preview(w, c);
+                    });
+                })
+            } else {
+                popover
+            }
         });
 
         div()
@@ -2937,11 +2979,11 @@ impl Workbench {
                 }
                 match event.keystroke.key.as_str() {
                     "down" => {
-                        s.step_font_picker(1, c);
+                        s.step_font_picker(1, w, c);
                         c.stop_propagation();
                     }
                     "up" => {
-                        s.step_font_picker(-1, c);
+                        s.step_font_picker(-1, w, c);
                         c.stop_propagation();
                     }
                     "enter" => {
@@ -2950,6 +2992,7 @@ impl Workbench {
                     }
                     "escape" => {
                         s.font_picker = None;
+                        s.revert_language_preview(w, c);
                         w.focus(&s.panel_focus, c);
                         c.notify();
                         c.stop_propagation();

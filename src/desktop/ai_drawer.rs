@@ -11,8 +11,9 @@ use super::{
 };
 use crate::{
     ai::{
-        AbortHandle, AiError, AiManager, ChatAttachment, ChatRole, ContextKind, StreamEvent,
-        ai_preset, extract_insertable_markdown,
+        AbortHandle, AiError, AiManager, ChatAttachment, ChatRole, ContextKind, DiffRow,
+        DocProposalOp, ProposalStatus, ProposalViewMode, StreamEvent, ai_preset, compute_line_diff,
+        extract_insertable_markdown, parse_assistant_reply,
     },
     storage,
 };
@@ -31,12 +32,32 @@ use std::{path::PathBuf, sync::mpsc};
 pub(super) const AI_DRAWER_WIDTH_MIN: f32 = 300.0;
 pub(super) const AI_DRAWER_WIDTH_DEFAULT: f32 = 360.0;
 pub(super) const AI_DRAWER_WIDTH_MAX: f32 = 520.0;
+pub(super) const AI_REVIEW_WIDTH_DEFAULT: f32 = 480.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ChatApplyMode {
+    ReplaceDocument,
     InsertAtCursor,
     ReplaceSelection,
+    AppendToDocument,
     NewNote,
+}
+
+impl ChatApplyMode {
+    fn from_proposal(op: DocProposalOp, has_selection: bool) -> Self {
+        match op {
+            DocProposalOp::ReplaceDoc => Self::ReplaceDocument,
+            DocProposalOp::ReplaceSelection => {
+                if has_selection {
+                    Self::ReplaceSelection
+                } else {
+                    Self::InsertAtCursor
+                }
+            }
+            DocProposalOp::InsertAtCursor => Self::InsertAtCursor,
+            DocProposalOp::AppendDoc => Self::AppendToDocument,
+        }
+    }
 }
 
 impl Workbench {
@@ -56,12 +77,18 @@ impl Workbench {
                 self.sidebar_resize_hover = false;
                 self.sidebar_resize_anchor = None;
             }
+            if self.ai_chat.attachments.is_empty() {
+                self.attach_active_document_to_chat(c);
+            }
             w.focus(&self.ai_chat_input.focus_handle(c), c);
         } else {
             self.ai_drawer_resizing = false;
             self.ai_drawer_resize_hover = false;
             self.ai_drawer_resize_anchor = None;
             self.ai_context_picker_open = false;
+            self.ai_model_picker_open = false;
+            self.ai_send_picker_open = false;
+            self.ai_review_pane = None;
             self.focus_writer(w, c);
         }
         c.notify();
@@ -89,7 +116,35 @@ impl Workbench {
         self.cancel_ai_chat(c);
         self.ai_chat.clear();
         self.ai_context_picker_open = false;
+        self.ai_model_picker_open = false;
+        self.ai_send_picker_open = false;
+        self.ai_review_pane = None;
         self.attach_active_document_to_chat(c);
+        c.notify();
+    }
+
+    pub(super) fn toggle_ai_review_pane(
+        &mut self,
+        turn_id: u64,
+        mode: ProposalViewMode,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        if self.ai_review_pane == Some((turn_id, mode)) {
+            self.ai_review_pane = None;
+        } else {
+            self.ai_review_pane = Some((turn_id, mode));
+            // Keep generous room for the editor + chat + review pane on smaller windows.
+            let vw = f32::from(w.viewport_size().width);
+            if self.sidebar
+                && vw - self.sidebar_width - self.ai_drawer_width - AI_REVIEW_WIDTH_DEFAULT < 360.0
+            {
+                self.sidebar = false;
+                self.sidebar_resizing = false;
+                self.sidebar_resize_hover = false;
+                self.sidebar_resize_anchor = None;
+            }
+        }
         c.notify();
     }
 
@@ -227,6 +282,8 @@ impl Workbench {
             return;
         }
         self.ai_context_picker_open = false;
+        self.ai_model_picker_open = false;
+        self.ai_send_picker_open = false;
         self.ai_chat_input.update(c, |st, c| st.set_value("", w, c));
 
         // Refresh live content for any attached open tabs before sending so context is never stale.
@@ -293,12 +350,17 @@ impl Workbench {
             })
             .detach();
 
+        let poll_abort = abort;
         c.spawn(async move |this, cx| {
             let mut finished = false;
             while !finished {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(24))
                     .await;
+                if this.upgrade().is_none() {
+                    poll_abort.abort();
+                    break;
+                }
                 let mut delta_buf = String::new();
                 let mut reason_buf = String::new();
                 let mut done_err: Option<Option<String>> = None;
@@ -351,12 +413,18 @@ impl Workbench {
 
     pub(super) fn apply_chat_markdown(
         &mut self,
+        turn_id: Option<u64>,
         reply: &str,
+        already_clean: bool,
         mode: ChatApplyMode,
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
-        let md = extract_insertable_markdown(reply);
+        let md = if already_clean {
+            reply.trim().to_owned()
+        } else {
+            extract_insertable_markdown(reply)
+        };
         if md.is_empty() {
             return;
         }
@@ -384,6 +452,16 @@ impl Workbench {
             let ok = if wr.is_prose_mode() {
                 let sel = wr.prose.selection();
                 match mode {
+                    ChatApplyMode::ReplaceDocument => wr.prose.replace_markdown(&md),
+                    ChatApplyMode::AppendToDocument => {
+                        let existing = wr.editor.document.source().to_owned();
+                        let combined = if existing.trim().is_empty() {
+                            md.clone()
+                        } else {
+                            format!("{}\n\n{md}", existing.trim_end())
+                        };
+                        wr.prose.replace_markdown(&combined)
+                    }
                     ChatApplyMode::ReplaceSelection if !sel.empty() => wr
                         .prose
                         .replace_range_with_markdown(sel.from(), sel.to(), &md),
@@ -393,7 +471,31 @@ impl Workbench {
                     }
                 }
             } else {
-                wr.editor.insert(&md).is_ok()
+                match mode {
+                    ChatApplyMode::ReplaceDocument => {
+                        let end = wr.editor.text().len();
+                        let _ = wr.editor.select(crate::document::Selection {
+                            anchor: 0,
+                            head: end,
+                        });
+                        wr.editor.insert(&md).is_ok()
+                    }
+                    ChatApplyMode::AppendToDocument => {
+                        let existing = wr.editor.document.source().to_owned();
+                        let combined = if existing.trim().is_empty() {
+                            md.clone()
+                        } else {
+                            format!("{}\n\n{md}", existing.trim_end())
+                        };
+                        let end = wr.editor.text().len();
+                        let _ = wr.editor.select(crate::document::Selection {
+                            anchor: 0,
+                            head: end,
+                        });
+                        wr.editor.insert(&combined).is_ok()
+                    }
+                    _ => wr.editor.insert(&md).is_ok(),
+                }
             };
             if ok {
                 if wr.is_prose_mode() {
@@ -412,12 +514,66 @@ impl Workbench {
             ok
         });
         if applied {
+            if let Some(tid) = turn_id {
+                self.ai_chat
+                    .set_proposal_status(tid, ProposalStatus::Applied);
+            }
             self.notice = Some(match mode {
+                ChatApplyMode::ReplaceDocument => t.notice_ai_replaced_doc.into(),
+                ChatApplyMode::AppendToDocument => t.notice_ai_appended_doc.into(),
                 ChatApplyMode::ReplaceSelection => t.notice_ai_replaced_selection.into(),
                 _ => t.notice_ai_inserted_caret.into(),
             });
             c.notify();
         }
+    }
+
+    pub(super) fn undo_ai_chat_apply(
+        &mut self,
+        turn_id: u64,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        let Some(writer) = self.active_writer() else {
+            return;
+        };
+        let undone = writer.update(c, |wr, c| {
+            let changed = if wr.is_prose_mode() {
+                let ok = wr.prose.undo();
+                if ok {
+                    wr.after_prose_edit(w, c);
+                }
+                ok
+            } else {
+                wr.editor.undo();
+                wr.changed(w, c);
+                true
+            };
+            if changed {
+                wr.focus(w, c);
+            }
+            changed
+        });
+        if undone {
+            self.ai_chat
+                .set_proposal_status(turn_id, ProposalStatus::Pending);
+            self.notice = Some(crate::i18n::t(self.prefs.language).notice_ai_undone.into());
+            c.notify();
+        }
+    }
+
+    pub(super) fn reject_ai_chat_proposal(&mut self, turn_id: u64, c: &mut Context<Self>) {
+        self.ai_chat
+            .set_proposal_status(turn_id, ProposalStatus::Rejected);
+        if self.ai_review_pane.is_some_and(|(id, _)| id == turn_id) {
+            self.ai_review_pane = None;
+        }
+        self.notice = Some(
+            crate::i18n::t(self.prefs.language)
+                .notice_ai_rejected
+                .into(),
+        );
+        c.notify();
     }
 
     /// Render the right-side collapsible AI Companion Chat Drawer.
@@ -445,13 +601,6 @@ impl Workbench {
             }
         });
         let preview_prose_engine = active_writer.as_ref().map(|w| &w.prose);
-
-        let active_tab_id = self
-            .active_tab()
-            .map(|t| format!("tab:{}", t.id))
-            .unwrap_or_default();
-        let active_doc_attached =
-            !active_tab_id.is_empty() && self.ai_chat.has_attachment(&active_tab_id);
 
         // ── Luminous Studio Header ──────────────────────────────────────────
         let header = div()
@@ -494,46 +643,6 @@ impl Workbench {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(p.ink))
                             .child(t.ai_drawer_title),
-                    )
-                    .child(
-                        Button::new("ai-drawer-model-pill")
-                            .outline()
-                            .h(px(23.))
-                            .px(px(8.))
-                            .rounded_full()
-                            .tooltip(t.ai_drawer_config_tip)
-                            .text_color(rgb(p.muted))
-                            .border_color(Hsla {
-                                a: 0.65,
-                                ..rgb(p.edge).into()
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .child(div().size(px(6.)).rounded_full().bg(rgb(
-                                        if self.ai_chat_busy {
-                                            p.accent
-                                        } else {
-                                            0x10b981
-                                        },
-                                    )))
-                                    .child(
-                                        div()
-                                            .max_w(px(116.))
-                                            .text_size(px(11.))
-                                            .text_color(rgb(p.ink))
-                                            .text_ellipsis()
-                                            .child(active_model.to_owned()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(rgb(p.muted))
-                                            .child(icon("chevron").with_size(px(10.))),
-                                    ),
-                            )
-                            .on_click(cx.listener(|s, _, w, c| s.open_ai_settings(w, c))),
                     ),
             )
             .child(
@@ -566,7 +675,7 @@ impl Workbench {
             .py(px(14.))
             .flex()
             .flex_col()
-            .gap(px(14.));
+            .gap(px(18.));
 
         if self.ai_chat.turns.is_empty() {
             let starters: [(&str, &str, &str, &str); 4] = [
@@ -749,31 +858,35 @@ impl Workbench {
                 let turn_id = turn.id;
                 match turn.role {
                     ChatRole::User => {
+                        let max_bubble_w = (drawer_inner_w - 56.).clamp(180., 360.);
                         let mut bubble = div()
-                            .w_full()
-                            .px(px(11.))
-                            .py(px(9.))
-                            .rounded(px(10.))
-                            .bg(rgb(p.paper))
+                            .max_w(px(max_bubble_w))
+                            .px(px(12.))
+                            .py(px(8.5))
+                            .rounded(px(14.))
+                            .rounded_br(px(4.))
+                            .bg(p.accent_soft(if p.dark { 0.20 } else { 0.11 }))
                             .border_1()
-                            .border_color(Hsla {
-                                a: 0.72,
-                                ..rgb(p.edge).into()
-                            })
+                            .border_color(p.accent_soft(if p.dark { 0.38 } else { 0.24 }))
                             .flex()
                             .flex_col()
-                            .gap(px(6.));
+                            .gap(px(5.));
                         if !turn.attachment_labels.is_empty() {
-                            let mut chips = div().flex().flex_wrap().gap(px(4.));
+                            let mut chips = div().flex().flex_wrap().justify_end().gap(px(4.));
                             for lbl in &turn.attachment_labels {
                                 chips = chips.child(
                                     div()
                                         .px(px(6.))
-                                        .py(px(2.))
+                                        .py(px(1.5))
                                         .rounded(px(5.))
-                                        .bg(p.accent_soft(if p.dark { 0.18 } else { 0.10 }))
+                                        .bg(rgb(p.paper))
+                                        .border_1()
+                                        .border_color(Hsla {
+                                            a: 0.55,
+                                            ..rgb(p.edge).into()
+                                        })
                                         .text_size(px(10.5))
-                                        .text_color(rgb(p.accent))
+                                        .text_color(rgb(p.muted))
                                         .child(format!("@{lbl}")),
                                 );
                             }
@@ -786,13 +899,16 @@ impl Workbench {
                                 .text_color(rgb(p.ink))
                                 .child(turn.content.clone()),
                         );
-                        messages_col = messages_col.child(bubble);
+                        messages_col = messages_col
+                            .child(div().w_full().pt(px(2.)).flex().justify_end().child(bubble));
                     }
                     ChatRole::Assistant | ChatRole::System => {
-                        let mut card = div().w_full().flex().flex_col().gap(px(6.));
+                        let mut card = div().w_full().flex().flex_col().gap(px(8.));
 
-                        // Collapsible reasoning trace (DeepSeek R1 / Claude thinking)
+                        // 1. Collapsible reasoning trace (DeepSeek R1 / Qwen / Claude thinking)
                         if !turn.reasoning.trim().is_empty() {
+                            let is_still_thinking =
+                                turn.streaming && turn.content.trim().is_empty();
                             card = card.child(
                                 div()
                                     .w_full()
@@ -807,14 +923,14 @@ impl Workbench {
                                     .py(px(6.))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(4.))
+                                    .gap(px(5.))
                                     .child(
                                         div()
                                             .id(("chat-reason-toggle", turn_id))
                                             .cursor_pointer()
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.))
+                                            .gap(px(5.))
                                             .text_size(px(11.))
                                             .text_color(rgb(p.muted))
                                             .on_mouse_down(
@@ -832,7 +948,9 @@ impl Workbench {
                                                 })
                                                 .with_size(px(11.)),
                                             )
-                                            .child(if turn.show_reasoning {
+                                            .child(if is_still_thinking {
+                                                t.ai_reasoning_thinking
+                                            } else if turn.show_reasoning {
                                                 t.ai_reasoning_hide
                                             } else {
                                                 t.ai_reasoning_show
@@ -841,19 +959,42 @@ impl Workbench {
                                     .when(turn.show_reasoning, |d| {
                                         d.child(
                                             div()
+                                                .id(("chat-reason-body", turn_id))
+                                                .max_h(px(220.))
+                                                .overflow_y_scroll()
+                                                .pt(px(2.))
                                                 .text_size(px(11.5))
                                                 .line_height(relative(1.5))
                                                 .text_color(rgb(p.muted))
-                                                .child(turn.reasoning.clone()),
+                                                .child(turn.reasoning.trim().to_owned()),
                                         )
                                     }),
                             );
                         }
 
-                        if !turn.content.is_empty() {
-                            let rendered = match preview_prose_engine
-                                .and_then(|e| e.parse_markdown_preview(&turn.content))
-                            {
+                        // 2. Parse dual-channel reply into conversational prose + structured `<mv_doc>` edit card
+                        let parsed = parse_assistant_reply(&turn.content, turn.streaming);
+                        let before_node = (!parsed.prose_before.is_empty()).then(|| {
+                            preview_prose_engine.and_then(|e| {
+                                cached_chat_markdown_preview(
+                                    e,
+                                    turn_id.wrapping_mul(4),
+                                    &parsed.prose_before,
+                                )
+                            })
+                        });
+                        let after_node = (!parsed.prose_after.is_empty()).then(|| {
+                            preview_prose_engine.and_then(|e| {
+                                cached_chat_markdown_preview(
+                                    e,
+                                    turn_id.wrapping_mul(4).wrapping_add(2),
+                                    &parsed.prose_after,
+                                )
+                            })
+                        });
+
+                        if let Some(node_opt) = before_node {
+                            let rendered = match node_opt {
                                 Some(node) => {
                                     render_markdown_preview_blocks(&node, p, 13.0, 1.58, cx)
                                 }
@@ -861,11 +1002,546 @@ impl Workbench {
                                     .text_size(px(13.))
                                     .line_height(relative(1.58))
                                     .text_color(rgb(p.ink))
-                                    .child(turn.content.clone())
+                                    .child(parsed.prose_before.clone())
                                     .into_any_element(),
                             };
                             card = card.child(div().w_full().px(px(2.)).child(rendered));
-                        } else if turn.streaming {
+                        }
+
+                        // 3. Conversational commentary (`改动说明` / `待你确认`) placed ABOVE the action card
+                        if let Some(node_opt) = after_node {
+                            let rendered = match node_opt {
+                                Some(node) => {
+                                    render_markdown_preview_blocks(&node, p, 13.0, 1.58, cx)
+                                }
+                                None => div()
+                                    .text_size(px(13.))
+                                    .line_height(relative(1.58))
+                                    .text_color(rgb(p.ink))
+                                    .child(parsed.prose_after.clone())
+                                    .into_any_element(),
+                            };
+                            card = card.child(div().w_full().px(px(2.)).child(rendered));
+                        }
+
+                        // 4. Compact Document Edit Action Card at the BOTTOM of the turn
+                        if let Some(proposal) = &parsed.proposal {
+                            let op_label = match proposal.op {
+                                DocProposalOp::ReplaceDoc => t.ai_proposal_replace_doc,
+                                DocProposalOp::ReplaceSelection => t.ai_proposal_replace_sel,
+                                DocProposalOp::InsertAtCursor => t.ai_proposal_insert,
+                                DocProposalOp::AppendDoc => t.ai_proposal_append,
+                            };
+                            let lines = proposal.line_count();
+                            let line_diff = if proposal.complete
+                                && proposal.op == DocProposalOp::ReplaceDoc
+                                && !proposal.markdown.is_empty()
+                            {
+                                turn.base_document
+                                    .as_deref()
+                                    .map(|base| compute_line_diff(base, &proposal.markdown))
+                            } else {
+                                None
+                            };
+                            let has_diff = line_diff.is_some();
+                            let is_expanded = turn.proposal_view != ProposalViewMode::Collapsed;
+                            let add_fg = if p.dark { 0x34d399 } else { 0x15803d };
+                            let del_fg = if p.dark { 0xf87171 } else { 0xb91c1c };
+                            let apply_mode =
+                                ChatApplyMode::from_proposal(proposal.op, has_selection);
+                            let prop_md_apply = proposal.markdown.clone();
+                            let prop_md_insert = proposal.markdown.clone();
+                            let prop_md_note = proposal.markdown.clone();
+                            let prop_md_copy = proposal.markdown.clone();
+
+                            let is_applied = turn.proposal_status == ProposalStatus::Applied;
+                            let is_rejected = turn.proposal_status == ProposalStatus::Rejected;
+                            let is_pending = turn.proposal_status == ProposalStatus::Pending;
+
+                            let mut prop_card = div()
+                                .w_full()
+                                .rounded(px(10.))
+                                .bg(rgb(p.paper))
+                                .border_1()
+                                .border_color(if is_applied {
+                                    Hsla {
+                                        a: 0.45,
+                                        ..rgb(0x10b981).into()
+                                    }
+                                } else if is_rejected {
+                                    Hsla {
+                                        a: 0.55,
+                                        ..rgb(p.edge).into()
+                                    }
+                                } else {
+                                    p.accent_soft(if p.dark { 0.45 } else { 0.30 })
+                                })
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col();
+
+                            // Card Header
+                            prop_card = prop_card.child(
+                                div()
+                                    .w_full()
+                                    .px(px(10.))
+                                    .py(px(8.))
+                                    .bg(if is_applied {
+                                        Hsla {
+                                            a: if p.dark { 0.14 } else { 0.08 },
+                                            ..rgb(0x10b981).into()
+                                        }
+                                    } else if is_rejected {
+                                        rgb(p.rail).into()
+                                    } else {
+                                        p.accent_soft(if p.dark { 0.14 } else { 0.07 })
+                                    })
+                                    .border_b_1()
+                                    .border_color(Hsla {
+                                        a: 0.45,
+                                        ..rgb(p.edge).into()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_color(rgb(if is_applied {
+                                                        0x10b981
+                                                    } else if is_rejected {
+                                                        p.muted
+                                                    } else {
+                                                        p.accent
+                                                    }))
+                                                    .child(
+                                                        icon(if is_applied {
+                                                            "check"
+                                                        } else if is_rejected {
+                                                            "close"
+                                                        } else {
+                                                            "edit"
+                                                        })
+                                                        .with_size(px(13.)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(p.ink))
+                                                    .truncate()
+                                                    .child(if !proposal.complete {
+                                                        t.ai_proposal_generating
+                                                    } else {
+                                                        op_label
+                                                    }),
+                                            )
+                                            .when_some(
+                                                line_diff.as_ref().map(|d| (d.added, d.removed)),
+                                                |d, (added, removed)| {
+                                                    d.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(4.))
+                                                            .px(px(6.))
+                                                            .py(px(1.))
+                                                            .rounded_full()
+                                                            .bg(rgb(p.rail))
+                                                            .text_size(px(10.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .child(
+                                                                div()
+                                                                    .text_color(rgb(add_fg))
+                                                                    .child(format!("+{added}")),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_color(rgb(del_fg))
+                                                                    .child(format!("-{removed}")),
+                                                            ),
+                                                    )
+                                                },
+                                            )
+                                            .when(line_diff.is_none() && lines > 0, |d| {
+                                                d.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(6.))
+                                                        .py(px(1.))
+                                                        .rounded_full()
+                                                        .bg(rgb(p.rail))
+                                                        .text_size(px(10.5))
+                                                        .text_color(rgb(p.muted))
+                                                        .child(t.ai_proposal_lines_badge(lines)),
+                                                )
+                                            }),
+                                    )
+                                    .when(
+                                        proposal.complete && !proposal.markdown.is_empty(),
+                                        |d| {
+                                            let diff_active = self.ai_review_pane
+                                                == Some((turn_id, ProposalViewMode::Diff));
+                                            let preview_active = self.ai_review_pane
+                                                == Some((turn_id, ProposalViewMode::Preview));
+                                            d.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(2.))
+                                                    .when(has_diff, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .id(("chat-prop-diff", turn_id))
+                                                                .px(px(6.))
+                                                                .py(px(2.))
+                                                                .rounded(px(5.))
+                                                                .cursor_pointer()
+                                                                .bg(if diff_active {
+                                                                    p.accent_soft(if p.dark {
+                                                                        0.26
+                                                                    } else {
+                                                                        0.14
+                                                                    })
+                                                                } else {
+                                                                    transparent_black()
+                                                                })
+                                                                .hover(move |s| s.bg(rgb(p.hover)))
+                                                                .text_size(px(11.))
+                                                                .font_weight(if diff_active {
+                                                                    FontWeight::MEDIUM
+                                                                } else {
+                                                                    FontWeight::NORMAL
+                                                                })
+                                                                .text_color(rgb(if diff_active {
+                                                                    p.accent
+                                                                } else {
+                                                                    p.muted
+                                                                }))
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(
+                                                                        move |s, _, w, c| {
+                                                                            s.toggle_ai_review_pane(
+                                                                        turn_id,
+                                                                        ProposalViewMode::Diff,
+                                                                        w,
+                                                                        c,
+                                                                    );
+                                                                        },
+                                                                    ),
+                                                                )
+                                                                .child(t.ai_proposal_diff),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .id(("chat-prop-toggle", turn_id))
+                                                            .px(px(6.))
+                                                            .py(px(2.))
+                                                            .rounded(px(5.))
+                                                            .cursor_pointer()
+                                                            .bg(if preview_active {
+                                                                p.accent_soft(if p.dark {
+                                                                    0.26
+                                                                } else {
+                                                                    0.14
+                                                                })
+                                                            } else {
+                                                                transparent_black()
+                                                            })
+                                                            .hover(move |s| s.bg(rgb(p.hover)))
+                                                            .text_size(px(11.))
+                                                            .font_weight(if preview_active {
+                                                                FontWeight::MEDIUM
+                                                            } else {
+                                                                FontWeight::NORMAL
+                                                            })
+                                                            .text_color(rgb(if preview_active {
+                                                                p.accent
+                                                            } else {
+                                                                p.muted
+                                                            }))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |s, _, w, c| {
+                                                                    s.toggle_ai_review_pane(
+                                                                        turn_id,
+                                                                        ProposalViewMode::Preview,
+                                                                        w,
+                                                                        c,
+                                                                    );
+                                                                }),
+                                                            )
+                                                            .child(t.ai_proposal_expand),
+                                                    ),
+                                            )
+                                        },
+                                    ),
+                            );
+
+                            // Summary or compact live snippet
+                            if !proposal.summary.is_empty() {
+                                prop_card = prop_card.child(
+                                    div()
+                                        .w_full()
+                                        .px(px(10.))
+                                        .pt(px(8.))
+                                        .pb(if is_expanded || !proposal.complete {
+                                            px(4.)
+                                        } else {
+                                            px(8.)
+                                        })
+                                        .text_size(px(12.))
+                                        .line_height(relative(1.45))
+                                        .text_color(rgb(p.ink))
+                                        .child(proposal.summary.clone()),
+                                );
+                            } else if !is_expanded && !proposal.markdown.is_empty() {
+                                let snippet: String = proposal
+                                    .markdown
+                                    .lines()
+                                    .filter(|l| !l.trim().is_empty())
+                                    .take(2)
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                if !snippet.is_empty() {
+                                    prop_card = prop_card.child(
+                                        div()
+                                            .w_full()
+                                            .px(px(10.))
+                                            .py(px(7.))
+                                            .text_size(px(11.5))
+                                            .line_height(relative(1.45))
+                                            .text_color(rgb(p.muted))
+                                            .child(snippet),
+                                    );
+                                }
+                            }
+
+                            // Streaming tail preview, Unified Line Diff, or expanded Markdown preview
+                            if !proposal.complete && !proposal.markdown.is_empty() {
+                                let tail_lines: Vec<&str> = proposal
+                                    .markdown
+                                    .lines()
+                                    .rev()
+                                    .take(3)
+                                    .collect::<Vec<_>>()
+                                    .into_iter()
+                                    .rev()
+                                    .collect();
+                                prop_card = prop_card.child(
+                                    div()
+                                        .w_full()
+                                        .px(px(10.))
+                                        .pb(px(8.))
+                                        .text_size(px(11.5))
+                                        .line_height(relative(1.45))
+                                        .text_color(rgb(p.muted))
+                                        .child(tail_lines.join("\n")),
+                                );
+                            }
+
+                            // Card Action Footer
+                            if proposal.complete && !proposal.markdown.is_empty() {
+                                prop_card = prop_card.child(
+                                    div()
+                                        .w_full()
+                                        .px(px(10.))
+                                        .py(px(7.))
+                                        .border_t_1()
+                                        .border_color(Hsla {
+                                            a: 0.42,
+                                            ..rgb(p.edge).into()
+                                        })
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .when(!is_read_only && is_pending, |d| {
+                                            d.child(
+                                                UiButton::new(
+                                                    ("chat-prop-apply", turn_id),
+                                                    t.ai_proposal_apply,
+                                                    p,
+                                                )
+                                                .scale(ButtonScale::Sm)
+                                                .tone(ButtonTone::Primary)
+                                                .icon("check")
+                                                .on_click(cx.listener(move |s, _, w, c| {
+                                                    s.apply_chat_markdown(
+                                                        Some(turn_id),
+                                                        &prop_md_apply,
+                                                        true,
+                                                        apply_mode,
+                                                        w,
+                                                        c,
+                                                    );
+                                                })),
+                                            )
+                                            .child(
+                                                UiButton::new(
+                                                    ("chat-prop-reject", turn_id),
+                                                    t.ai_proposal_reject,
+                                                    p,
+                                                )
+                                                .scale(ButtonScale::Sm)
+                                                .tone(ButtonTone::Secondary)
+                                                .on_click(cx.listener(move |s, _, _, c| {
+                                                    s.reject_ai_chat_proposal(turn_id, c);
+                                                })),
+                                            )
+                                            .when(
+                                                proposal.op == DocProposalOp::ReplaceDoc,
+                                                |d| {
+                                                    d.child(
+                                                        UiButton::new(
+                                                            ("chat-prop-insert", turn_id),
+                                                            t.ai_btn_insert,
+                                                            p,
+                                                        )
+                                                        .scale(ButtonScale::Sm)
+                                                        .tone(ButtonTone::Ghost)
+                                                        .on_click(cx.listener(move |s, _, w, c| {
+                                                            s.apply_chat_markdown(
+                                                                Some(turn_id),
+                                                                &prop_md_insert,
+                                                                true,
+                                                                ChatApplyMode::InsertAtCursor,
+                                                                w,
+                                                                c,
+                                                            );
+                                                        })),
+                                                    )
+                                                },
+                                            )
+                                        })
+                                        .when(is_applied, |d| {
+                                            d.child(
+                                                div()
+                                                    .px(px(7.))
+                                                    .py(px(3.))
+                                                    .rounded(px(6.))
+                                                    .bg(Hsla {
+                                                        a: if p.dark { 0.22 } else { 0.12 },
+                                                        ..rgb(0x10b981).into()
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(0x10b981))
+                                                    .child(icon("check").with_size(px(11.5)))
+                                                    .child(t.ai_proposal_applied),
+                                            )
+                                            .child(
+                                                UiButton::new(
+                                                    ("chat-prop-undo", turn_id),
+                                                    t.ai_proposal_undo,
+                                                    p,
+                                                )
+                                                .scale(ButtonScale::Sm)
+                                                .tone(ButtonTone::Secondary)
+                                                .on_click(cx.listener(move |s, _, w, c| {
+                                                    s.undo_ai_chat_apply(turn_id, w, c);
+                                                })),
+                                            )
+                                        })
+                                        .when(is_rejected, |d| {
+                                            d.child(
+                                                div()
+                                                    .px(px(7.))
+                                                    .py(px(3.))
+                                                    .rounded(px(6.))
+                                                    .bg(rgb(p.rail))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .text_size(px(11.5))
+                                                    .text_color(rgb(p.muted))
+                                                    .child(icon("close").with_size(px(11.)))
+                                                    .child(t.ai_proposal_rejected),
+                                            )
+                                            .child(
+                                                UiButton::new(
+                                                    ("chat-prop-restore", turn_id),
+                                                    t.ai_proposal_restore,
+                                                    p,
+                                                )
+                                                .scale(ButtonScale::Sm)
+                                                .tone(ButtonTone::Ghost)
+                                                .on_click(cx.listener(move |s, _, _, c| {
+                                                    s.ai_chat.set_proposal_status(
+                                                        turn_id,
+                                                        ProposalStatus::Pending,
+                                                    );
+                                                    c.notify();
+                                                })),
+                                            )
+                                        })
+                                        .child(
+                                            UiButton::new(
+                                                ("chat-prop-note", turn_id),
+                                                t.ai_btn_new_note,
+                                                p,
+                                            )
+                                            .scale(ButtonScale::Sm)
+                                            .tone(ButtonTone::Ghost)
+                                            .on_click(
+                                                cx.listener(move |s, _, w, c| {
+                                                    s.apply_chat_markdown(
+                                                        None,
+                                                        &prop_md_note,
+                                                        true,
+                                                        ChatApplyMode::NewNote,
+                                                        w,
+                                                        c,
+                                                    );
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            UiButton::new(("chat-prop-copy", turn_id), t.copy, p)
+                                                .scale(ButtonScale::Sm)
+                                                .tone(ButtonTone::Ghost)
+                                                .icon("copy")
+                                                .on_click(cx.listener(move |s, _, _, c| {
+                                                    c.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            prop_md_copy.clone(),
+                                                        ),
+                                                    );
+                                                    s.notice = Some(
+                                                        crate::i18n::t(s.prefs.language)
+                                                            .notice_copied_ai_reply
+                                                            .into(),
+                                                    );
+                                                    c.notify();
+                                                })),
+                                        ),
+                                );
+                            }
+
+                            card = card.child(prop_card);
+                        }
+
+                        if parsed.prose_before.is_empty()
+                            && parsed.proposal.is_none()
+                            && parsed.prose_after.is_empty()
+                            && turn.streaming
+                            && turn.reasoning.trim().is_empty()
+                        {
                             card = card.child(
                                 div()
                                     .flex()
@@ -888,98 +1564,30 @@ impl Workbench {
                             ));
                         }
 
-                        // Reviewable single-undo action bar on completed assistant replies
-                        if !turn.streaming && !turn.content.trim().is_empty() {
-                            let reply_insert = turn.content.clone();
-                            let reply_replace = turn.content.clone();
-                            let reply_note = turn.content.clone();
-                            let reply_copy = turn.content.clone();
+                        // Quiet copy action for pure conversational replies (no `<mv_doc>` edit card).
+                        if !turn.streaming
+                            && parsed.proposal.is_none()
+                            && !parsed.prose_before.trim().is_empty()
+                        {
+                            let reply_copy = parsed.prose_before.clone();
                             card = card.child(
-                                div()
-                                    .pt(px(2.))
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .when(!is_read_only, |d| {
-                                        d.child(
-                                            UiButton::new(
-                                                ("chat-insert", turn_id),
-                                                t.ai_btn_insert,
-                                                p,
-                                            )
-                                            .scale(ButtonScale::Sm)
-                                            .tone(ButtonTone::Secondary)
-                                            .on_click(
-                                                cx.listener(move |s, _, w, c| {
-                                                    s.apply_chat_markdown(
-                                                        &reply_insert,
-                                                        ChatApplyMode::InsertAtCursor,
-                                                        w,
-                                                        c,
-                                                    );
-                                                }),
-                                            ),
-                                        )
-                                        .when(
-                                            has_selection,
-                                            |d| {
-                                                d.child(
-                                                    UiButton::new(
-                                                        ("chat-replace", turn_id),
-                                                        t.ai_btn_replace,
-                                                        p,
-                                                    )
-                                                    .scale(ButtonScale::Sm)
-                                                    .tone(ButtonTone::Secondary)
-                                                    .on_click(cx.listener(move |s, _, w, c| {
-                                                        s.apply_chat_markdown(
-                                                            &reply_replace,
-                                                            ChatApplyMode::ReplaceSelection,
-                                                            w,
-                                                            c,
-                                                        );
-                                                    })),
-                                                )
-                                            },
-                                        )
-                                    })
-                                    .child(
-                                        UiButton::new(
-                                            ("chat-new-note", turn_id),
-                                            t.ai_btn_new_note,
-                                            p,
-                                        )
+                                div().pt(px(2.)).flex().items_center().gap(px(4.)).child(
+                                    UiButton::new(("chat-copy", turn_id), t.copy, p)
                                         .scale(ButtonScale::Sm)
                                         .tone(ButtonTone::Ghost)
-                                        .on_click(
-                                            cx.listener(move |s, _, w, c| {
-                                                s.apply_chat_markdown(
-                                                    &reply_note,
-                                                    ChatApplyMode::NewNote,
-                                                    w,
-                                                    c,
-                                                );
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        UiButton::new(("chat-copy", turn_id), t.copy, p)
-                                            .scale(ButtonScale::Sm)
-                                            .tone(ButtonTone::Ghost)
-                                            .icon("copy")
-                                            .on_click(cx.listener(move |s, _, _, c| {
-                                                c.write_to_clipboard(ClipboardItem::new_string(
-                                                    reply_copy.clone(),
-                                                ));
-                                                s.notice = Some(
-                                                    crate::i18n::t(s.prefs.language)
-                                                        .notice_copied_ai_reply
-                                                        .into(),
-                                                );
-                                                c.notify();
-                                            })),
-                                    ),
+                                        .icon("copy")
+                                        .on_click(cx.listener(move |s, _, _, c| {
+                                            c.write_to_clipboard(ClipboardItem::new_string(
+                                                reply_copy.clone(),
+                                            ));
+                                            s.notice = Some(
+                                                crate::i18n::t(s.prefs.language)
+                                                    .notice_copied_ai_reply
+                                                    .into(),
+                                            );
+                                            c.notify();
+                                        })),
+                                ),
                             );
                         }
 
@@ -1231,13 +1839,308 @@ impl Workbench {
             );
         }
 
-        let send_shortcut = if cfg!(target_os = "macos") {
+        // ── Inline Upward Model Switcher Popover ────────────────────────────
+        let model_picker = if self.ai_model_picker_open {
+            let mut candidates: Vec<String> = Vec::new();
+            if !active_model.is_empty() {
+                candidates.push(active_model.to_owned());
+            }
+            for m in &self.ai_models_fetched {
+                if !m.trim().is_empty() && !candidates.iter().any(|c| c == m) {
+                    candidates.push(m.clone());
+                }
+            }
+            for m in preset.suggested_models {
+                if !m.trim().is_empty() && !candidates.iter().any(|c| c == m) {
+                    candidates.push((*m).to_owned());
+                }
+            }
+
+            let provider_label = match self.prefs.language {
+                crate::preferences::UiLanguage::ZhCn | crate::preferences::UiLanguage::ZhTw => {
+                    preset.label_zh
+                }
+                _ => preset.label_en,
+            };
+
+            let mut list = div()
+                .id("ai-model-picker-list")
+                .max_h(px(210.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(2.));
+
+            if self.ai_models_busy {
+                list = list.child(
+                    div()
+                        .px(px(8.))
+                        .py(px(5.))
+                        .text_size(px(11.))
+                        .text_color(rgb(fp.muted))
+                        .child(t.ai_streaming_placeholder),
+                );
+            }
+
+            for (idx, model_name) in candidates.into_iter().enumerate() {
+                let is_selected = model_name == active_model;
+                let row_bg: Hsla = if is_selected {
+                    fp.accent_soft(if fp.dark { 0.18 } else { 0.09 })
+                } else {
+                    transparent_black()
+                };
+                let hover_bg: Hsla = if is_selected {
+                    fp.accent_soft(if fp.dark { 0.24 } else { 0.13 })
+                } else {
+                    rgb(fp.hover).into()
+                };
+                let chosen = model_name.clone();
+                list = list.child(
+                    div()
+                        .id(("ai-model-opt", idx))
+                        .w_full()
+                        .h(px(30.))
+                        .px(px(8.))
+                        .rounded(px(6.))
+                        .bg(row_bg)
+                        .hover(move |s| s.bg(hover_bg))
+                        .active(move |s| s.bg(rgb(fp.pressed)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .on_click(cx.listener(move |s, _, _, c| {
+                            s.apply_ai_model_name(chosen.clone(), false, c);
+                            s.ai_model_picker_open = false;
+                            c.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .font_weight(if is_selected {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(rgb(if is_selected { fp.accent } else { fp.ink }))
+                                .child(model_name),
+                        )
+                        .when(is_selected, |d| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(rgb(fp.accent))
+                                    .child(icon("check").with_size(px(12.5))),
+                            )
+                        }),
+                );
+            }
+
+            Some(
+                div()
+                    .w_full()
+                    .p(px(8.))
+                    .rounded(px(10.))
+                    .bg(rgb(fp.paper))
+                    .border_1()
+                    .border_color(rgb(fp.edge))
+                    .shadow_md()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(fp.muted))
+                                    .truncate()
+                                    .child(provider_label),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .child(
+                                        button(
+                                            "model-picker-refresh",
+                                            "refresh",
+                                            t.set_ai_fetch_models,
+                                            fp,
+                                            cx,
+                                        )
+                                        .compact()
+                                        .quiet()
+                                        .on_click(
+                                            cx.listener(|s, _, _, c| {
+                                                s.fetch_ai_models(c);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        button(
+                                            "model-picker-settings",
+                                            "settings",
+                                            t.ai_drawer_config_tip,
+                                            fp,
+                                            cx,
+                                        )
+                                        .compact()
+                                        .quiet()
+                                        .on_click(
+                                            cx.listener(|s, _, w, c| {
+                                                s.ai_model_picker_open = false;
+                                                s.open_ai_settings(w, c);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        button("model-picker-close", "close", t.close, fp, cx)
+                                            .compact()
+                                            .quiet()
+                                            .on_click(cx.listener(|s, _, _, c| {
+                                                s.ai_model_picker_open = false;
+                                                c.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(list),
+            )
+        } else {
+            None
+        };
+
+        let send_shortcut = if self.prefs.ai.enter_to_send {
+            "↵"
+        } else if cfg!(target_os = "macos") {
             "⌘↵"
         } else {
             "Ctrl+↵"
         };
 
+        let send_picker = self.ai_send_picker_open.then(|| {
+            let enter_selected = self.prefs.ai.enter_to_send;
+            let opt_row =
+                |id: &'static str, key_badge: &'static str, desc: &'static str, selected: bool| {
+                    let row_bg: Hsla = if selected {
+                        fp.accent_soft(if fp.dark { 0.18 } else { 0.09 })
+                    } else {
+                        transparent_black()
+                    };
+                    let hover_bg: Hsla = if selected {
+                        fp.accent_soft(if fp.dark { 0.24 } else { 0.13 })
+                    } else {
+                        rgb(fp.hover).into()
+                    };
+                    div()
+                        .id(id)
+                        .w_full()
+                        .px(px(9.))
+                        .py(px(7.))
+                        .rounded(px(6.))
+                        .bg(row_bg)
+                        .hover(move |s| s.bg(hover_bg))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .min_w_0()
+                                .child(UiKbd::new(key_badge, fp).compact())
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .font_weight(if selected {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(rgb(if selected { fp.accent } else { fp.ink }))
+                                        .child(desc),
+                                ),
+                        )
+                        .when(selected, |d| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(rgb(fp.accent))
+                                    .child(icon("check").with_size(px(12.5))),
+                            )
+                        })
+                };
+            let mod_badge = if cfg!(target_os = "macos") {
+                "⌘↵"
+            } else {
+                "Ctrl+↵"
+            };
+            div()
+                .w_full()
+                .p(px(6.))
+                .rounded(px(10.))
+                .bg(rgb(fp.paper))
+                .border_1()
+                .border_color(rgb(fp.edge))
+                .shadow_md()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    opt_row(
+                        "ai-send-opt-enter",
+                        "↵",
+                        t.ai_send_mode_enter_tip,
+                        enter_selected,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, _, _, c| {
+                            s.prefs.ai.enter_to_send = true;
+                            s.ai_send_picker_open = false;
+                            c.notify();
+                            s.persist_preferences(c);
+                        }),
+                    ),
+                )
+                .child(
+                    opt_row(
+                        "ai-send-opt-mod-enter",
+                        mod_badge,
+                        t.ai_send_mode_mod_enter_tip,
+                        !enter_selected,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, _, _, c| {
+                            s.prefs.ai.enter_to_send = false;
+                            s.ai_send_picker_open = false;
+                            c.notify();
+                            s.persist_preferences(c);
+                        }),
+                    ),
+                )
+        });
+
         let composer = div()
+            .id("ai-drawer-composer-zone")
             .w_full()
             .flex_shrink_0()
             .px(px(12.))
@@ -1246,7 +2149,14 @@ impl Workbench {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .children(context_picker)
+            .on_mouse_down_out(cx.listener(|s, _, _, c| {
+                if s.ai_model_picker_open || s.ai_context_picker_open || s.ai_send_picker_open {
+                    s.ai_model_picker_open = false;
+                    s.ai_context_picker_open = false;
+                    s.ai_send_picker_open = false;
+                    c.notify();
+                }
+            }))
             .child(
                 // Unified floating studio composer card (Cursor / Claude style)
                 div()
@@ -1270,12 +2180,28 @@ impl Workbench {
                     .when(!self.ai_chat.attachments.is_empty(), |d| d.child(chips_bar))
                     .child(
                         div()
-                            .on_key_down(cx.listener(|s, ev: &KeyDownEvent, w, c| {
-                                let mod_pressed = ev.keystroke.modifiers.control
-                                    || ev.keystroke.modifiers.platform;
-                                if mod_pressed && ev.keystroke.key == "enter" {
+                            .capture_key_down(cx.listener(|s, ev: &KeyDownEvent, w, c| {
+                                if ev.keystroke.key == "escape"
+                                    && (s.ai_model_picker_open
+                                        || s.ai_context_picker_open
+                                        || s.ai_send_picker_open)
+                                {
                                     c.stop_propagation();
-                                    s.send_ai_chat_message(None, w, c);
+                                    s.ai_model_picker_open = false;
+                                    s.ai_context_picker_open = false;
+                                    s.ai_send_picker_open = false;
+                                    c.notify();
+                                    return;
+                                }
+                                if ev.keystroke.key == "enter" {
+                                    let mods = &ev.keystroke.modifiers;
+                                    let mod_pressed = mods.control || mods.platform;
+                                    let bare_enter =
+                                        !mods.shift && !mods.control && !mods.platform && !mods.alt;
+                                    if mod_pressed || (s.prefs.ai.enter_to_send && bare_enter) {
+                                        c.stop_propagation();
+                                        s.send_ai_chat_message(None, w, c);
+                                    }
                                 }
                             }))
                             .child(
@@ -1286,53 +2212,223 @@ impl Workbench {
                     )
                     .child(
                         div()
+                            .relative()
                             .w_full()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap(px(6.))
+                            .when_some(context_picker, |d, picker| {
+                                let w_px = (drawer_inner_w - 44.).clamp(240., 340.);
+                                d.child(
+                                    deferred(
+                                        div()
+                                            .absolute()
+                                            .bottom(px(34.))
+                                            .left_0()
+                                            .w(px(w_px))
+                                            .occlude()
+                                            .on_mouse_down(MouseButton::Left, |_, _, c| {
+                                                c.stop_propagation()
+                                            })
+                                            .child(picker),
+                                    )
+                                    .with_priority(2),
+                                )
+                            })
+                            .when_some(model_picker, |d, picker| {
+                                let w_px = (drawer_inner_w - 44.).clamp(250., 350.);
+                                d.child(
+                                    deferred(
+                                        div()
+                                            .absolute()
+                                            .bottom(px(34.))
+                                            .left_0()
+                                            .w(px(w_px))
+                                            .occlude()
+                                            .on_mouse_down(MouseButton::Left, |_, _, c| {
+                                                c.stop_propagation()
+                                            })
+                                            .child(picker),
+                                    )
+                                    .with_priority(2),
+                                )
+                            })
+                            .when_some(send_picker, |d, picker| {
+                                d.child(
+                                    deferred(
+                                        div()
+                                            .absolute()
+                                            .bottom(px(34.))
+                                            .right_0()
+                                            .w(px(238.))
+                                            .occlude()
+                                            .on_mouse_down(MouseButton::Left, |_, _, c| {
+                                                c.stop_propagation()
+                                            })
+                                            .child(picker),
+                                    )
+                                    .with_priority(2),
+                                )
+                            })
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .flex()
                                     .items_center()
                                     .gap(px(4.))
                                     .child(
-                                        UiButton::new("ai-ctx-trigger", t.ai_ctx_btn, p)
-                                            .scale(ButtonScale::Sm)
-                                            .tone(if self.ai_context_picker_open {
-                                                ButtonTone::Secondary
+                                        Button::new("ai-ctx-trigger")
+                                            .ghost()
+                                            .h(px(24.))
+                                            .px(px(7.))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .tooltip(t.ai_ctx_picker_title)
+                                            .bg(if self.ai_context_picker_open {
+                                                p.accent_soft(if p.dark { 0.22 } else { 0.12 })
                                             } else {
-                                                ButtonTone::Ghost
+                                                transparent_black()
                                             })
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(if self.ai_context_picker_open {
+                                                p.accent
+                                            } else {
+                                                p.muted
+                                            }))
+                                            .child("@")
                                             .on_click(cx.listener(|s, _, _, c| {
                                                 s.ai_context_picker_open =
                                                     !s.ai_context_picker_open;
+                                                if s.ai_context_picker_open {
+                                                    s.ai_model_picker_open = false;
+                                                }
                                                 c.notify();
                                             })),
                                     )
-                                    .when(!active_doc_attached, |d| {
-                                        d.child(
-                                            UiButton::new(
-                                                "ai-quick-attach-doc",
-                                                t.ai_ctx_add_doc,
-                                                p,
-                                            )
-                                            .scale(ButtonScale::Sm)
-                                            .tone(ButtonTone::Ghost)
-                                            .on_click(
+                                    .child(
+                                        div()
+                                            .id("ai-composer-model-pill")
+                                            .min_w_0()
+                                            .h(px(24.))
+                                            .px(px(8.))
+                                            .rounded_full()
+                                            .bg(if self.ai_model_picker_open {
+                                                p.accent_soft(if p.dark { 0.22 } else { 0.12 })
+                                            } else {
+                                                rgb(p.rail).into()
+                                            })
+                                            .border_1()
+                                            .border_color(if self.ai_model_picker_open {
+                                                p.accent_soft(if p.dark { 0.45 } else { 0.30 })
+                                            } else {
+                                                Hsla {
+                                                    a: 0.55,
+                                                    ..rgb(p.edge).into()
+                                                }
+                                            })
+                                            .hover(move |s| s.bg(rgb(p.hover)))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
                                                 cx.listener(|s, _, _, c| {
-                                                    s.attach_active_document_to_chat(c);
+                                                    s.ai_model_picker_open =
+                                                        !s.ai_model_picker_open;
+                                                    if s.ai_model_picker_open {
+                                                        s.ai_context_picker_open = false;
+                                                        if s.ai_models_fetched.is_empty()
+                                                            && !s.ai_models_busy
+                                                        {
+                                                            s.fetch_ai_models(c);
+                                                        }
+                                                    }
+                                                    c.notify();
                                                 }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_color(rgb(p.accent))
+                                                    .child(icon("sparkles").with_size(px(11.5))),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(p.ink))
+                                                    .truncate()
+                                                    .child(active_model.to_owned()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_color(rgb(p.muted))
+                                                    .child(icon("chevron").with_size(px(10.))),
                                             ),
-                                        )
-                                    }),
+                                    ),
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.))
-                                    .child(UiKbd::new(send_shortcut, p).compact())
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .id("ai-send-key-toggle")
+                                            .h(px(24.))
+                                            .px(px(6.))
+                                            .rounded(px(6.))
+                                            .bg(if self.ai_send_picker_open {
+                                                p.accent_soft(if p.dark { 0.22 } else { 0.12 })
+                                            } else {
+                                                rgb(p.rail).into()
+                                            })
+                                            .border_1()
+                                            .border_color(if self.ai_send_picker_open {
+                                                p.accent_soft(if p.dark { 0.45 } else { 0.30 })
+                                            } else {
+                                                Hsla {
+                                                    a: 0.55,
+                                                    ..rgb(p.edge).into()
+                                                }
+                                            })
+                                            .hover(move |s| s.bg(rgb(p.hover)))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|s, _, _, c| {
+                                                    s.ai_send_picker_open = !s.ai_send_picker_open;
+                                                    if s.ai_send_picker_open {
+                                                        s.ai_model_picker_open = false;
+                                                        s.ai_context_picker_open = false;
+                                                    }
+                                                    c.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(rgb(p.muted))
+                                                    .child(send_shortcut),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(p.muted))
+                                                    .child(icon("chevron").with_size(px(9.))),
+                                            ),
+                                    )
                                     .child({
                                         let can_send =
                                             !self.ai_chat_input.read(cx).value().trim().is_empty();
@@ -1403,4 +2499,526 @@ impl Workbench {
             )
             .child(composer)
     }
+
+    /// Render the spacious far-right AI Review Drawer (code-editor-style Diff & Markdown Preview)
+    /// opened when the user clicks `对比改动` or `展开预览` on an AI edit card.
+    pub(super) fn ai_review_drawer_view(
+        &self,
+        review_inner_w: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.p();
+        let t = crate::i18n::t(self.prefs.language);
+
+        let Some((turn_id, view_mode)) = self.ai_review_pane else {
+            return div().into_any_element();
+        };
+        let Some(turn) = self.ai_chat.turns.iter().find(|tr| tr.id == turn_id) else {
+            return div().into_any_element();
+        };
+        let parsed = parse_assistant_reply(&turn.content, turn.streaming);
+        let Some(proposal) = parsed.proposal else {
+            return div().into_any_element();
+        };
+
+        let active_writer = self.active_writer().map(|w| w.read(cx));
+        let is_read_only = active_writer.as_ref().is_none_or(|w| w.read_only);
+        let has_selection = active_writer.as_ref().is_some_and(|w| {
+            if w.uses_prose_canvas() {
+                !w.prose.selection().empty()
+            } else {
+                !w.editor.selection().range().is_empty()
+            }
+        });
+        let preview_node =
+            if view_mode == ProposalViewMode::Preview && !proposal.markdown.is_empty() {
+                active_writer.as_ref().and_then(|w| {
+                    cached_chat_markdown_preview(
+                        &w.prose,
+                        turn_id.wrapping_mul(4).wrapping_add(1),
+                        &proposal.markdown,
+                    )
+                })
+            } else {
+                None
+            };
+
+        let line_diff = if proposal.op == DocProposalOp::ReplaceDoc && !proposal.markdown.is_empty()
+        {
+            turn.base_document
+                .as_deref()
+                .map(|base| compute_line_diff(base, &proposal.markdown))
+        } else {
+            None
+        };
+        let effective_mode = if view_mode == ProposalViewMode::Diff && line_diff.is_none() {
+            ProposalViewMode::Preview
+        } else {
+            view_mode
+        };
+
+        let add_fg = if p.dark { 0x34d399 } else { 0x15803d };
+        let del_fg = if p.dark { 0xf87171 } else { 0xb91c1c };
+        let add_bg = Hsla {
+            a: if p.dark { 0.16 } else { 0.11 },
+            ..rgb(0x10b981).into()
+        };
+        let del_bg = Hsla {
+            a: if p.dark { 0.17 } else { 0.10 },
+            ..rgb(0xef4444).into()
+        };
+
+        let apply_mode = ChatApplyMode::from_proposal(proposal.op, has_selection);
+        let prop_md_apply = proposal.markdown.clone();
+        let is_applied = turn.proposal_status == ProposalStatus::Applied;
+        let is_pending = turn.proposal_status == ProposalStatus::Pending;
+
+        // ── Review Drawer Header ────────────────────────────────────────────
+        let is_diff = effective_mode == ProposalViewMode::Diff;
+        let header = div()
+            .h(px(46.))
+            .flex_shrink_0()
+            .px(px(12.))
+            .bg(rgb(p.rail))
+            .border_b_1()
+            .border_color(Hsla {
+                a: 0.48,
+                ..rgb(p.edge).into()
+            })
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .child(
+                        // Segmented Diff / Preview tabs
+                        div()
+                            .h(px(26.))
+                            .p(px(2.))
+                            .rounded(px(7.))
+                            .bg(rgb(p.paper))
+                            .border_1()
+                            .border_color(Hsla {
+                                a: 0.55,
+                                ..rgb(p.edge).into()
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .when(line_diff.is_some(), |tabs| {
+                                tabs.child(
+                                    div()
+                                        .id("ai-review-tab-diff")
+                                        .h_full()
+                                        .px(px(9.))
+                                        .rounded(px(5.))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .bg(if is_diff {
+                                            p.accent_soft(if p.dark { 0.24 } else { 0.14 })
+                                        } else {
+                                            transparent_black()
+                                        })
+                                        .text_size(px(11.5))
+                                        .font_weight(if is_diff {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(rgb(if is_diff { p.accent } else { p.muted }))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |s, _, _, c| {
+                                                s.ai_review_pane =
+                                                    Some((turn_id, ProposalViewMode::Diff));
+                                                c.notify();
+                                            }),
+                                        )
+                                        .child(t.ai_proposal_diff),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("ai-review-tab-preview")
+                                    .h_full()
+                                    .px(px(9.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .bg(if !is_diff {
+                                        p.accent_soft(if p.dark { 0.24 } else { 0.14 })
+                                    } else {
+                                        transparent_black()
+                                    })
+                                    .text_size(px(11.5))
+                                    .font_weight(if !is_diff {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(rgb(if !is_diff { p.accent } else { p.muted }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |s, _, _, c| {
+                                            s.ai_review_pane =
+                                                Some((turn_id, ProposalViewMode::Preview));
+                                            c.notify();
+                                        }),
+                                    )
+                                    .child(t.ai_proposal_expand),
+                            ),
+                    )
+                    .when_some(
+                        line_diff.as_ref().map(|d| (d.added, d.removed)),
+                        |d, (added, removed)| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded_full()
+                                    .bg(rgb(p.paper))
+                                    .border_1()
+                                    .border_color(Hsla {
+                                        a: 0.45,
+                                        ..rgb(p.edge).into()
+                                    })
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(div().text_color(rgb(add_fg)).child(format!("+{added}")))
+                                    .child(
+                                        div().text_color(rgb(del_fg)).child(format!("-{removed}")),
+                                    ),
+                            )
+                        },
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .flex_shrink_0()
+                    .when(!is_read_only && is_pending && proposal.complete, |d| {
+                        d.child(
+                            UiButton::new("ai-review-reject", t.ai_proposal_reject, p)
+                                .scale(ButtonScale::Sm)
+                                .tone(ButtonTone::Secondary)
+                                .on_click(cx.listener(move |s, _, _, c| {
+                                    s.reject_ai_chat_proposal(turn_id, c);
+                                })),
+                        )
+                        .child(
+                            UiButton::new("ai-review-apply", t.ai_proposal_apply, p)
+                                .scale(ButtonScale::Sm)
+                                .tone(ButtonTone::Primary)
+                                .icon("check")
+                                .on_click(cx.listener(move |s, _, w, c| {
+                                    s.apply_chat_markdown(
+                                        Some(turn_id),
+                                        &prop_md_apply,
+                                        true,
+                                        apply_mode,
+                                        w,
+                                        c,
+                                    );
+                                })),
+                        )
+                    })
+                    .when(is_applied, |d| {
+                        d.child(
+                            UiButton::new("ai-review-undo", t.ai_proposal_undo, p)
+                                .scale(ButtonScale::Sm)
+                                .tone(ButtonTone::Secondary)
+                                .on_click(cx.listener(move |s, _, w, c| {
+                                    s.undo_ai_chat_apply(turn_id, w, c);
+                                })),
+                        )
+                    })
+                    .child(
+                        button("ai-review-close", "close", t.close, p, cx)
+                            .compact()
+                            .quiet()
+                            .on_click(cx.listener(|s, _, _, c| {
+                                s.ai_review_pane = None;
+                                c.notify();
+                            })),
+                    ),
+            );
+
+        // ── Optional Summary Bar ────────────────────────────────────────────
+        let summary_bar = (!proposal.summary.is_empty()).then(|| {
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(14.))
+                .py(px(8.))
+                .bg(Hsla {
+                    a: if p.dark { 0.45 } else { 0.55 },
+                    ..rgb(p.rail).into()
+                })
+                .border_b_1()
+                .border_color(Hsla {
+                    a: 0.40,
+                    ..rgb(p.edge).into()
+                })
+                .text_size(px(12.))
+                .line_height(relative(1.45))
+                .text_color(rgb(p.muted))
+                .child(proposal.summary.clone())
+        });
+
+        // ── Full-Height Scrollable Diff or Preview Body ─────────────────────
+        let body = if is_diff && let Some(diff) = &line_diff {
+            let mut diff_rows = div()
+                .id(("ai-review-diff-scroll", turn_id))
+                .size_full()
+                .overflow_y_scroll()
+                .py(px(6.))
+                .flex()
+                .flex_col();
+
+            if diff.rows.is_empty() {
+                diff_rows = diff_rows.child(
+                    div()
+                        .w_full()
+                        .py(px(32.))
+                        .text_center()
+                        .text_size(px(12.5))
+                        .text_color(rgb(p.muted))
+                        .child(t.ai_diff_no_changes),
+                );
+            } else {
+                for row in &diff.rows {
+                    match row {
+                        DiffRow::Separator(n) => {
+                            diff_rows = diff_rows.child(
+                                div()
+                                    .w_full()
+                                    .my(px(4.))
+                                    .py(px(4.))
+                                    .px(px(12.))
+                                    .bg(rgb(p.rail))
+                                    .border_y_1()
+                                    .border_color(Hsla {
+                                        a: 0.35,
+                                        ..rgb(p.edge).into()
+                                    })
+                                    .text_center()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(p.muted))
+                                    .child(t.ai_diff_hidden_lines(*n)),
+                            );
+                        }
+                        DiffRow::Context {
+                            old_line,
+                            new_line,
+                            text,
+                        } => {
+                            diff_rows = diff_rows.child(
+                                div()
+                                    .w_full()
+                                    .px(px(10.))
+                                    .py(px(2.))
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(8.))
+                                    .text_size(px(12.))
+                                    .line_height(relative(1.5))
+                                    .child(
+                                        div()
+                                            .w(px(26.))
+                                            .flex_shrink_0()
+                                            .text_right()
+                                            .text_size(px(10.5))
+                                            .text_color(Hsla {
+                                                a: 0.55,
+                                                ..rgb(p.muted).into()
+                                            })
+                                            .child(old_line.to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(26.))
+                                            .flex_shrink_0()
+                                            .text_right()
+                                            .text_size(px(10.5))
+                                            .text_color(Hsla {
+                                                a: 0.55,
+                                                ..rgb(p.muted).into()
+                                            })
+                                            .child(new_line.to_string()),
+                                    )
+                                    .child(div().w(px(12.)).flex_shrink_0().child(" "))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(rgb(p.muted))
+                                            .child(text.clone()),
+                                    ),
+                            );
+                        }
+                        DiffRow::Removed { old_line, text } => {
+                            diff_rows = diff_rows.child(
+                                div()
+                                    .w_full()
+                                    .px(px(10.))
+                                    .py(px(2.))
+                                    .bg(del_bg)
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(8.))
+                                    .text_size(px(12.))
+                                    .line_height(relative(1.5))
+                                    .child(
+                                        div()
+                                            .w(px(26.))
+                                            .flex_shrink_0()
+                                            .text_right()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(del_fg))
+                                            .child(old_line.to_string()),
+                                    )
+                                    .child(div().w(px(26.)).flex_shrink_0().child(" "))
+                                    .child(
+                                        div()
+                                            .w(px(12.))
+                                            .flex_shrink_0()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(del_fg))
+                                            .child("-"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(rgb(p.ink))
+                                            .child(text.clone()),
+                                    ),
+                            );
+                        }
+                        DiffRow::Added { new_line, text } => {
+                            diff_rows = diff_rows.child(
+                                div()
+                                    .w_full()
+                                    .px(px(10.))
+                                    .py(px(2.))
+                                    .bg(add_bg)
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(8.))
+                                    .text_size(px(12.))
+                                    .line_height(relative(1.5))
+                                    .child(div().w(px(26.)).flex_shrink_0().child(" "))
+                                    .child(
+                                        div()
+                                            .w(px(26.))
+                                            .flex_shrink_0()
+                                            .text_right()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(add_fg))
+                                            .child(new_line.to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(12.))
+                                            .flex_shrink_0()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(add_fg))
+                                            .child("+"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(rgb(p.ink))
+                                            .child(text.clone()),
+                                    ),
+                            );
+                        }
+                    }
+                }
+            }
+            diff_rows.into_any_element()
+        } else {
+            let rendered = match preview_node {
+                Some(node) => render_markdown_preview_blocks(&node, p, 14.0, 1.65, cx),
+                None => div()
+                    .text_size(px(13.5))
+                    .line_height(relative(1.65))
+                    .text_color(rgb(p.ink))
+                    .child(proposal.markdown.clone())
+                    .into_any_element(),
+            };
+            div()
+                .id(("ai-review-preview-scroll", turn_id))
+                .size_full()
+                .overflow_y_scroll()
+                .px(px(18.))
+                .py(px(16.))
+                .child(rendered)
+                .into_any_element()
+        };
+
+        div()
+            .w(px((review_inner_w - 1.).max(300.)))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .bg(rgb(p.paper))
+            .child(header)
+            .children(summary_bar)
+            .child(div().flex_1().min_h_0().child(body))
+            .into_any_element()
+    }
+}
+
+fn cached_chat_markdown_preview(
+    engine: &crate::prose_engine::ProseEngine,
+    turn_id: u64,
+    content: &str,
+) -> Option<crate::rich_editor::model::Node> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::hash::{Hash, Hasher};
+    const MAX_ENTRIES: usize = 64;
+
+    type CacheEntry = (u64, usize, Option<crate::rich_editor::model::Node>);
+
+    thread_local! {
+        static CACHE: RefCell<HashMap<u64, CacheEntry>> = RefCell::new(HashMap::new());
+    }
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    content.hash(&mut hasher);
+    let content_hash = hasher.finish();
+    let content_len = content.len();
+
+    CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some((h, len, node)) = map.get(&turn_id)
+            && *h == content_hash
+            && *len == content_len
+        {
+            return node.clone();
+        }
+        let parsed = engine.parse_markdown_preview(content);
+        if !map.contains_key(&turn_id) && map.len() >= MAX_ENTRIES {
+            map.clear();
+        }
+        map.insert(turn_id, (content_hash, content_len, parsed.clone()));
+        parsed
+    })
 }

@@ -55,20 +55,56 @@ pub trait AiProvider: Send + Sync {
 }
 
 /// Prepared HTTP request description built cleanly without side effects (unit-testable).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PreparedRequest {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Value,
 }
 
+impl std::fmt::Debug for PreparedRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_headers: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(k, v)| {
+                let lower = k.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "authorization" | "x-api-key" | "x-goog-api-key"
+                ) {
+                    (k.as_str(), "[REDACTED]")
+                } else {
+                    (k.as_str(), v.as_str())
+                }
+            })
+            .collect();
+        f.debug_struct("PreparedRequest")
+            .field("url", &self.url)
+            .field("headers", &redacted_headers)
+            .field("body", &self.body)
+            .finish()
+    }
+}
+
 /// Concrete provider adapter parameterized by wire protocol, base URL, and optional API key.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HttpAiProvider {
     pub protocol: AiProtocol,
     pub base_url: String,
     pub api_key: Option<String>,
     pub requires_api_key: bool,
+}
+
+impl std::fmt::Debug for HttpAiProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpAiProvider")
+            .field("protocol", &self.protocol)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("requires_api_key", &self.requires_api_key)
+            .finish()
+    }
 }
 
 impl HttpAiProvider {
@@ -422,7 +458,7 @@ pub fn parse_protocol_sse_frame(
             .and_then(Value::as_str)
             .or_else(|| err_obj.as_str())
             .unwrap_or("服务商返回未知流式错误");
-        return Err(AiError::Api(msg.to_owned()));
+        return Err(AiError::Api(redact_secrets(msg)));
     }
 
     match protocol {
@@ -438,8 +474,10 @@ pub fn parse_protocol_sse_frame(
             if let Some(choices) = val.get("choices").and_then(Value::as_array) {
                 for choice in choices {
                     if let Some(delta) = choice.get("delta") {
-                        if let Some(reasoning) =
-                            delta.get("reasoning_content").and_then(Value::as_str)
+                        if let Some(reasoning) = delta
+                            .get("reasoning_content")
+                            .or_else(|| delta.get("reasoning"))
+                            .and_then(Value::as_str)
                             && !reasoning.is_empty()
                         {
                             on_event(StreamEvent::ReasoningDelta(reasoning.to_owned()));
@@ -552,12 +590,23 @@ pub fn decode_protocol_sse_stream<R: std::io::BufRead>(
 /// Redact potential credentials or tokens before any diagnostic text reaches logs or UI.
 pub fn redact_secrets(raw: &str) -> String {
     let mut out = raw.to_owned();
-    for prefix in ["sk-", "AIza", "Bearer ", "x-api-key:"] {
+    for prefix in [
+        "sk-",
+        "AIza",
+        "Bearer ",
+        "Authorization:",
+        "authorization:",
+        "x-api-key:",
+        "x-goog-api-key:",
+    ] {
         while let Some(idx) = out.find(prefix) {
             let after = idx + prefix.len();
-            let end = out[after..]
+            let rest = &out[after..];
+            let trimmed_ws = rest.len() - rest.trim_start().len();
+            let val_start = after + trimmed_ws;
+            let end = out[val_start..]
                 .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | '}'))
-                .map_or(out.len(), |off| after + off);
+                .map_or(out.len(), |off| val_start + off);
             out.replace_range(idx..end, "[REDACTED]");
         }
     }
@@ -694,7 +743,10 @@ fn execute_http_list_models(
         if abort.is_aborted() {
             AiError::Cancelled
         } else {
-            AiError::Network(format!("获取模型列表失败：{e}"))
+            AiError::Network(format!(
+                "获取模型列表失败：{}",
+                redact_secrets(&e.to_string())
+            ))
         }
     })?;
 
@@ -739,7 +791,10 @@ fn execute_http_sse(
         if abort.is_aborted() {
             AiError::Cancelled
         } else {
-            AiError::Network(format!("无法连接 AI 服务：{e}"))
+            AiError::Network(format!(
+                "无法连接 AI 服务：{}",
+                redact_secrets(&e.to_string())
+            ))
         }
     })?;
 

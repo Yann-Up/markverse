@@ -188,6 +188,7 @@ pub struct Workbench {
     pub(super) font_picker_highlight: usize,
     pub(super) font_search: Entity<InputState>,
     pub(super) font_picker_scroll: ScrollHandle,
+    pub(super) language_before_preview: Option<UiLanguage>,
     pub(super) sidebar: bool,
     pub(super) sidebar_width: f32,
     pub(super) sidebar_resizing: bool,
@@ -281,6 +282,9 @@ pub struct Workbench {
     pub(super) ai_drawer_resize_hover: bool,
     pub(super) ai_drawer_resize_anchor: Option<(f32, f32)>,
     pub(super) ai_context_picker_open: bool,
+    pub(super) ai_model_picker_open: bool,
+    pub(super) ai_send_picker_open: bool,
+    pub(super) ai_review_pane: Option<(u64, crate::ai::ProposalViewMode)>,
     pub(super) ai_chat: crate::ai::ChatConversation,
     pub(super) ai_chat_input: Entity<TextareaState>,
     pub(super) ai_chat_scroll: ScrollHandle,
@@ -649,6 +653,7 @@ impl Workbench {
                     let val = state.read(c).value();
                     if val.ends_with('@') && !s.ai_context_picker_open {
                         s.ai_context_picker_open = true;
+                        s.ai_model_picker_open = false;
                     }
                     c.notify();
                 }
@@ -685,6 +690,7 @@ impl Workbench {
             font_picker_highlight: 0,
             font_search,
             font_picker_scroll: ScrollHandle::new(),
+            language_before_preview: None,
             sidebar: false,
             sidebar_width: f32::from(preferences::SIDEBAR_WIDTH_DEFAULT),
             sidebar_resizing: false,
@@ -779,6 +785,9 @@ impl Workbench {
             ai_drawer_resize_hover: false,
             ai_drawer_resize_anchor: None,
             ai_context_picker_open: false,
+            ai_model_picker_open: false,
+            ai_send_picker_open: false,
+            ai_review_pane: None,
             ai_chat: crate::ai::ChatConversation::new(),
             ai_chat_input,
             ai_chat_scroll: ScrollHandle::new(),
@@ -1165,6 +1174,7 @@ impl Workbench {
         self.panel = None;
         self.panel_highlight = None;
         self.font_picker = None;
+        self.revert_language_preview(w, c);
         self.search_open = false;
         self.matches.clear();
         self.search_options.clear_scope();
@@ -1198,6 +1208,7 @@ impl Workbench {
         }
         if self.font_picker.is_some() {
             self.font_picker = None;
+            self.revert_language_preview(w, c);
             w.focus(&self.panel_focus, c);
             c.notify();
             return;
@@ -1211,6 +1222,7 @@ impl Workbench {
         self.panel = None;
         self.panel_highlight = None;
         self.font_picker = None;
+        self.revert_language_preview(w, c);
         self.search_open = false;
         self.matches.clear();
         self.search_options.clear_scope();
@@ -2235,7 +2247,9 @@ impl Workbench {
     ) {
         if self.font_picker == Some(target) {
             self.font_picker = None;
+            self.revert_language_preview(w, c);
         } else {
+            self.revert_language_preview(w, c);
             self.font_picker = Some(target);
             self.font_picker_highlight = 0;
             self.font_picker_scroll.set_offset(point(px(0.), px(0.)));
@@ -2246,7 +2260,7 @@ impl Workbench {
         }
         c.notify();
     }
-    pub(super) fn step_font_picker(&mut self, delta: isize, c: &mut Context<Self>) {
+    pub(super) fn step_font_picker(&mut self, delta: isize, w: &mut Window, c: &mut Context<Self>) {
         let Some(target) = self.font_picker else {
             return;
         };
@@ -2273,6 +2287,12 @@ impl Workbench {
         } else if est_y + 40.0 > cur + 220.0 {
             self.font_picker_scroll
                 .set_offset(point(px(0.), px(-(est_y + 40.0 - 220.0))));
+        }
+        if target == FontPickerTarget::Language
+            && let Some(lang) = self.highlighted_language_option(c)
+        {
+            self.preview_language_hover(lang, w, c);
+            return;
         }
         c.notify();
     }
@@ -2360,7 +2380,37 @@ impl Workbench {
         self.ai_chat_input
             .update(c, |i, c| i.set_placeholder(t.ph_ai_chat_input, w, c));
     }
+    pub(super) fn committed_language(&self) -> UiLanguage {
+        self.language_before_preview.unwrap_or(self.prefs.language)
+    }
+    pub(super) fn preview_language_hover(
+        &mut self,
+        lang: UiLanguage,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        if self.language_before_preview.is_none() {
+            self.language_before_preview = Some(self.prefs.language);
+        }
+        if self.prefs.language != lang {
+            self.prefs.language = lang;
+            self.sync_language_placeholders(w, c);
+            self.sync_writers_preferences(c);
+            c.notify();
+        }
+    }
+    pub(super) fn revert_language_preview(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        if let Some(orig) = self.language_before_preview.take()
+            && self.prefs.language != orig
+        {
+            self.prefs.language = orig;
+            self.sync_language_placeholders(w, c);
+            self.sync_writers_preferences(c);
+            c.notify();
+        }
+    }
     pub(super) fn set_language(&mut self, lang: UiLanguage, w: &mut Window, c: &mut Context<Self>) {
+        self.language_before_preview = None;
         self.prefs.language = lang;
         super::apply_menus(lang, c);
         if !self.ephemeral {
@@ -3483,9 +3533,10 @@ accent = "#88c0d0"
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
+        cleanup_stale_print_files();
         let temp_path = std::env::temp_dir().join(format!("markverse-print-{stamp}.html"));
         let t = crate::i18n::t(self.prefs.language);
-        match std::fs::write(&temp_path, html) {
+        match write_private_temp_file(&temp_path, &html) {
             Ok(()) => {
                 if let Ok(url) = url::Url::from_file_path(&temp_path) {
                     c.open_url(url.as_str());
@@ -3493,6 +3544,7 @@ accent = "#88c0d0"
                     self.notice = Some(t.notice_print_opened.into());
                     c.notify();
                 } else {
+                    let _ = std::fs::remove_file(&temp_path);
                     self.show_panel(Panel::Error(t.err_print_url.into()), w, c);
                 }
             }
@@ -4351,6 +4403,43 @@ fn find_headless_browser() -> Option<PathBuf> {
     None
 }
 
+fn write_private_temp_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(contents.as_bytes())
+}
+
+fn cleanup_stale_print_files() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let cutoff = std::time::Duration::from_secs(600);
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with("markverse-print-") || !name.ends_with(".html") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+            && let Ok(mtime) = meta.modified()
+            && now.duration_since(mtime).is_ok_and(|age| age >= cutoff)
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn render_html_to_pdf(html: &str, dest: &std::path::Path, lang: UiLanguage) -> Result<(), String> {
     let t = crate::i18n::t(lang);
     if dest.exists() {
@@ -4364,9 +4453,14 @@ fn render_html_to_pdf(html: &str, dest: &std::path::Path, lang: UiLanguage) -> R
     let pid = std::process::id();
     let temp_html = std::env::temp_dir().join(format!("markverse-pdf-{pid}-{stamp}.html"));
     let temp_pdf = std::env::temp_dir().join(format!("markverse-pdf-{pid}-{stamp}.pdf"));
-    std::fs::write(&temp_html, html).map_err(|e| t.export_pdf_failed(&e.to_string()))?;
-    let html_url =
-        url::Url::from_file_path(&temp_html).map_err(|_| t.err_pdf_temp_url.to_owned())?;
+    write_private_temp_file(&temp_html, html).map_err(|e| t.export_pdf_failed(&e.to_string()))?;
+    let html_url = match url::Url::from_file_path(&temp_html) {
+        Ok(u) => u,
+        Err(()) => {
+            let _ = std::fs::remove_file(&temp_html);
+            return Err(t.err_pdf_temp_url.to_owned());
+        }
+    };
 
     let mut cmd = std::process::Command::new(&browser);
     cmd.arg("--headless=new")
@@ -4501,7 +4595,7 @@ impl Workbench {
                 s.update.checking = false;
                 if let Ok(releases) = res {
                     s.update.fetched_source = Some(source);
-                    s.update.expanded_tag = releases.first().map(|r| r.tag_name.clone());
+                    s.update.expanded_tag = None;
                     s.update.releases = releases;
                     s.update.error = None;
                     cx.notify();
@@ -4543,7 +4637,7 @@ impl Workbench {
                 s.update.fetched_source = Some(source);
                 match res {
                     Ok(releases) => {
-                        s.update.expanded_tag = releases.first().map(|r| r.tag_name.clone());
+                        s.update.expanded_tag = None;
                         s.update.releases = releases;
                         s.update.error = None;
                     }
@@ -4695,22 +4789,30 @@ impl Workbench {
             return;
         };
         let path = path.clone();
+        let path_bg = path.clone();
         self.update.download = UpdateDownloadState::Installing;
         cx.notify();
-        match crate::updater::apply_downloaded_update(&path) {
-            Ok(crate::updater::InstallOutcome::Restarting) => {
-                // Flush session checkpoints cleanly so open tabs & drafts restore after upgrade.
-                self.keep_and_quit(window, cx);
-            }
-            Ok(crate::updater::InstallOutcome::HandedOff) => {
-                self.reveal_in_file_manager(&path);
-                self.update.download = UpdateDownloadState::Idle;
-                cx.notify();
-            }
-            Err(err) => {
-                self.update.download = UpdateDownloadState::Error(err);
-                cx.notify();
-            }
-        }
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { crate::updater::apply_downloaded_update(&path_bg) })
+                .await;
+            let _ = this.update_in(cx, |s, window, cx| match outcome {
+                Ok(crate::updater::InstallOutcome::Restarting) => {
+                    // Flush session checkpoints cleanly so open tabs & drafts restore after upgrade.
+                    s.keep_and_quit(window, cx);
+                }
+                Ok(crate::updater::InstallOutcome::HandedOff) => {
+                    s.reveal_in_file_manager(&path);
+                    s.update.download = UpdateDownloadState::Idle;
+                    cx.notify();
+                }
+                Err(err) => {
+                    s.update.download = UpdateDownloadState::Error(err);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 }

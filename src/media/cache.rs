@@ -23,11 +23,29 @@ pub enum RemoteImageState {
     Failed(String),
 }
 
+const MAX_MEMORY_ENTRIES: usize = 512;
+
 /// Shared remote image cache owned by the desktop workbench and read by writers.
 #[derive(Clone)]
 pub struct RemoteImageCache {
     dir: PathBuf,
     states: Arc<Mutex<HashMap<String, RemoteImageState>>>,
+}
+
+fn insert_bounded(map: &mut HashMap<String, RemoteImageState>, key: String, val: RemoteImageState) {
+    if !map.contains_key(&key) && map.len() >= MAX_MEMORY_ENTRIES {
+        // Evict non-loading entries first to keep memory bounded without interrupting active fetches.
+        let victims: Vec<String> = map
+            .iter()
+            .filter(|(_, v)| !matches!(v, RemoteImageState::Loading))
+            .take(map.len() / 4 + 1)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for victim in victims {
+            map.remove(&victim);
+        }
+    }
+    map.insert(key, val);
 }
 
 impl RemoteImageCache {
@@ -56,7 +74,7 @@ impl RemoteImageCache {
         // Fast disk hit check for already-cached images across restarts
         if let Some(hit) = self.find_on_disk(url) {
             if let Ok(mut g) = self.states.lock() {
-                g.insert(url.to_owned(), RemoteImageState::Ready(hit.clone()));
+                insert_bounded(&mut g, url.to_owned(), RemoteImageState::Ready(hit.clone()));
             }
             return RemoteImageState::Ready(hit);
         }
@@ -76,7 +94,7 @@ impl RemoteImageCache {
             Some(RemoteImageState::Loading) | Some(RemoteImageState::Ready(_)) => false,
             Some(RemoteImageState::Failed(_)) if !force_retry => false,
             _ => {
-                g.insert(url.to_owned(), RemoteImageState::Loading);
+                insert_bounded(&mut g, url.to_owned(), RemoteImageState::Loading);
                 true
             }
         }
@@ -91,7 +109,7 @@ impl RemoteImageCache {
             Err(err) => RemoteImageState::Failed(err),
         };
         if let Ok(mut g) = self.states.lock() {
-            g.insert(url.to_owned(), next.clone());
+            insert_bounded(&mut g, url.to_owned(), next.clone());
         }
         next
     }
@@ -141,8 +159,22 @@ impl RemoteImageCache {
         let final_path = self.dir.join(format!("{key}.{}", format.extension()));
         let tmp_path = self.dir.join(format!("{key}.tmp"));
         std::fs::write(&tmp_path, &bytes).map_err(|e| format!("写入图片缓存失败：{e}"))?;
-        let _ = std::fs::rename(&tmp_path, &final_path);
-        prune_cache_dir(&self.dir, MAX_CACHE_BYTES);
+        if final_path.exists() {
+            let _ = std::fs::remove_file(&final_path);
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("落盘图片缓存失败：{e}"));
+        }
+        let pruned = prune_cache_dir(&self.dir, MAX_CACHE_BYTES);
+        if !pruned.is_empty()
+            && let Ok(mut g) = self.states.lock()
+        {
+            g.retain(|_, st| match st {
+                RemoteImageState::Ready(p) => !pruned.iter().any(|del| del == p),
+                _ => true,
+            });
+        }
         Ok(final_path)
     }
 
@@ -191,9 +223,9 @@ fn default_cache_dir() -> PathBuf {
 }
 
 #[cfg(feature = "desktop")]
-fn prune_cache_dir(dir: &PathBuf, max_bytes: u64) {
+fn prune_cache_dir(dir: &PathBuf, max_bytes: u64) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return Vec::new();
     };
     let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
     let mut total = 0u64;
@@ -209,15 +241,18 @@ fn prune_cache_dir(dir: &PathBuf, max_bytes: u64) {
         }
     }
     if total <= max_bytes {
-        return;
+        return Vec::new();
     }
     files.sort_by_key(|(_, _, t)| *t);
+    let mut removed = Vec::new();
     for (path, size, _) in files {
         if total <= max_bytes * 4 / 5 {
             break;
         }
         if std::fs::remove_file(&path).is_ok() {
             total = total.saturating_sub(size);
+            removed.push(path);
         }
     }
+    removed
 }

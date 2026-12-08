@@ -599,6 +599,9 @@ pub struct AiPreferences {
     pub temperature_x100: u16,
     /// Optional custom writing style / system guidance appended to MarkVerse's editorial prompt.
     pub system_prompt: String,
+    /// When true, bare `Enter` sends the AI chat message (`Shift+Enter` inserts newline);
+    /// when false, `Ctrl+Enter` / `⌘+Enter` sends (`Enter` inserts newline).
+    pub enter_to_send: bool,
 }
 
 impl Default for AiPreferences {
@@ -611,6 +614,7 @@ impl Default for AiPreferences {
             fast_model: String::new(),
             temperature_x100: 70,
             system_prompt: String::new(),
+            enter_to_send: true,
         }
     }
 }
@@ -1021,6 +1025,9 @@ impl Preferences {
                     result.ai.system_prompt = decode_multiline_setting(value)
                         .ok_or_else(|| io::Error::other("AI 风格提示词无效"))?;
                 }
+                "ai_enter_to_send" => {
+                    result.ai.enter_to_send = value.parse().map_err(io::Error::other)?;
+                }
                 "startup_behavior" => {
                     result.startup_behavior = StartupBehavior::parse(value)
                         .ok_or_else(|| io::Error::other("未知启动行为配置"))?;
@@ -1125,6 +1132,7 @@ ai_model={}\n\
 ai_fast_model={}\n\
 ai_temperature={}\n\
 ai_system_prompt={}\n\
+ai_enter_to_send={}\n\
 update_source={}\n\
 update_include_prerelease={}\n\
 startup_behavior={}\n\
@@ -1183,6 +1191,7 @@ update_auto_check={}\n",
             sanitize_setting_str(&self.ai.fast_model),
             self.ai.temperature_x100.min(200),
             encode_multiline_setting(&self.ai.system_prompt),
+            self.ai.enter_to_send,
             self.update_source.as_str(),
             self.update_include_prerelease,
             self.startup_behavior.as_str(),
@@ -1488,6 +1497,7 @@ mod tests {
                 temperature_x100: 30,
                 system_prompt:
                     "保持克制简洁的中文技术写作风格\n- 优先使用短句\n- 路径用 C:\\Docs 示例".into(),
+                enter_to_send: false,
             },
             startup_behavior: StartupBehavior::BlankPage,
             close_behavior: CloseBehavior::Minimize,

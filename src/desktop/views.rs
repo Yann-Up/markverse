@@ -2,16 +2,16 @@ use super::ui::{FeedbackTone, UiTextField, UiToast};
 use super::workbench::{Panel, UpdateDownloadState};
 use super::*;
 use assets::icon;
-use gpui_kit::base::motion::{self, Presence, Transition};
 use gpui_kit::base::Selectable;
+use gpui_kit::base::motion::{self, Presence, Transition};
 use gpui_kit::{
     component::{
+        ActiveTheme, Sizable, TitleBar,
         button::{Button, ButtonVariants},
         collapsible::Collapsible,
         resize_handle,
         scroll::ScrollableElement,
         spinner::Spinner,
-        ActiveTheme, Sizable, TitleBar,
     },
     prelude::*,
 };
@@ -2774,7 +2774,30 @@ impl Render for Workbench {
             )
             .max(0.0)
         };
-        let canvas_w = f32::from(viewport.width) - sidebar_w - ai_drawer_w;
+        let ai_review_inner_w = (f32::from(viewport.width) - sidebar_w - ai_drawer_inner_w - 300.0)
+            .clamp(320.0, super::ai_drawer::AI_REVIEW_WIDTH_DEFAULT);
+        let ai_review_target = if self.ai_drawer_open
+            && self.prefs.ai.enabled
+            && !self.focus_mode
+            && self.ai_review_pane.is_some()
+        {
+            ai_review_inner_w
+        } else {
+            0.0_f32
+        };
+        let ai_review_w = if cx.reduce_motion() {
+            ai_review_target
+        } else {
+            gpui_kit::base::spring(
+                ElementId::from("ai-review-slide-w"),
+                ai_review_target,
+                cx.theme().motion_tokens().spring_move,
+                window,
+                cx,
+            )
+            .max(0.0)
+        };
+        let canvas_w = f32::from(viewport.width) - sidebar_w - ai_drawer_w - ai_review_w;
         let wide_canvas = canvas_w >= 1120.0;
         let wide_toc_open = has_headings && !self.focus_mode && wide_canvas && self.toc_pinned;
         let toc_dock_target = if wide_toc_open { 216.0_f32 } else { 0.0_f32 };
@@ -3256,6 +3279,20 @@ impl Render for Workbench {
                                 .border_color(rgb(p.edge))
                                 .child(self.ai_drawer_view(ai_drawer_inner_w, cx)),
                         )
+                    })
+                    .when(ai_review_w > 0.5, |d| {
+                        d.child(
+                            div()
+                                .id("ai-review-pane")
+                                .w(px(ai_review_w))
+                                .h_full()
+                                .overflow_hidden()
+                                .flex_shrink_0()
+                                .bg(rgb(p.paper))
+                                .border_l_1()
+                                .border_color(rgb(p.edge))
+                                .child(self.ai_review_drawer_view(ai_review_inner_w, cx)),
+                        )
                     }),
             )
             .when(
@@ -3316,7 +3353,7 @@ impl Render for Workbench {
                             .absolute()
                             .top(px(38.))
                             .bottom(px(26.))
-                            .right(px(ai_drawer_w))
+                            .right(px(ai_drawer_w + ai_review_w))
                             .w(px(1.))
                             .child(
                                 resize_handle::<(), ResizeDragPlaceholder>(

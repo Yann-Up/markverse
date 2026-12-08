@@ -518,12 +518,36 @@ define_strings!(
     ai_btn_insert,
     ai_btn_replace,
     ai_btn_new_note,
+    ai_mode_edit,
+    ai_mode_ask,
+    ai_proposal_replace_doc,
+    ai_proposal_replace_sel,
+    ai_proposal_insert,
+    ai_proposal_append,
+    ai_proposal_generating,
+    ai_proposal_apply,
+    ai_proposal_applied,
+    ai_proposal_reject,
+    ai_proposal_rejected,
+    ai_proposal_restore,
+    ai_proposal_undo,
+    ai_proposal_expand,
+    ai_proposal_collapse,
+    ai_proposal_diff,
+    ai_diff_no_changes,
+    ai_reasoning_thinking,
+    notice_ai_replaced_doc,
+    notice_ai_appended_doc,
+    notice_ai_undone,
+    notice_ai_rejected,
     ai_ctx_selection,
     ai_ctx_picker_title,
     ai_ctx_btn,
     ai_ctx_add_doc,
     ai_ctx_remove_aria,
     ai_chat_input_aria,
+    ai_send_mode_enter_tip,
+    ai_send_mode_mod_enter_tip,
     // Settings View
     set_tab_appearance,
     set_tab_appearance_sub,
@@ -1561,6 +1585,25 @@ impl I18n {
             UiLanguage::En => format!("{label} ({count} chars)"),
             UiLanguage::Ja => format!("{label} ({count}文字)"),
             UiLanguage::Ko => format!("{label} ({count}자)"),
+        }
+    }
+
+    pub fn ai_proposal_lines_badge(self, lines: usize) -> String {
+        match self.0 {
+            UiLanguage::ZhCn | UiLanguage::ZhTw => format!("{lines} 行"),
+            UiLanguage::En => format!("{lines} lines"),
+            UiLanguage::Ja => format!("{lines} 行"),
+            UiLanguage::Ko => format!("{lines}줄"),
+        }
+    }
+
+    pub fn ai_diff_hidden_lines(self, lines: usize) -> String {
+        match self.0 {
+            UiLanguage::ZhCn => format!("··· 隐藏 {lines} 行未改动内容 ···"),
+            UiLanguage::ZhTw => format!("··· 隱藏 {lines} 行未改動內容 ···"),
+            UiLanguage::En => format!("··· {lines} unchanged lines hidden ···"),
+            UiLanguage::Ja => format!("··· 変更なしの {lines} 行を非表示 ···"),
+            UiLanguage::Ko => format!("··· 변경되지 않은 {lines}줄 숨김 ···"),
         }
     }
 

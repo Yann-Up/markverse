@@ -16,7 +16,11 @@ pub mod provider;
 pub mod registry;
 pub mod sse;
 
-pub use chat::{ChatAttachment, ChatConversation, ChatTurn, extract_insertable_markdown};
+pub use chat::{
+    ChatAttachment, ChatConversation, ChatMode, ChatTurn, DiffRow, DocProposal, DocProposalOp,
+    LineDiff, ParsedAssistantReply, ProposalStatus, ProposalViewMode, compute_line_diff,
+    extract_insertable_markdown, parse_assistant_reply, strip_think_blocks,
+};
 pub use context::{ContextBudget, ContextItem, ContextKind, assemble_context_block};
 pub use inline::{
     DiffSegment, GhostInkSession, InlineAiAction, InlineAiPhase, InlineAiSession,
@@ -252,7 +256,17 @@ impl AiManager {
             temperature: Some(effective_temp),
             max_tokens,
         };
-        provider.stream(&req, abort, on_event)
+        let mut splitter = ThinkTagSplitter::default();
+        let res = provider.stream(&req, abort, &mut |ev| match ev {
+            StreamEvent::Delta(chunk) => splitter.push(&chunk, on_event),
+            StreamEvent::ReasoningDelta(r) => on_event(StreamEvent::ReasoningDelta(r)),
+            StreamEvent::Done(usage) => {
+                splitter.finish(on_event);
+                on_event(StreamEvent::Done(usage));
+            }
+        });
+        splitter.finish(on_event);
+        res
     }
 
     /// Run a live connectivity test against the currently configured provider & primary model.
@@ -266,5 +280,157 @@ impl AiManager {
     pub fn list_models(&self, abort: &AbortHandle) -> Result<Vec<String>, AiError> {
         let provider = self.build_provider()?;
         provider.list_models(abort)
+    }
+}
+
+/// Streaming state machine that routes inline `<think>...</think>` and
+/// `<thinking>...</thinking>` blocks emitted inside `StreamEvent::Delta`
+/// (common on Qwen, DeepSeek, Ollama, and custom proxies) into
+/// `StreamEvent::ReasoningDelta` so chain-of-thought never leaks into
+/// visible replies or user documents.
+#[derive(Default)]
+pub struct ThinkTagSplitter {
+    in_think: bool,
+    pending: String,
+    trim_leading_after_close: bool,
+}
+
+impl ThinkTagSplitter {
+    const OPEN_TAGS: [&'static str; 2] = ["<think>", "<thinking>"];
+    const CLOSE_TAGS: [&'static str; 2] = ["</think>", "</thinking>"];
+
+    pub fn push(&mut self, chunk: &str, on_event: &mut dyn FnMut(StreamEvent)) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.pending.push_str(chunk);
+
+        loop {
+            if self.trim_leading_after_close && !self.in_think {
+                let trimmed_len =
+                    self.pending.len() - self.pending.trim_start_matches(['\r', '\n']).len();
+                if trimmed_len > 0 {
+                    self.pending.drain(..trimmed_len);
+                }
+                if !self.pending.is_empty() {
+                    self.trim_leading_after_close = false;
+                }
+            }
+
+            let tags: &[&str] = if self.in_think {
+                &Self::CLOSE_TAGS
+            } else {
+                &Self::OPEN_TAGS
+            };
+
+            let lower = self.pending.to_ascii_lowercase();
+            // Find earliest complete tag match (tags are pure ASCII, so byte offsets
+            // match in `self.pending` iff `pending` has same byte length; `to_ascii_lowercase`
+            // preserves byte lengths 1-to-1 for every UTF-8 sequence!).
+            let mut best_match: Option<(usize, usize)> = None;
+            for tag in tags {
+                if let Some(pos) = lower.find(tag)
+                    && best_match.is_none_or(|(best_pos, _)| pos < best_pos)
+                {
+                    best_match = Some((pos, tag.len()));
+                }
+            }
+
+            if let Some((pos, len)) = best_match {
+                if pos > 0 {
+                    let before = self.pending[..pos].to_owned();
+                    Self::emit(self.in_think, before, on_event);
+                }
+                self.pending.drain(..pos + len);
+                let was_in_think = self.in_think;
+                self.in_think = !was_in_think;
+                if was_in_think {
+                    self.trim_leading_after_close = true;
+                }
+                continue;
+            }
+
+            // No complete tag yet: check if the tail of `pending` could be a prefix of any tag.
+            let keep = Self::partial_tag_suffix_len(&lower, tags);
+            let flush_len = self.pending.len().saturating_sub(keep);
+            if flush_len > 0 {
+                let text = self.pending[..flush_len].to_owned();
+                self.pending.drain(..flush_len);
+                Self::emit(self.in_think, text, on_event);
+            }
+            break;
+        }
+    }
+
+    pub fn finish(&mut self, on_event: &mut dyn FnMut(StreamEvent)) {
+        if !self.pending.is_empty() {
+            let rest = std::mem::take(&mut self.pending);
+            Self::emit(self.in_think, rest, on_event);
+        }
+        self.trim_leading_after_close = false;
+    }
+
+    fn emit(is_reasoning: bool, text: String, on_event: &mut dyn FnMut(StreamEvent)) {
+        if text.is_empty() {
+            return;
+        }
+        if is_reasoning {
+            on_event(StreamEvent::ReasoningDelta(text));
+        } else {
+            on_event(StreamEvent::Delta(text));
+        }
+    }
+
+    fn partial_tag_suffix_len(lower: &str, tags: &[&str]) -> usize {
+        let mut max_keep = 0usize;
+        for tag in tags {
+            let max_prefix = (tag.len() - 1).min(lower.len());
+            for len in (1..=max_prefix).rev() {
+                if lower.is_char_boundary(lower.len() - len) && lower.ends_with(&tag[..len]) {
+                    max_keep = max_keep.max(len);
+                    break;
+                }
+            }
+        }
+        max_keep
+    }
+}
+
+#[cfg(test)]
+mod think_splitter_tests {
+    use super::*;
+
+    #[test]
+    fn splits_think_tags_across_arbitrary_chunk_boundaries() {
+        let mut splitter = ThinkTagSplitter::default();
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut collect = |ev: StreamEvent| match ev {
+            StreamEvent::Delta(s) => content.push_str(&s),
+            StreamEvent::ReasoningDelta(s) => reasoning.push_str(&s),
+            StreamEvent::Done(_) => {}
+        };
+        for chunk in ["<th", "ink>先思考一下", "细节</th", "ink>\n\n# 标题\n正文"] {
+            splitter.push(chunk, &mut collect);
+        }
+        splitter.finish(&mut collect);
+        assert_eq!(reasoning, "先思考一下细节");
+        assert_eq!(content, "# 标题\n正文");
+    }
+
+    #[test]
+    fn preserves_non_think_tags_like_mv_doc() {
+        let mut splitter = ThinkTagSplitter::default();
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut collect = |ev: StreamEvent| match ev {
+            StreamEvent::Delta(s) => content.push_str(&s),
+            StreamEvent::ReasoningDelta(s) => reasoning.push_str(&s),
+            StreamEvent::Done(_) => {}
+        };
+        splitter.push("<mv_doc op=\"replace_doc\"># Hello</mv_doc>", &mut collect);
+        splitter.finish(&mut collect);
+        assert!(reasoning.is_empty());
+        assert_eq!(content, "<mv_doc op=\"replace_doc\"># Hello</mv_doc>");
     }
 }

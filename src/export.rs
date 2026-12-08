@@ -157,15 +157,7 @@ pub fn to_html(title: &str, source: &str, theme: ExportTheme) -> String {
                 Tag::Link {
                     dest_url, title, ..
                 } => {
-                    let safe = if dest_url
-                        .trim()
-                        .to_ascii_lowercase()
-                        .starts_with("javascript:")
-                    {
-                        "#"
-                    } else {
-                        dest_url.as_ref()
-                    };
+                    let safe = sanitize_link_url(dest_url.as_ref());
                     body.push_str(&format!("<a href=\"{}\"", escape_html(safe)));
                     if !title.is_empty() {
                         body.push_str(&format!(" title=\"{}\"", escape_html(&title)));
@@ -175,9 +167,10 @@ pub fn to_html(title: &str, source: &str, theme: ExportTheme) -> String {
                 Tag::Image {
                     dest_url, title, ..
                 } => {
+                    let safe = sanitize_image_url(dest_url.as_ref());
                     body.push_str(&format!(
                         "<figure><img src=\"{}\" alt=\"",
-                        escape_html(&dest_url)
+                        escape_html(safe)
                     ));
                     if !title.is_empty() {
                         body.push_str(&escape_html(&title));
@@ -440,4 +433,92 @@ figure img {{ max-width: 100%; border-radius: 10px; border: 1px solid var(--edge
 </html>
 "#
     )
+}
+
+fn normalized_url_scheme(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_ascii_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn has_scheme(normalized: &str) -> bool {
+    let prefix = normalized.split(['/', '?', '#']).next().unwrap_or("");
+    prefix.contains(':')
+}
+
+fn sanitize_link_url(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "#";
+    }
+    let norm = normalized_url_scheme(trimmed);
+    if norm.starts_with("http://")
+        || norm.starts_with("https://")
+        || norm.starts_with("mailto:")
+        || norm.starts_with('#')
+        || !has_scheme(&norm)
+    {
+        trimmed
+    } else {
+        "#"
+    }
+}
+
+fn sanitize_image_url(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "";
+    }
+    let norm = normalized_url_scheme(trimmed);
+    if norm.starts_with("http://")
+        || norm.starts_with("https://")
+        || norm.starts_with("data:image/")
+        || !has_scheme(&norm)
+    {
+        trimmed
+    } else {
+        ""
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_sanitization_blocks_xss_schemes_and_allows_safe_urls() {
+        assert_eq!(sanitize_link_url("javascript:alert(1)"), "#");
+        assert_eq!(sanitize_link_url("java\tscript:alert(1)"), "#");
+        assert_eq!(sanitize_link_url("java\nscript:alert(1)"), "#");
+        assert_eq!(
+            sanitize_link_url("data:text/html,<script>alert(1)</script>"),
+            "#"
+        );
+        assert_eq!(sanitize_link_url("vbscript:msgbox(1)"), "#");
+        assert_eq!(
+            sanitize_link_url("https://example.com/a"),
+            "https://example.com/a"
+        );
+        assert_eq!(
+            sanitize_link_url("mailto:hi@example.com"),
+            "mailto:hi@example.com"
+        );
+        assert_eq!(sanitize_link_url("#section-1"), "#section-1");
+        assert_eq!(sanitize_link_url("./notes/guide.md"), "./notes/guide.md");
+    }
+
+    #[test]
+    fn image_sanitization_blocks_script_and_html_data_urls() {
+        assert_eq!(sanitize_image_url("javascript:alert(1)"), "");
+        assert_eq!(
+            sanitize_image_url("data:text/html,<svg onload=alert(1)>"),
+            ""
+        );
+        assert_eq!(
+            sanitize_image_url("data:image/png;base64,iVBORw0KGgo="),
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+        assert_eq!(sanitize_image_url("./assets/pic.png"), "./assets/pic.png");
+    }
 }

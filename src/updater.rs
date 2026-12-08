@@ -283,7 +283,7 @@ pub fn parse_releases_json(source: UpdateSource, raw: &str) -> Result<Vec<Releas
         let html_url = item
             .get("html_url")
             .and_then(Value::as_str)
-            .filter(|s| s.starts_with("https://"))
+            .filter(|s| is_allowed_update_url(s))
             .map(str::to_owned)
             .unwrap_or_else(|| match source {
                 UpdateSource::GitHub => format!("{GITHUB_RELEASES_WEB}/tag/{tag_name}"),
@@ -309,7 +309,7 @@ pub fn parse_releases_json(source: UpdateSource, raw: &str) -> Result<Vec<Releas
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim();
-                let download_url = if raw_url.starts_with("https://") {
+                let download_url = if is_allowed_update_url(raw_url) {
                     raw_url.to_owned()
                 } else if raw_url.starts_with('/') && source == UpdateSource::Cnb {
                     format!("{CNB_ORIGIN}{raw_url}")
@@ -729,6 +729,46 @@ pub fn updates_cache_dir() -> PathBuf {
 
 /// Stream-download a release asset to disk with live progress reporting and
 /// optional `SHA256SUMS.txt` integrity verification (blocking — run on worker).
+/// Validate that an update URL uses HTTPS on a trusted release host.
+pub fn is_allowed_update_url(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "github.com" | "githubusercontent.com" | "cnb.cool"
+    ) || host.ends_with(".github.com")
+        || host.ends_with(".githubusercontent.com")
+        || host.ends_with(".cnb.cool")
+}
+
+/// Sanitize a release tag into a safe single-segment directory name.
+pub fn sanitize_tag_for_dir(tag: &str) -> Result<String, String> {
+    let safe_tag: String = tag
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe_tag.is_empty() || safe_tag == "." || safe_tag == ".." || safe_tag.contains("..") {
+        return Err("Invalid release tag".into());
+    }
+    Ok(safe_tag)
+}
+
 #[cfg(feature = "desktop")]
 pub fn download_release_asset_blocking<F>(
     tag: &str,
@@ -746,20 +786,17 @@ where
         return Err("cancelled".into());
     }
 
-    if !asset.download_url.starts_with("https://") {
-        return Err("Only HTTPS download URLs are permitted".into());
+    if !is_allowed_update_url(&asset.download_url) {
+        return Err("Untrusted or non-HTTPS update download URL".into());
     }
 
-    let safe_tag: String = tag
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    let sums_url = sha256sums_url
+        .filter(|u| is_allowed_update_url(u))
+        .ok_or_else(|| {
+            "Release is missing SHA256SUMS.txt; refusing unverified update".to_owned()
+        })?;
+
+    let safe_tag = sanitize_tag_for_dir(tag)?;
     let safe_name = std::path::Path::new(&asset.name)
         .file_name()
         .and_then(|s| s.to_str())
@@ -772,41 +809,40 @@ where
 
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(300)))
+        .https_only(true)
         .http_status_as_error(false)
         .build()
         .into();
 
-    let expected_sha = if let Some(sums_url) = sha256sums_url
-        && sums_url.starts_with("https://")
-    {
-        agent
-            .get(sums_url)
-            .header(
-                "User-Agent",
-                concat!("MarkVerse/", env!("CARGO_PKG_VERSION")),
-            )
-            .call()
-            .ok()
-            .filter(|r| (200..300).contains(&r.status().as_u16()))
-            .and_then(|mut r| {
-                r.body_mut()
-                    .with_config()
-                    .limit(128 * 1024)
-                    .read_to_string()
-                    .ok()
-            })
-            .and_then(|txt| lookup_sha256sum(&txt, safe_name))
-    } else {
-        None
-    };
+    let mut sums_resp = agent
+        .get(sums_url)
+        .header(
+            "User-Agent",
+            concat!("MarkVerse/", env!("CARGO_PKG_VERSION")),
+        )
+        .call()
+        .map_err(|e| format!("Failed fetching SHA256SUMS.txt: {e}"))?;
+    let sums_status = sums_resp.status().as_u16();
+    if !(200..300).contains(&sums_status) {
+        return Err(format!(
+            "Failed fetching SHA256SUMS.txt: HTTP {sums_status}"
+        ));
+    }
+    let sums_txt = sums_resp
+        .body_mut()
+        .with_config()
+        .limit(128 * 1024)
+        .read_to_string()
+        .map_err(|e| format!("Failed reading SHA256SUMS.txt: {e}"))?;
+    let expected_sha = lookup_sha256sum(&sums_txt, safe_name)
+        .ok_or_else(|| format!("SHA256SUMS.txt does not contain checksum for {safe_name}"))?;
 
     // Reuse an already-downloaded file if its SHA-256 matches.
     if final_path.is_file()
-        && let Some(ref want) = expected_sha
         && let Ok(bytes) = std::fs::read(&final_path)
     {
         let got = hex::encode(Sha256::digest(&bytes));
-        if got.eq_ignore_ascii_case(want) {
+        if got.eq_ignore_ascii_case(&expected_sha) {
             let len = bytes.len() as u64;
             on_progress(len, len);
             return Ok(final_path);
@@ -867,16 +903,14 @@ where
     file.flush().map_err(|e| format!("Flush error: {e}"))?;
     drop(file);
 
-    if let Some(ref want) = expected_sha {
-        let got = hex::encode(hasher.finalize());
-        if !got.eq_ignore_ascii_case(want) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!(
-                "SHA-256 verification failed (expected {}, got {})",
-                &want[..12],
-                &got[..12]
-            ));
-        }
+    let got = hex::encode(hasher.finalize());
+    if !got.eq_ignore_ascii_case(&expected_sha) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "SHA-256 verification failed (expected {}, got {})",
+            &expected_sha[..12],
+            &got[..12]
+        ));
     }
 
     if final_path.exists() {
@@ -1237,5 +1271,33 @@ mod tests {
             "https://github.com/markverse-app/markverse/releases/download/v0.2.0-beta.1/MarkVerse-v0.2.0-beta.1-windows-x64-setup.exe"
         );
         assert_eq!(assets[1].name, "SHA256SUMS.txt");
+    }
+
+    #[test]
+    fn update_url_allowlist_and_tag_sanitization_block_untrusted_inputs() {
+        assert!(is_allowed_update_url(
+            "https://github.com/markverse-app/markverse/releases/download/v0.1.0/app.exe"
+        ));
+        assert!(is_allowed_update_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/123"
+        ));
+        assert!(is_allowed_update_url(
+            "https://cnb.cool/xddcode/markverse/-/releases/download/v0.1.0/app.exe"
+        ));
+        assert!(!is_allowed_update_url("http://github.com/a/b"));
+        assert!(!is_allowed_update_url("https://evil.example.com/app.exe"));
+        assert!(!is_allowed_update_url(
+            "https://github.com@evil.example.com/app.exe"
+        ));
+        assert!(!is_allowed_update_url("https://notgithub.com/app.exe"));
+
+        assert_eq!(
+            sanitize_tag_for_dir("v0.1.0-beta.2").unwrap(),
+            "v0.1.0-beta.2"
+        );
+        assert!(sanitize_tag_for_dir("").is_err());
+        assert!(sanitize_tag_for_dir(".").is_err());
+        assert!(sanitize_tag_for_dir("..").is_err());
+        assert!(sanitize_tag_for_dir("v1..2").is_err());
     }
 }

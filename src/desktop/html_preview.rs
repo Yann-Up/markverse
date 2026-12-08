@@ -150,11 +150,44 @@ fn convert_children(handle: &Handle, depth: usize) -> Vec<HtmlNode> {
     out
 }
 
+fn cached_html_fragment(html: &str) -> std::sync::Arc<Vec<HtmlNode>> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::hash::{Hash, Hasher};
+    use std::sync::Arc;
+    const MAX_ENTRIES: usize = 128;
+
+    type CacheEntry = (String, Arc<Vec<HtmlNode>>);
+
+    thread_local! {
+        static CACHE: RefCell<HashMap<u64, CacheEntry>> = RefCell::new(HashMap::new());
+    }
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    html.hash(&mut hasher);
+    let key = hasher.finish();
+
+    CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some((src, nodes)) = map.get(&key)
+            && src == html
+        {
+            return Arc::clone(nodes);
+        }
+        let parsed = Arc::new(parse_html_fragment(html));
+        if map.len() >= MAX_ENTRIES {
+            map.clear();
+        }
+        map.insert(key, (html.to_owned(), Arc::clone(&parsed)));
+        parsed
+    })
+}
+
 /// Returns `true` if the HTML snippet produces any visible content (text,
 /// image, picture, table, hr, checkbox, media, details, etc.). Pure wrapper
 /// tags like `<div align="center">` or `</div>` return `false`.
 pub(super) fn html_has_visible_content(html: &str) -> bool {
-    let nodes = parse_html_fragment(html);
+    let nodes = cached_html_fragment(html);
     nodes.iter().any(node_is_visible)
 }
 
@@ -637,7 +670,7 @@ pub(super) fn render_html_block_preview(
     p: Palette,
     cx: &mut Context<Writer>,
 ) -> AnyElement {
-    let nodes = parse_html_fragment(html);
+    let nodes = cached_html_fragment(html);
     if !nodes.iter().any(node_is_visible) {
         return div().into_any_element();
     }

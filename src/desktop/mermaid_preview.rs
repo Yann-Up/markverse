@@ -184,6 +184,36 @@ fn parse_seq_message(line: &str) -> Option<(String, String, String, bool)> {
     None
 }
 
+fn cached_parse_mermaid(source: &str) -> Option<MermaidDiagram> {
+    use std::cell::RefCell;
+    use std::hash::{Hash, Hasher};
+    const MAX_ENTRIES: usize = 64;
+
+    thread_local! {
+        static CACHE: RefCell<HashMap<u64, (String, Option<MermaidDiagram>)>> =
+            RefCell::new(HashMap::new());
+    }
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    source.hash(&mut hasher);
+    let key = hasher.finish();
+
+    CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some((src, diag)) = map.get(&key)
+            && src == source
+        {
+            return diag.clone();
+        }
+        let parsed = parse_mermaid(source);
+        if map.len() >= MAX_ENTRIES {
+            map.clear();
+        }
+        map.insert(key, (source.to_owned(), parsed.clone()));
+        parsed
+    })
+}
+
 /// Render a Mermaid diagram natively in GPUI if supported (`flowchart`/`graph`
 /// or `sequenceDiagram`), returning `None` for unsupported types.
 pub(super) fn render_mermaid_preview(
@@ -193,7 +223,7 @@ pub(super) fn render_mermaid_preview(
     p: Palette,
     cx: &mut Context<Writer>,
 ) -> Option<AnyElement> {
-    let diagram = parse_mermaid(source)?;
+    let diagram = cached_parse_mermaid(source)?;
     let group_id = SharedString::from(format!("mermaid-preview-{node_pos}"));
 
     let inner: AnyElement = match diagram {

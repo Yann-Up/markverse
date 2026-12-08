@@ -73,11 +73,13 @@ fn hash(text: &str) -> u64 {
     hash
 }
 
+const MAX_HIGHLIGHT_ENTRIES: usize = 256;
+
 struct Entry {
     lang: u64,
     content: u64,
     dark: bool,
-    tokens: Vec<Token>,
+    tokens: std::sync::Arc<[Token]>,
 }
 
 /// Per-block token cache keyed by language, content hash and appearance.
@@ -95,7 +97,7 @@ impl Highlights {
         language: &str,
         body: &str,
         dark: bool,
-    ) -> Option<Vec<Token>> {
+    ) -> Option<std::sync::Arc<[Token]>> {
         let lang = hash(language);
         let content = hash(body);
         if let Some(tokens) = self
@@ -103,18 +105,22 @@ impl Highlights {
             .borrow()
             .get(&index)
             .filter(|e| e.lang == lang && e.content == content && e.dark == dark)
-            .map(|e| e.tokens.clone())
+            .map(|e| std::sync::Arc::clone(&e.tokens))
         {
             return Some(tokens);
         }
-        let tokens = highlight(language, body, dark);
-        self.entries.borrow_mut().insert(
+        let tokens: std::sync::Arc<[Token]> = highlight(language, body, dark).into();
+        let mut map = self.entries.borrow_mut();
+        if !map.contains_key(&index) && map.len() >= MAX_HIGHLIGHT_ENTRIES {
+            map.clear();
+        }
+        map.insert(
             index,
             Entry {
                 lang,
                 content,
                 dark,
-                tokens: tokens.clone(),
+                tokens: std::sync::Arc::clone(&tokens),
             },
         );
         Some(tokens)

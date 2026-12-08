@@ -110,7 +110,7 @@ pub(super) fn start_listener() -> Option<std::sync::mpsc::Receiver<(bool, Vec<Pa
         let _ = fs::create_dir_all(parent);
     }
     let payload = format!("{}\n{token}\n", addr.port());
-    fs::write(&port_file, payload).ok()?;
+    write_private_port_file(&port_file, &payload).ok()?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("markverse-single-instance".into())
@@ -139,4 +139,22 @@ pub(super) fn start_listener() -> Option<std::sync::mpsc::Receiver<(bool, Vec<Pa
         })
         .ok()?;
     Some(rx)
+}
+
+fn write_private_port_file(path: &std::path::Path, payload: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(payload.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, payload)
+    }
 }

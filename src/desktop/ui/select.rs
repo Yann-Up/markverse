@@ -13,18 +13,56 @@ use gpui_kit::{
 use std::{cell::Cell, rc::Rc};
 
 pub(crate) type SelectCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+pub(crate) type SelectHoverCallback = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 type ToggleCallback = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+#[derive(Clone)]
+pub(crate) enum SelectLeading {
+    Image(SharedString),
+    Glyph(SharedString),
+}
 
 pub(crate) enum SelectEntry {
     Section(SharedString),
     Item {
         label: SharedString,
         hint: Option<SharedString>,
+        leading: Option<SelectLeading>,
         preview_font: Option<SharedString>,
         selected: bool,
         on_select: SelectCallback,
+        on_hover: Option<SelectHoverCallback>,
     },
     Hint(SharedString),
+}
+
+fn render_leading(leading: SelectLeading, p: Palette) -> Div {
+    match leading {
+        SelectLeading::Image(path) => div()
+            .w(px(18.))
+            .h(px(14.))
+            .flex_shrink_0()
+            .rounded(px(2.5))
+            .overflow_hidden()
+            .border_1()
+            .border_color(Hsla {
+                a: if p.dark { 0.18 } else { 0.14 },
+                ..rgb(p.ink).into()
+            })
+            .child(img(path).w_full().h_full().object_fit(ObjectFit::Cover)),
+        SelectLeading::Glyph(glyph) => div()
+            .w(px(18.))
+            .h(px(14.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.5))
+            .line_height(px(14.))
+            .font_weight(FontWeight::NORMAL)
+            .text_color(rgb(p.ink))
+            .child(glyph),
+    }
 }
 
 /// Anchored trigger button for `UiSelectPopover` backed by GPUI Kit's native
@@ -35,6 +73,7 @@ pub(crate) enum SelectEntry {
 pub(crate) struct UiSelectTrigger {
     id: ElementId,
     label: SharedString,
+    leading: Option<SelectLeading>,
     preview_font: Option<SharedString>,
     open: bool,
     width: f32,
@@ -54,6 +93,7 @@ impl UiSelectTrigger {
         Self {
             id: id.into(),
             label: label.into(),
+            leading: None,
             preview_font: None,
             open,
             width: 244.,
@@ -61,6 +101,11 @@ impl UiSelectTrigger {
             anchor_bounds,
             on_toggle: None,
         }
+    }
+
+    pub fn leading(mut self, leading: SelectLeading) -> Self {
+        self.leading = Some(leading);
+        self
     }
 
     pub fn preview_font(mut self, family: SharedString) -> Self {
@@ -121,11 +166,22 @@ impl RenderOnce for UiSelectTrigger {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_ellipsis()
-                            .when_some(self.preview_font, |d, fam| d.font_family(fam))
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::NORMAL)
-                            .child(self.label),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .when_some(self.leading, |d, leading| {
+                                d.child(render_leading(leading, p))
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_ellipsis()
+                                    .when_some(self.preview_font, |d, fam| d.font_family(fam))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::NORMAL)
+                                    .child(self.label),
+                            ),
                     )
                     .child(
                         div()
@@ -159,6 +215,7 @@ pub(crate) struct UiSelectPopover {
     entries: Vec<SelectEntry>,
     empty_text: SharedString,
     on_dismiss: SelectCallback,
+    on_hover_leave: Option<SelectCallback>,
 }
 
 impl UiSelectPopover {
@@ -184,7 +241,13 @@ impl UiSelectPopover {
             entries,
             empty_text: empty_text.into(),
             on_dismiss: Rc::new(on_dismiss),
+            on_hover_leave: None,
         }
+    }
+
+    pub fn on_hover_leave(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_hover_leave = Some(Rc::new(f));
+        self
     }
 
     pub fn width(mut self, w: f32) -> Self {
@@ -273,60 +336,72 @@ impl RenderOnce for UiSelectPopover {
                 SelectEntry::Item {
                     label,
                     hint,
+                    leading,
                     preview_font,
                     selected,
                     on_select,
+                    on_hover,
                 } => {
                     let is_highlighted = item_index == self.highlighted;
                     let idx = item_index;
                     item_index += 1;
-                    list = list.child(
-                        Button::new(("select-opt", idx))
-                            .ghost()
-                            .h(px(32.))
-                            .w_full()
-                            .px(px(9.))
-                            .rounded(px(6.5))
-                            .justify_start()
-                            .selected(is_highlighted && !selected)
-                            .when(selected, |b| {
-                                b.bg(p.accent_soft(if p.dark { 0.22 } else { 0.11 }))
-                            })
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(div().w(px(14.)).flex_shrink_0().when(selected, |d| {
-                                        d.text_color(rgb(p.accent))
-                                            .child(icon("check").with_size(px(13.)))
-                                    }))
-                                    .child(
+                    let btn = Button::new(("select-opt", idx))
+                        .ghost()
+                        .h(px(32.))
+                        .w_full()
+                        .px(px(9.))
+                        .rounded(px(6.5))
+                        .justify_start()
+                        .selected(is_highlighted && !selected)
+                        .when(selected, |b| {
+                            b.bg(p.accent_soft(if p.dark { 0.22 } else { 0.11 }))
+                        })
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(div().w(px(14.)).flex_shrink_0().when(selected, |d| {
+                                    d.text_color(rgb(p.accent))
+                                        .child(icon("check").with_size(px(13.)))
+                                }))
+                                .when_some(leading, |d, leading| {
+                                    d.child(render_leading(leading, p))
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_ellipsis()
+                                        .when_some(preview_font, |d, fam| d.font_family(fam))
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::NORMAL)
+                                        .child(label),
+                                )
+                                .when_some(hint, |d, h| {
+                                    d.child(
                                         div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_ellipsis()
-                                            .when_some(preview_font, |d, fam| d.font_family(fam))
-                                            .text_size(px(13.))
-                                            .font_weight(FontWeight::NORMAL)
-                                            .child(label),
+                                            .flex_shrink_0()
+                                            .text_size(px(11.))
+                                            .text_color(Hsla {
+                                                a: 0.68,
+                                                ..rgb(p.muted).into()
+                                            })
+                                            .child(h),
                                     )
-                                    .when_some(hint, |d, h| {
-                                        d.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_size(px(11.))
-                                                .text_color(Hsla {
-                                                    a: 0.68,
-                                                    ..rgb(p.muted).into()
-                                                })
-                                                .child(h),
-                                        )
-                                    }),
-                            )
-                            .on_click(move |_, w, c| on_select(w, c)),
+                                }),
+                        )
+                        .on_click(move |_, w, c| on_select(w, c));
+                    list = list.child(
+                        div()
+                            .id(("select-opt-hover", idx))
+                            .w_full()
+                            .when_some(on_hover, |d, cb| {
+                                d.on_hover(move |hovered, w, c| cb(*hovered, w, c))
+                            })
+                            .child(btn),
                     );
                 }
             }
@@ -347,6 +422,13 @@ impl RenderOnce for UiSelectPopover {
         let card = div()
             .id(self.id)
             .occlude()
+            .when_some(self.on_hover_leave, |d, cb| {
+                d.on_hover(move |hovered, w, c| {
+                    if !*hovered {
+                        cb(w, c);
+                    }
+                })
+            })
             .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
             .on_scroll(|_, _, c| c.stop_propagation())
             .absolute()

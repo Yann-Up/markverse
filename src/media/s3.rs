@@ -401,7 +401,7 @@ impl MediaStore for S3MediaStore {
 
 #[cfg(feature = "desktop")]
 fn format_ureq_error(err: ureq::Error) -> String {
-    let msg = err.to_string();
+    let msg = crate::ai::provider::redact_secrets(&err.to_string());
     if msg.contains("dns") || msg.contains("lookup") {
         format!("无法解析 S3 Endpoint 域名，请检查网络或地址：{msg}")
     } else if msg.contains("timeout") || msg.contains("timed out") {

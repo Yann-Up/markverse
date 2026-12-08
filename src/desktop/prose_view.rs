@@ -4154,6 +4154,7 @@ fn render_block_node(
 }
 
 fn cached_image_dimensions(writer: &Writer, path: &std::path::Path) -> Option<(u32, u32)> {
+    const MAX_IMAGE_DIMS: usize = 256;
     let mut cache = writer.image_dims.borrow_mut();
     if let Some(&dims) = cache.get(path) {
         return dims;
@@ -4161,6 +4162,9 @@ fn cached_image_dimensions(writer: &Writer, path: &std::path::Path) -> Option<(u
     let probed = image::image_dimensions(path)
         .ok()
         .filter(|&(w, h)| w > 0 && h > 0);
+    if cache.len() >= MAX_IMAGE_DIMS {
+        cache.clear();
+    }
     cache.insert(path.to_path_buf(), probed);
     probed
 }
@@ -4184,11 +4188,40 @@ fn resolve_local_image_path(
     src: &str,
     base_dir: Option<&std::path::Path>,
 ) -> Option<std::path::PathBuf> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+    const MAX_ENTRIES: usize = 256;
+    const TTL: Duration = Duration::from_secs(2);
+
     let trimmed = src.trim();
     if trimmed.is_empty() {
         return None;
     }
+
+    type CacheKey = (Option<std::path::PathBuf>, String);
+    type CacheVal = (Instant, Option<std::path::PathBuf>);
+
+    thread_local! {
+        static CACHE: RefCell<HashMap<CacheKey, CacheVal>> = RefCell::new(HashMap::new());
+    }
+
+    let key = (
+        base_dir.map(std::path::Path::to_path_buf),
+        trimmed.to_owned(),
+    );
+    let now = Instant::now();
+    if let Some(hit) = CACHE.with(|cell| {
+        cell.borrow()
+            .get(&key)
+            .filter(|(ts, _)| now.duration_since(*ts) < TTL)
+            .map(|(_, path)| path.clone())
+    }) {
+        return hit;
+    }
+
     let decoded = trimmed.replace("%20", " ");
+    let mut resolved = None;
     for candidate_str in [trimmed, decoded.as_str()] {
         let path = std::path::Path::new(candidate_str);
         let candidate = if path.is_absolute() {
@@ -4197,10 +4230,19 @@ fn resolve_local_image_path(
             base_dir.map(|b| b.join(path))
         };
         if let Some(found) = candidate.filter(|f| f.is_file()) {
-            return Some(found);
+            resolved = Some(found);
+            break;
         }
     }
-    None
+
+    CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if !map.contains_key(&key) && map.len() >= MAX_ENTRIES {
+            map.clear();
+        }
+        map.insert(key, (now, resolved.clone()));
+    });
+    resolved
 }
 
 /// Parse simple top-level YAML/TOML front matter `key: value` / list entries
@@ -5834,6 +5876,71 @@ pub(super) fn render_slash_preview_card(
             .child(bar(136., 5., 0.28))
             .child(div().w_full().h(px(1.5)).bg(rgb(sp.edge)))
             .child(bar(108., 5., 0.28))
+            .into_any_element(),
+        // 11: Image
+        11 => div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .w(px(124.))
+                    .h(px(52.))
+                    .rounded(px(6.))
+                    .bg(rgb(sp.rail))
+                    .border_1()
+                    .border_color(rgb(sp.edge))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgb(sp.muted))
+                    .child(icon("image").with_size(px(20.))),
+            )
+            .child(bar(64., 4.5, 0.35))
+            .into_any_element(),
+        // 12: AI Writing
+        12 => div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(7.))
+            .child(
+                div()
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .bg(sp.accent_soft(if sp.dark { 0.18 } else { 0.10 }))
+                    .border_1()
+                    .border_color(sp.accent_soft(if sp.dark { 0.42 } else { 0.28 }))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(rgb(sp.accent))
+                            .child(icon("sparkles").with_size(px(12.))),
+                    )
+                    .child(
+                        div()
+                            .w(px(86.))
+                            .h(px(5.))
+                            .rounded_full()
+                            .bg(sp.accent_soft(if sp.dark { 0.55 } else { 0.42 })),
+                    ),
+            )
+            .child(ink_bar(144., 5., 0.40))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(ink_bar(98., 5., 0.30))
+                    .child(div().w(px(2.)).h(px(10.)).rounded_full().bg(rgb(sp.accent))),
+            )
             .into_any_element(),
         // 13: Math block
         13 => div()

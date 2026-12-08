@@ -24,6 +24,6 @@ pub(crate) use menu::{UiMenu, UiMenuLabel, UiMenuRow};
 pub(crate) use notice::{FeedbackTone, UiInlineNotice, UiToast};
 pub(crate) use rich_text::{UiRichText, paint_wrapped_line_range_selection};
 pub(crate) use segmented::UiSegmented;
-pub(crate) use select::{SelectEntry, UiSelectPopover, UiSelectTrigger};
+pub(crate) use select::{SelectEntry, SelectLeading, UiSelectPopover, UiSelectTrigger};
 pub(crate) use stepper::UiStepper;
 pub(crate) use switch::UiSwitch;

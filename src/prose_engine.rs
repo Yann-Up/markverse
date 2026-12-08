@@ -933,11 +933,13 @@ impl ProseEngine {
                 .resolve(sel.from())
                 .ok()
                 .and_then(|r| {
-                    (1..=r.depth).rev().find_map(|d| match r.node(d).ty().name() {
-                        "orderedList" => Some("orderedList"),
-                        "bulletList" => Some("bulletList"),
-                        _ => None,
-                    })
+                    (1..=r.depth)
+                        .rev()
+                        .find_map(|d| match r.node(d).ty().name() {
+                            "orderedList" => Some("orderedList"),
+                            "bulletList" => Some("bulletList"),
+                            _ => None,
+                        })
                 })
                 .unwrap_or("bulletList");
             let Some(list_node) = schema

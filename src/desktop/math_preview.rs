@@ -1629,6 +1629,71 @@ fn contains_tall_node(node: &MathNode) -> bool {
 // Public Entry Points
 // ─────────────────────────────────────────────────────────────────────────────
 
+fn cached_latex_lines(raw: &str) -> std::sync::Arc<Vec<MathNode>> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::hash::{Hash, Hasher};
+    use std::sync::Arc;
+    const MAX_ENTRIES: usize = 128;
+
+    type CacheEntry = (String, Arc<Vec<MathNode>>);
+
+    thread_local! {
+        static CACHE: RefCell<HashMap<u64, CacheEntry>> = RefCell::new(HashMap::new());
+    }
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    raw.hash(&mut hasher);
+    let key = hasher.finish();
+
+    CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some((src, lines)) = map.get(&key)
+            && src == raw
+        {
+            return Arc::clone(lines);
+        }
+        let parsed = Arc::new(parse_latex_lines(raw));
+        if map.len() >= MAX_ENTRIES {
+            map.clear();
+        }
+        map.insert(key, (raw.to_owned(), Arc::clone(&parsed)));
+        parsed
+    })
+}
+
+fn cached_latex_inline(raw: &str) -> std::sync::Arc<MathNode> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::hash::{Hash, Hasher};
+    use std::sync::Arc;
+    const MAX_ENTRIES: usize = 256;
+
+    thread_local! {
+        static CACHE: RefCell<HashMap<u64, (String, Arc<MathNode>)>> =
+            RefCell::new(HashMap::new());
+    }
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    raw.hash(&mut hasher);
+    let key = hasher.finish();
+
+    CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some((src, node)) = map.get(&key)
+            && src == raw
+        {
+            return Arc::clone(node);
+        }
+        let parsed = Arc::new(parse_latex_inline(raw));
+        if map.len() >= MAX_ENTRIES {
+            map.clear();
+        }
+        map.insert(key, (raw.to_owned(), Arc::clone(&parsed)));
+        parsed
+    })
+}
+
 /// Render a display-math (`$$ ... $$` or standalone `$ ... $`) block as a 2D
 /// typeset mathematical formula with horizontal scrolling for wide equations.
 pub(super) fn render_math_block_preview(
@@ -1638,7 +1703,7 @@ pub(super) fn render_math_block_preview(
     p: Palette,
     cx: &mut Context<Writer>,
 ) -> AnyElement {
-    let lines = parse_latex_lines(raw);
+    let lines = cached_latex_lines(raw);
     let math_size = (writer.prose_size.clamp(14., 24.) * 1.15).min(24.);
     let group_id = SharedString::from(format!("raw-math-{node_pos}"));
     let ctx = MathRenderCtx {
@@ -1669,7 +1734,7 @@ pub(super) fn render_math_block_preview(
                 .child(crate::i18n::current().math_empty_placeholder),
         );
     } else {
-        for line in &lines {
+        for line in lines.iter() {
             body = body.child(
                 div()
                     .min_w_full()
@@ -1761,7 +1826,7 @@ pub(super) fn render_math_live_preview(
     p: Palette,
     cx: &App,
 ) -> AnyElement {
-    let lines = parse_latex_lines(raw);
+    let lines = cached_latex_lines(raw);
     let math_size = (writer.prose_size.clamp(14., 22.) * 1.08).min(22.);
     let ctx = MathRenderCtx {
         font: super::theme::default_math_font(cx),
@@ -1797,7 +1862,7 @@ pub(super) fn render_math_live_preview(
                 .child(crate::i18n::current().math_empty_placeholder),
         );
     } else {
-        for line in &lines {
+        for line in lines.iter() {
             body = body.child(
                 div()
                     .min_w_full()
@@ -1824,7 +1889,7 @@ pub(super) fn render_inline_math(
     ink: Hsla,
     cx: &App,
 ) -> AnyElement {
-    let ast = parse_latex_inline(raw);
+    let ast = cached_latex_inline(raw);
     let ctx = MathRenderCtx {
         font: super::theme::default_math_font(cx),
         mono: cx.theme().mono_font_family.clone(),

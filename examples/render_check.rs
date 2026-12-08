@@ -331,6 +331,60 @@ fn showcase_captures(output: &str) {
     );
     println!("Captured showcase-settings-dark.png (1320 × 840, graphite dark settings)");
 
+    // 5b. Settings General -> Language dropdown (with flags + 繁 glyph) in Light & Dark modes
+    cx.update_window(handle, |_, w, c| {
+        view.update(c, |v, c| {
+            v.set_appearance(AppearanceMode::Light, w, c);
+            v.set_palette(0, w, c);
+        });
+        w.click(("settings-tab", 0usize), c);
+        w.render_frame(c);
+        w.click("ui-lang-select", c);
+        w.render_frame(c);
+    })
+    .unwrap();
+    // Allow async embedded SVG image decoding to settle before capturing.
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, c| {
+        w.render_frame(c);
+    })
+    .unwrap();
+    save_screenshot(
+        &mut cx,
+        handle,
+        format!("{output}/showcase-settings-lang.png"),
+    );
+    println!("Captured showcase-settings-lang.png (1320 × 840, paper light language picker)");
+
+    cx.update_window(handle, |_, w, c| {
+        view.update(c, |v, c| {
+            v.set_appearance(AppearanceMode::Dark, w, c);
+            v.set_palette(4, w, c);
+        });
+        w.render_frame(c);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, c| {
+        w.render_frame(c);
+    })
+    .unwrap();
+    save_screenshot(
+        &mut cx,
+        handle,
+        format!("{output}/showcase-settings-lang-dark.png"),
+    );
+    println!(
+        "Captured showcase-settings-lang-dark.png (1320 × 840, graphite dark language picker)"
+    );
+
+    // Dismiss popover before next step
+    cx.update_window(handle, |_, w, c| {
+        w.press("escape", c);
+        w.render_frame(c);
+    })
+    .unwrap();
+
     // 6. Command Palette (UiDialog + UiKbd) in Light mode
     cx.update_window(handle, |_, w, c| {
         w.press("escape", c);

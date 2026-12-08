@@ -497,7 +497,10 @@ pub const BLOCKS: [BlockEntry; 14] = [
         title: "AI 写作",
         description: "根据上下文起草段落、整理结构或生成表格",
         keywords: "ai 写作 起草 续写 润色 助手 write draft sparkles",
-        hint: "⌘⇧K",
+        #[cfg(target_os = "macos")]
+        hint: "⇧⌘K",
+        #[cfg(not(target_os = "macos"))]
+        hint: "Ctrl+Shift+K",
         prefix: "",
         suffix: "",
     },

@@ -369,12 +369,17 @@ impl Workbench {
             .detach();
 
         let weak_writer = writer.downgrade();
+        let poll_abort = abort;
         c.spawn(async move |this, cx| {
             let mut finished = false;
             while !finished {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(24))
                     .await;
+                if weak_writer.upgrade().is_none() {
+                    poll_abort.abort();
+                    break;
+                }
                 let mut delta_buf = String::new();
                 let mut reason_buf = String::new();
                 let mut done_err: Option<Option<String>> = None;
