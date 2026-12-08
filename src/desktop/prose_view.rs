@@ -2408,9 +2408,13 @@ pub(super) fn render_prose_canvas(writer: &Writer, cx: &mut Context<Writer>) -> 
             .into_any_element()
     };
 
+    let effective_col = super::writer::effective_prose_column(
+        writer.column,
+        f32::from(writer.scroll.bounds().size.width),
+    );
     let estimate_block_h = |node: &Node| -> f32 {
         let name = node.ty().name();
-        let col_px = writer.column.max(360.0);
+        let col_px = effective_col.max(360.0);
         let chars_per_line = (col_px / (prose_size * 0.92)).max(18.0);
         let text_lines = |txt: &str| -> f32 {
             if txt.is_empty() {
@@ -2489,7 +2493,7 @@ pub(super) fn render_prose_canvas(writer: &Writer, cx: &mut Context<Writer>) -> 
             }
             (0, total_blocks, 0.0_f32, 0.0_f32)
         } else {
-            let metrics = (prose_size, writer.column);
+            let metrics = (prose_size, effective_col.round());
             if layout.cached_metrics != metrics || layout.measured_heights.len() != total_blocks {
                 layout.cached_metrics = metrics;
                 layout.measured_heights.clear();
@@ -4641,14 +4645,10 @@ pub(super) fn render_image_card(
                 },
             );
 
-        let avail_col = {
-            let scroll_w = f32::from(writer.scroll.bounds().size.width);
-            if scroll_w > 1.0 {
-                writer.column.min((scroll_w - 172.).max(180.))
-            } else {
-                writer.column
-            }
-        };
+        let avail_col = super::writer::effective_prose_column(
+            writer.column,
+            f32::from(writer.scroll.bounds().size.width),
+        );
         let max_w = (avail_col - 4.).max(180.);
         let max_h = 480.0_f32;
         let fitted = cached_image_dimensions(writer, &path)

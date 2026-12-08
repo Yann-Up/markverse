@@ -18,6 +18,65 @@ use gpui_kit::{
 };
 use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
 
+/// Persisted sentinel value in `Preferences::column` representing Full-Width ("通栏") mode.
+pub(crate) const COLUMN_FULL_SENTINEL: f32 = 960.0;
+
+/// Compute `(max_box_w, pad_left, pad_right)` for the writing canvas given the
+/// configured column tier, canvas mode, and available scroll viewport width.
+///
+/// - `column >= 960` ("通栏") removes the fixed width cap so the column fills the
+///   available canvas width on both 13" laptops and wide desktop monitors.
+/// - Constrained tiers (`640` / `720` / `840`) keep symmetric optical margins on
+///   wide canvases and gracefully trim right-side slack on tighter viewports so
+///   `宽栏` stays distinct from `通栏` on 13" screens.
+pub(crate) fn resolve_column_layout(
+    column: f32,
+    is_prose_canvas: bool,
+    avail_w: f32,
+) -> (Option<f32>, f32, f32) {
+    let is_full = column >= COLUMN_FULL_SENTINEL - 0.5;
+    if is_prose_canvas {
+        const LEFT_PAD: f32 = 12.0;
+        const GUTTER_W: f32 = 74.0;
+        const MIN_RIGHT_PAD: f32 = 36.0;
+        const SYMMETRIC_RIGHT_PAD: f32 = LEFT_PAD + GUTTER_W; // 86.0
+        if is_full {
+            (None, LEFT_PAD, MIN_RIGHT_PAD)
+        } else {
+            let right_pad = if avail_w > 1.0 && avail_w < column + SYMMETRIC_RIGHT_PAD * 2.0 {
+                // Trim excess right padding before pinching the text column on compact screens.
+                (avail_w - column - SYMMETRIC_RIGHT_PAD).clamp(MIN_RIGHT_PAD, SYMMETRIC_RIGHT_PAD)
+            } else {
+                SYMMETRIC_RIGHT_PAD
+            };
+            (
+                Some(column + SYMMETRIC_RIGHT_PAD + right_pad),
+                LEFT_PAD,
+                right_pad,
+            )
+        }
+    } else if is_full {
+        (None, 36.0, 36.0)
+    } else {
+        (Some(column + 96.0), 48.0, 48.0)
+    }
+}
+
+/// Effective inner prose text width (in DIP) available for images and height estimates.
+pub(crate) fn effective_prose_column(column: f32, avail_w: f32) -> f32 {
+    let (max_box_w, pad_left, pad_right) = resolve_column_layout(column, true, avail_w);
+    const GUTTER_W: f32 = 74.0;
+    let overhead = pad_left + GUTTER_W + pad_right;
+    if avail_w > 1.0 {
+        let box_w = max_box_w.map_or(avail_w, |cap| cap.min(avail_w));
+        (box_w - overhead).max(180.0)
+    } else if max_box_w.is_none() {
+        COLUMN_FULL_SENTINEL
+    } else {
+        column.max(180.0)
+    }
+}
+
 actions!(
     markverse_writer,
     [
@@ -3462,19 +3521,19 @@ impl Render for Writer {
             }
             .into_any_element()
         };
-        let box_w = if is_prose_canvas {
-            self.column + 172.
-        } else {
-            self.column.max(880.) + 96.
-        };
+        let viewport_w = f32::from(window.viewport_size().width);
+        let scroll_bounds = self.scroll.bounds();
+        let avail_w = f32::from(scroll_bounds.size.width);
+        let (max_box_w, pad_left, pad_right) =
+            resolve_column_layout(self.column, is_prose_canvas, avail_w);
         // Optical window-compensated centering: gently pull the prose column toward the
         // true window center when asymmetric side chrome (sidebar/TOC on left, or future
         // AI drawer on right) is open, while keeping comfortable clearance and a flush
         // right-edge scrollbar.
-        let viewport_w = f32::from(window.viewport_size().width);
-        let scroll_bounds = self.scroll.bounds();
-        let avail_w = f32::from(scroll_bounds.size.width);
-        let optical_shift = if avail_w > 1.0 && viewport_w > 1.0 {
+        let optical_shift = if let Some(box_w) = max_box_w
+            && avail_w > 1.0
+            && viewport_w > 1.0
+        {
             let left_chrome = f32::from(scroll_bounds.left()).max(0.0);
             let right_chrome = (viewport_w - f32::from(scroll_bounds.right())).max(0.0);
             let imbalance = left_chrome - right_chrome;
@@ -3553,9 +3612,9 @@ impl Render for Writer {
                             .child(
                                 div()
                                     .w_full()
-                                    .max_w(px(box_w))
-                                    .pl(px(if is_prose_canvas { 12. } else { 48. }))
-                                    .pr(px(if is_prose_canvas { 86. } else { 48. }))
+                                    .when_some(max_box_w, |d, w| d.max_w(px(w)))
+                                    .pl(px(pad_left))
+                                    .pr(px(pad_right))
                                     .pt(pad_top)
                                     .pb(pad_bottom)
                                     .when(self.block_drag.is_some(), |d| {
@@ -5713,4 +5772,44 @@ fn selection_rects(rows: &[Row], range: Range<usize>) -> Vec<Bounds<Pixels>> {
         }
     }
     rects
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn column_layout_tiers_stay_distinct_on_compact_and_wide_screens() {
+        // 13" MacBook (1280 DIP minus 216 DIP TOC = 1064 DIP available)
+        let avail_13 = 1064.0;
+        let narrow = effective_prose_column(640.0, avail_13);
+        let standard = effective_prose_column(720.0, avail_13);
+        let wide = effective_prose_column(840.0, avail_13);
+        let full = effective_prose_column(COLUMN_FULL_SENTINEL, avail_13);
+        assert_eq!(narrow, 640.0);
+        assert_eq!(standard, 720.0);
+        assert_eq!(wide, 840.0);
+        assert!(
+            full > wide + 80.0,
+            "full ({full}) must exceed wide ({wide})"
+        );
+
+        // 27" desktop (1920 DIP minus 216 DIP TOC = 1704 DIP available)
+        let avail_27 = 1704.0;
+        assert_eq!(
+            resolve_column_layout(COLUMN_FULL_SENTINEL, true, avail_27).0,
+            None
+        );
+        assert_eq!(effective_prose_column(840.0, avail_27), 840.0);
+        assert!(effective_prose_column(COLUMN_FULL_SENTINEL, avail_27) > 1500.0);
+
+        // Source mode honors all 4 tiers instead of clamping narrow/standard/wide to 880.
+        assert_eq!(resolve_column_layout(640.0, false, avail_27).0, Some(736.0));
+        assert_eq!(resolve_column_layout(720.0, false, avail_27).0, Some(816.0));
+        assert_eq!(resolve_column_layout(840.0, false, avail_27).0, Some(936.0));
+        assert_eq!(
+            resolve_column_layout(COLUMN_FULL_SENTINEL, false, avail_27).0,
+            None
+        );
+    }
 }
