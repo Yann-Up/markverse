@@ -51,12 +51,29 @@ impl Workbench {
                 indices
             }
             Panel::ContextMenu => {
-                let readonly = self.active_writer().is_none_or(|w| w.read(cx).read_only);
+                let (readonly, has_sel) = self
+                    .active_writer()
+                    .map(|w| {
+                        let r = w.read(cx);
+                        (r.read_only, r.has_selection())
+                    })
+                    .unwrap_or((true, false));
+                let mut indices = Vec::new();
                 if readonly {
-                    (7..11).collect()
+                    if has_sel {
+                        indices.push(1);
+                    }
+                    indices.extend([4, 9, 11]);
                 } else {
-                    (0..11).collect()
+                    if has_sel {
+                        indices.extend([0, 1]);
+                    }
+                    indices.extend([2, 3, 4, 5, 6, 7, 8, 9]);
+                    if self.prefs.ai.enabled && has_sel {
+                        indices.push(10);
+                    }
                 }
+                indices
             }
             Panel::Recent => {
                 let query = self.recent_filter.read(cx).value().to_lowercase();
@@ -232,51 +249,73 @@ impl Workbench {
                     return;
                 };
                 let readonly = writer.read(c).read_only;
-                if readonly && idx < 7 {
+                if readonly && !matches!(idx, 1 | 4 | 9 | 11) {
                     return;
                 }
                 match idx {
                     0 => {
                         self.panel = None;
-                        writer.update(c, |writer, c| writer.format("**", w, c));
+                        writer.update(c, |writer, c| writer.cut_current_selection(w, c));
+                        self.focus_writer(w, c);
                         c.notify();
                     }
                     1 => {
                         self.panel = None;
-                        writer.update(c, |writer, c| writer.format("*", w, c));
+                        writer.update(c, |writer, c| writer.copy_current_selection(w, c));
+                        self.focus_writer(w, c);
                         c.notify();
                     }
                     2 => {
                         self.panel = None;
-                        writer.update(c, |writer, c| writer.format("`", w, c));
+                        writer.update(c, |writer, c| writer.trigger_paste(false, w, c));
                         c.notify();
                     }
-                    3 => self.open_link(w, c),
+                    3 => {
+                        self.panel = None;
+                        writer.update(c, |writer, c| writer.trigger_paste(true, w, c));
+                        c.notify();
+                    }
                     4 => {
                         self.panel = None;
-                        writer.update(c, |writer, c| writer.block(10, w, c));
+                        writer.update(c, |writer, c| writer.select_all_content(w, c));
+                        self.focus_writer(w, c);
                         c.notify();
                     }
                     5 => {
                         self.panel = None;
-                        writer.update(c, |writer, c| writer.block(7, w, c));
+                        writer.update(c, |writer, c| writer.insert_paragraph_above(w, c));
+                        self.focus_writer(w, c);
                         c.notify();
                     }
                     6 => {
                         self.panel = None;
-                        writer.update(c, |writer, c| writer.block(9, w, c));
+                        writer.update(c, |writer, c| writer.insert_paragraph_below(w, c));
+                        self.focus_writer(w, c);
                         c.notify();
                     }
                     7 => {
-                        self.toggle_paragraph_focus(c);
-                        self.dismiss(w, c);
+                        self.panel = None;
+                        self.prompt_insert_image(w, c);
                     }
                     8 => {
-                        self.toggle_typewriter(w, c);
-                        self.dismiss(w, c);
+                        self.panel = None;
+                        writer.update(c, |writer, c| writer.delete_current_block(w, c));
+                        self.focus_writer(w, c);
+                        c.notify();
                     }
                     9 => self.copy_as_html(w, c),
-                    10 => self.export_html(w, c),
+                    10 => {
+                        self.panel = None;
+                        if !self.ai_drawer_open {
+                            self.toggle_ai_drawer(w, c);
+                        }
+                        self.attach_active_selection_to_chat(c);
+                        c.notify();
+                    }
+                    11 => {
+                        self.panel = None;
+                        self.set_mode(false, false, w, c);
+                    }
                     _ => {}
                 }
             }
@@ -1355,9 +1394,17 @@ impl Workbench {
             }
 
             Panel::ContextMenu => {
-                let readonly = self.active_writer().is_none_or(|w| w.read(cx).read_only);
-                UiMenu::new(
-                    crate::i18n::t(self.prefs.language).panel_edit_actions,
+                let t = crate::i18n::t(self.prefs.language);
+                let (readonly, has_sel) = self
+                    .active_writer()
+                    .map(|w| {
+                        let r = w.read(cx);
+                        (r.read_only, r.has_selection())
+                    })
+                    .unwrap_or((true, false));
+
+                let mut menu = UiMenu::new(
+                    t.panel_edit_actions,
                     p,
                     self.panel_anchor,
                     UiMenu::WIDTH_WITH_SHORTCUTS,
@@ -1369,211 +1416,272 @@ impl Workbench {
                 .headerless()
                 .compact()
                 .on_key_down(make_menu_keys(true))
-                .on_right_click_outside(cx.listener(|s, ev: &MouseDownEvent, w, c| {
-                    let Some(writer) = s.active_writer() else {
-                        return;
-                    };
-                    let editor_bounds = writer.read(c).scroll.bounds();
-                    if editor_bounds.contains(&ev.position) {
-                        s.panel_anchor = ev.position;
-                        s.panel_epoch = s.panel_epoch.wrapping_add(1);
-                        s.panel_highlight = None;
-                        s.panel = Some(Panel::ContextMenu);
-                        w.focus(&s.panel_focus, c);
-                        c.notify();
-                    } else {
-                        s.dismiss(w, c);
-                    }
-                }))
-                .child(
-                    UiMenuRow::new("ctx-bold", crate::i18n::t(self.prefs.language).fmt_bold, p)
-                        .compact()
-                        .icon("bold")
-                        .shortcut(platform::shortcut("B"))
-                        .disabled(readonly)
-                        .highlighted(highlighted == Some(0))
-                        .on_hover(hover_sync(0))
-                        .on_click(cx.listener(|s, _, w, c| {
-                            s.panel = None;
-                            if let Some(writer) = s.active_writer() {
-                                writer.update(c, |writer, c| writer.format("**", w, c));
-                            }
+                .on_right_click_outside(cx.listener(
+                    |s, ev: &MouseDownEvent, w, c| {
+                        let Some(writer) = s.active_writer() else {
+                            return;
+                        };
+                        let editor_bounds = writer.read(c).scroll.bounds();
+                        if editor_bounds.contains(&ev.position) {
+                            s.panel_anchor = ev.position;
+                            s.panel_epoch = s.panel_epoch.wrapping_add(1);
+                            s.panel_highlight = None;
+                            s.panel = Some(Panel::ContextMenu);
+                            w.focus(&s.panel_focus, c);
                             c.notify();
-                        })),
-                )
-                .child(
-                    UiMenuRow::new(
-                        "ctx-italic",
-                        crate::i18n::t(self.prefs.language).fmt_italic,
-                        p,
-                    )
-                    .compact()
-                    .icon("italic")
-                    .shortcut(platform::shortcut("I"))
-                    .disabled(readonly)
-                    .highlighted(highlighted == Some(1))
-                    .on_hover(hover_sync(1))
-                    .on_click(cx.listener(|s, _, w, c| {
-                        s.panel = None;
-                        if let Some(writer) = s.active_writer() {
-                            writer.update(c, |writer, c| writer.format("*", w, c));
+                        } else {
+                            s.dismiss(w, c);
                         }
-                        c.notify();
-                    })),
-                )
-                .child(
-                    UiMenuRow::new(
-                        "ctx-code",
-                        crate::i18n::t(self.prefs.language).fmt_inline_code,
-                        p,
-                    )
-                    .compact()
-                    .icon("code")
-                    .shortcut(platform::shortcut("E"))
-                    .disabled(readonly)
-                    .highlighted(highlighted == Some(2))
-                    .on_hover(hover_sync(2))
-                    .on_click(cx.listener(|s, _, w, c| {
-                        s.panel = None;
-                        if let Some(writer) = s.active_writer() {
-                            writer.update(c, |writer, c| writer.format("`", w, c));
-                        }
-                        c.notify();
-                    })),
-                )
-                .child(
-                    UiMenuRow::new(
-                        "ctx-link",
-                        crate::i18n::t(self.prefs.language).edit_link_ellipsis,
-                        p,
-                    )
-                    .compact()
-                    .icon("link")
-                    .shortcut(platform::shortcut("K"))
-                    .disabled(readonly)
-                    .highlighted(highlighted == Some(3))
-                    .on_hover(hover_sync(3))
-                    .on_click(cx.listener(|s, _, w, c| s.open_link(w, c))),
-                )
-                .separator(p)
-                .child(
-                    UiMenuRow::new(
-                        "ctx-table",
-                        crate::i18n::t(self.prefs.language).insert_table,
-                        p,
-                    )
-                    .compact()
-                    .icon("table")
-                    .disabled(readonly)
-                    .highlighted(highlighted == Some(4))
-                    .on_hover(hover_sync(4))
-                    .on_click(cx.listener(|s, _, w, c| {
-                        s.panel = None;
-                        if let Some(writer) = s.active_writer() {
-                            writer.update(c, |writer, c| writer.block(10, w, c));
-                        }
-                        c.notify();
-                    })),
-                )
-                .child(
-                    UiMenuRow::new(
-                        "ctx-codeblock",
-                        crate::i18n::t(self.prefs.language).insert_code_block,
-                        p,
-                    )
-                    .compact()
-                    .icon("code")
-                    .disabled(readonly)
-                    .highlighted(highlighted == Some(5))
-                    .on_hover(hover_sync(5))
-                    .on_click(cx.listener(|s, _, w, c| {
-                        s.panel = None;
-                        if let Some(writer) = s.active_writer() {
-                            writer.update(c, |writer, c| writer.block(7, w, c));
-                        }
-                        c.notify();
-                    })),
-                )
-                .child(
-                    UiMenuRow::new(
-                        "ctx-divider",
-                        crate::i18n::t(self.prefs.language).insert_hr,
-                        p,
-                    )
-                    .compact()
-                    .icon("divider")
-                    .shortcut("---")
-                    .disabled(readonly)
-                    .highlighted(highlighted == Some(6))
-                    .on_hover(hover_sync(6))
-                    .on_click(cx.listener(|s, _, w, c| {
-                        s.panel = None;
-                        if let Some(writer) = s.active_writer() {
-                            writer.update(c, |writer, c| writer.block(9, w, c));
-                        }
-                        c.notify();
-                    })),
-                )
-                .separator(p)
-                .child(
-                    UiMenuRow::new(
-                        "ctx-focus",
-                        crate::i18n::t(self.prefs.language).menu_paragraph_focus,
-                        p,
-                    )
-                    .compact()
-                    .icon("focus")
-                    .shortcut("F8")
-                    .checked(self.paragraph_focus)
-                    .highlighted(highlighted == Some(7))
-                    .on_hover(hover_sync(7))
-                    .on_click(cx.listener(|s, _, w, c| {
-                        s.toggle_paragraph_focus(c);
-                        s.dismiss(w, c);
-                    })),
-                )
-                .child(
-                    UiMenuRow::new(
-                        "ctx-typewriter",
-                        crate::i18n::t(self.prefs.language).menu_typewriter,
-                        p,
-                    )
-                    .compact()
-                    .icon("edit")
-                    .shortcut("F9")
-                    .checked(self.typewriter)
-                    .highlighted(highlighted == Some(8))
-                    .on_hover(hover_sync(8))
-                    .on_click(cx.listener(|s, _, w, c| {
-                        s.toggle_typewriter(w, c);
-                        s.dismiss(w, c);
-                    })),
-                )
-                .child(
-                    UiMenuRow::new(
-                        "ctx-copy-html",
-                        crate::i18n::t(self.prefs.language).copy_as_html,
-                        p,
-                    )
-                    .compact()
-                    .icon("copy")
-                    .highlighted(highlighted == Some(9))
-                    .on_hover(hover_sync(9))
-                    .on_click(cx.listener(|s, _, w, c| s.copy_as_html(w, c))),
-                )
-                .child(
-                    UiMenuRow::new(
-                        "ctx-export",
-                        crate::i18n::t(self.prefs.language).export_themed_html,
-                        p,
-                    )
-                    .compact()
-                    .icon("read")
-                    .highlighted(highlighted == Some(10))
-                    .on_hover(hover_sync(10))
-                    .on_click(cx.listener(|s, _, w, c| s.export_html(w, c))),
-                )
-                .into_any_element()
+                    },
+                ));
+
+                if readonly {
+                    menu = menu
+                        .child(
+                            UiMenuRow::new("ctx-copy", t.ctx_copy, p)
+                                .compact()
+                                .icon("copy")
+                                .shortcut(platform::shortcut("C"))
+                                .disabled(!has_sel)
+                                .highlighted(highlighted == Some(1))
+                                .on_hover(hover_sync(1))
+                                .on_click(cx.listener(|s, _, w, c| {
+                                    s.panel = None;
+                                    if let Some(writer) = s.active_writer() {
+                                        writer.update(c, |writer, c| {
+                                            writer.copy_current_selection(w, c)
+                                        });
+                                    }
+                                    s.focus_writer(w, c);
+                                    c.notify();
+                                })),
+                        )
+                        .child(
+                            UiMenuRow::new("ctx-select-all", t.ctx_select_all, p)
+                                .compact()
+                                .icon("outline")
+                                .shortcut(platform::shortcut("A"))
+                                .highlighted(highlighted == Some(4))
+                                .on_hover(hover_sync(4))
+                                .on_click(cx.listener(|s, _, w, c| {
+                                    s.panel = None;
+                                    if let Some(writer) = s.active_writer() {
+                                        writer
+                                            .update(c, |writer, c| writer.select_all_content(w, c));
+                                    }
+                                    s.focus_writer(w, c);
+                                    c.notify();
+                                })),
+                        )
+                        .separator(p)
+                        .child(
+                            UiMenuRow::new("ctx-copy-html", t.copy_as_html, p)
+                                .compact()
+                                .icon("code")
+                                .highlighted(highlighted == Some(9))
+                                .on_hover(hover_sync(9))
+                                .on_click(cx.listener(|s, _, w, c| s.copy_as_html(w, c))),
+                        )
+                        .child(
+                            UiMenuRow::new("ctx-enter-write", t.switch_to_write_mode, p)
+                                .compact()
+                                .icon("edit")
+                                .highlighted(highlighted == Some(11))
+                                .on_hover(hover_sync(11))
+                                .on_click(cx.listener(|s, _, w, c| {
+                                    s.panel = None;
+                                    s.set_mode(false, false, w, c);
+                                })),
+                        );
+                } else {
+                    // Group 1: Clipboard (core muscle memory)
+                    menu = menu
+                        .child(
+                            UiMenuRow::new("ctx-cut", t.ctx_cut, p)
+                                .compact()
+                                .icon("close")
+                                .shortcut(platform::shortcut("X"))
+                                .disabled(!has_sel)
+                                .highlighted(highlighted == Some(0))
+                                .on_hover(hover_sync(0))
+                                .on_click(cx.listener(|s, _, w, c| {
+                                    s.panel = None;
+                                    if let Some(writer) = s.active_writer() {
+                                        writer.update(c, |writer, c| {
+                                            writer.cut_current_selection(w, c)
+                                        });
+                                    }
+                                    s.focus_writer(w, c);
+                                    c.notify();
+                                })),
+                        )
+                        .child(
+                            UiMenuRow::new("ctx-copy", t.ctx_copy, p)
+                                .compact()
+                                .icon("copy")
+                                .shortcut(platform::shortcut("C"))
+                                .disabled(!has_sel)
+                                .highlighted(highlighted == Some(1))
+                                .on_hover(hover_sync(1))
+                                .on_click(cx.listener(|s, _, w, c| {
+                                    s.panel = None;
+                                    if let Some(writer) = s.active_writer() {
+                                        writer.update(c, |writer, c| {
+                                            writer.copy_current_selection(w, c)
+                                        });
+                                    }
+                                    s.focus_writer(w, c);
+                                    c.notify();
+                                })),
+                        )
+                        .child(
+                            UiMenuRow::new("ctx-paste", t.ctx_paste, p)
+                                .compact()
+                                .icon("file")
+                                .shortcut(platform::shortcut("V"))
+                                .highlighted(highlighted == Some(2))
+                                .on_hover(hover_sync(2))
+                                .on_click(cx.listener(|s, _, w, c| {
+                                    s.panel = None;
+                                    if let Some(writer) = s.active_writer() {
+                                        writer.update(c, |writer, c| {
+                                            writer.trigger_paste(false, w, c)
+                                        });
+                                    }
+                                    c.notify();
+                                })),
+                        )
+                        .child(
+                            UiMenuRow::new("ctx-paste-plain", t.ctx_paste_plain, p)
+                                .compact()
+                                .icon("paragraph")
+                                .shortcut(platform::shift_shortcut("V"))
+                                .highlighted(highlighted == Some(3))
+                                .on_hover(hover_sync(3))
+                                .on_click(cx.listener(|s, _, w, c| {
+                                    s.panel = None;
+                                    if let Some(writer) = s.active_writer() {
+                                        writer.update(c, |writer, c| {
+                                            writer.trigger_paste(true, w, c)
+                                        });
+                                    }
+                                    c.notify();
+                                })),
+                        )
+                        .child(
+                            UiMenuRow::new("ctx-select-all", t.ctx_select_all, p)
+                                .compact()
+                                .icon("outline")
+                                .shortcut(platform::shortcut("A"))
+                                .highlighted(highlighted == Some(4))
+                                .on_hover(hover_sync(4))
+                                .on_click(cx.listener(|s, _, w, c| {
+                                    s.panel = None;
+                                    if let Some(writer) = s.active_writer() {
+                                        writer
+                                            .update(c, |writer, c| writer.select_all_content(w, c));
+                                    }
+                                    s.focus_writer(w, c);
+                                    c.notify();
+                                })),
+                        )
+                        // Group 2: Paragraph & Block structure
+                        .separator(p)
+                        .child(
+                            UiMenuRow::new("ctx-para-above", t.ctx_insert_para_above, p)
+                                .compact()
+                                .icon("row-above")
+                                .highlighted(highlighted == Some(5))
+                                .on_hover(hover_sync(5))
+                                .on_click(cx.listener(|s, _, w, c| {
+                                    s.panel = None;
+                                    if let Some(writer) = s.active_writer() {
+                                        writer.update(c, |writer, c| {
+                                            writer.insert_paragraph_above(w, c)
+                                        });
+                                    }
+                                    s.focus_writer(w, c);
+                                    c.notify();
+                                })),
+                        )
+                        .child(
+                            UiMenuRow::new("ctx-para-below", t.ctx_insert_para_below, p)
+                                .compact()
+                                .icon("row-below")
+                                .highlighted(highlighted == Some(6))
+                                .on_hover(hover_sync(6))
+                                .on_click(cx.listener(|s, _, w, c| {
+                                    s.panel = None;
+                                    if let Some(writer) = s.active_writer() {
+                                        writer.update(c, |writer, c| {
+                                            writer.insert_paragraph_below(w, c)
+                                        });
+                                    }
+                                    s.focus_writer(w, c);
+                                    c.notify();
+                                })),
+                        )
+                        .child(
+                            UiMenuRow::new("ctx-insert-image", t.ctx_insert_image, p)
+                                .compact()
+                                .icon("image")
+                                .highlighted(highlighted == Some(7))
+                                .on_hover(hover_sync(7))
+                                .on_click(cx.listener(|s, _, w, c| {
+                                    s.panel = None;
+                                    s.prompt_insert_image(w, c);
+                                })),
+                        )
+                        .child(
+                            UiMenuRow::new("ctx-delete-block", t.ctx_delete_block, p)
+                                .compact()
+                                .icon("trash")
+                                .danger(true)
+                                .highlighted(highlighted == Some(8))
+                                .on_hover(hover_sync(8))
+                                .on_click(cx.listener(|s, _, w, c| {
+                                    s.panel = None;
+                                    if let Some(writer) = s.active_writer() {
+                                        writer.update(c, |writer, c| {
+                                            writer.delete_current_block(w, c)
+                                        });
+                                    }
+                                    s.focus_writer(w, c);
+                                    c.notify();
+                                })),
+                        )
+                        // Group 3: Export & contextual AI
+                        .separator(p)
+                        .child(
+                            UiMenuRow::new("ctx-copy-html", t.copy_as_html, p)
+                                .compact()
+                                .icon("code")
+                                .highlighted(highlighted == Some(9))
+                                .on_hover(hover_sync(9))
+                                .on_click(cx.listener(|s, _, w, c| s.copy_as_html(w, c))),
+                        );
+
+                    if self.prefs.ai.enabled && has_sel {
+                        menu = menu.child(
+                            UiMenuRow::new("ctx-ai-assist", t.ctx_ai_assist, p)
+                                .compact()
+                                .icon("sparkles")
+                                .shortcut(platform::shift_shortcut("K"))
+                                .highlighted(highlighted == Some(10))
+                                .on_hover(hover_sync(10))
+                                .on_click(cx.listener(|s, _, w, c| {
+                                    s.panel = None;
+                                    if !s.ai_drawer_open {
+                                        s.toggle_ai_drawer(w, c);
+                                    }
+                                    s.attach_active_selection_to_chat(c);
+                                    c.notify();
+                                })),
+                        );
+                    }
+                }
+
+                menu.into_any_element()
             }
 
             Panel::FolderSearch => {

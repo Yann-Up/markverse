@@ -1826,6 +1826,44 @@ impl ProseEngine {
     }
 
     /// Insert a fresh paragraph directly after the block at `node_pos` and focus it.
+    /// Document position of the top-level block containing the current caret/selection.
+    pub fn active_top_level_block_pos(&self) -> Option<usize> {
+        let head = self.state.selection().head();
+        let resolved = self.state.doc().resolve(head).ok()?;
+        if resolved.depth >= 1 {
+            Some(resolved.before(1))
+        } else if self.state.doc().child_count() > 0 {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    /// Insert a fresh empty paragraph directly before the block at `node_pos`
+    /// and move the caret into it in a single undoable transaction.
+    pub fn insert_paragraph_before_block(&mut self, node_pos: usize) -> bool {
+        if self.state.doc().node_at(node_pos).is_none() {
+            return false;
+        }
+        let Some(para) = self
+            .state
+            .schema()
+            .node_type("paragraph")
+            .and_then(|ty| ty.create_and_fill(None, Fragment::empty(), vec![]))
+        else {
+            return false;
+        };
+        let mut tr = self.state.tr();
+        let _ = tr.insert(node_pos, Fragment::from(para));
+        if let Ok(r) = tr
+            .doc()
+            .resolve((node_pos + 1).min(tr.doc().content().size()))
+        {
+            tr.set_selection(Selection::near(&r, 1));
+        }
+        self.apply(tr)
+    }
+
     pub fn continue_after_block(&mut self, node_pos: usize) -> bool {
         let Some(node) = self.state.doc().node_at(node_pos) else {
             return false;

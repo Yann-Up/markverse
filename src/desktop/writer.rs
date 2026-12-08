@@ -252,6 +252,8 @@ pub(super) struct ScrollAnim {
     pub(super) duration: std::time::Duration,
 }
 
+type CachedHeadings = (u64, bool, Vec<(usize, u8, String)>);
+
 pub struct Writer {
     pub editor: Editor,
     pub prose: crate::prose_engine::ProseEngine,
@@ -284,6 +286,8 @@ pub struct Writer {
     pub(super) selected_image: Option<usize>,
     pub(super) image_dims:
         RefCell<std::collections::HashMap<std::path::PathBuf, Option<(u32, u32)>>>,
+    cached_stats: RefCell<Option<(u64, crate::document::DocumentStats, bool)>>,
+    cached_headings: RefCell<Option<CachedHeadings>>,
     pub(super) block_drag: Option<super::prose_view::BlockDrag>,
     pub(super) inline_ai: Option<crate::ai::InlineAiSession>,
     pub(super) inline_ai_prompt: Option<Entity<gpui_kit::component::input::TextareaState>>,
@@ -652,6 +656,8 @@ impl Writer {
             hovered_block: None,
             selected_image: None,
             image_dims: RefCell::new(std::collections::HashMap::new()),
+            cached_stats: RefCell::new(None),
+            cached_headings: RefCell::new(None),
             block_drag: None,
             inline_ai: None,
             inline_ai_prompt: None,
@@ -700,6 +706,51 @@ impl Writer {
     /// one unified `prose_view` rendering engine for zero-jump mode switching.
     pub fn uses_prose_canvas(&self) -> bool {
         !self.editor.source_mode()
+    }
+
+    /// Cached document word/char stats and CRLF flag keyed by document revision.
+    pub(super) fn document_stats_and_crlf(&self) -> (crate::document::DocumentStats, bool) {
+        let rev = self.editor.document.revision();
+        if let Some((cached_rev, stats, has_crlf)) = *self.cached_stats.borrow()
+            && cached_rev == rev
+        {
+            return (stats, has_crlf);
+        }
+        let source = self.editor.document.source();
+        let stats = crate::document::count_document_stats(source);
+        let has_crlf = source.contains("\r\n");
+        *self.cached_stats.borrow_mut() = Some((rev, stats, has_crlf));
+        (stats, has_crlf)
+    }
+
+    /// Cached TOC headings keyed by `(document revision, uses_prose_canvas)`.
+    pub(super) fn cached_headings(&self) -> Vec<(usize, u8, String)> {
+        let rev = self.editor.document.revision();
+        let is_prose = self.uses_prose_canvas();
+        if let Some((cached_rev, cached_prose, ref headings)) = *self.cached_headings.borrow()
+            && cached_rev == rev
+            && cached_prose == is_prose
+        {
+            return headings.clone();
+        }
+        let headings: Vec<(usize, u8, String)> = if is_prose {
+            self.prose.headings()
+        } else {
+            let source = self.editor.document.source();
+            self.editor
+                .projection()
+                .lines()
+                .iter()
+                .filter(|l| l.heading > 0)
+                .filter_map(|l| {
+                    source
+                        .get(l.content.clone())
+                        .map(|text| (l.content.start, l.heading, text.to_owned()))
+                })
+                .collect()
+        };
+        *self.cached_headings.borrow_mut() = Some((rev, is_prose, headings.clone()));
+        headings
     }
     pub(super) fn focus_handle_clone(&self) -> FocusHandle {
         self.focus.clone()
@@ -2377,8 +2428,141 @@ impl Writer {
         }
         cx.notify();
     }
+    pub(super) fn has_selection(&self) -> bool {
+        if self.uses_prose_canvas() {
+            self.selected_image.is_some() || !self.prose.selection().empty()
+        } else {
+            !self.editor.document.selection().range().is_empty()
+        }
+    }
+
+    pub(super) fn cut_current_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.copy(true, window, cx);
+    }
+
     pub(super) fn copy_current_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.copy(false, window, cx);
+    }
+
+    pub(super) fn select_all_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_image = None;
+        if self.uses_prose_canvas() {
+            self.prose.select_all();
+            self.prose_overlay_dirty = true;
+            self.changed(window, cx);
+            return;
+        }
+        self.editor.cancel_composition();
+        let len = self.editor.text().len();
+        let _ = self.editor.select(Selection {
+            anchor: 0,
+            head: len,
+        });
+        self.changed(window, cx);
+    }
+
+    pub(super) fn insert_paragraph_above(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        if self.is_prose_mode() {
+            let pos = self
+                .selected_image
+                .take()
+                .or_else(|| self.prose.active_top_level_block_pos());
+            if let Some(pos) = pos
+                && self.prose.insert_paragraph_before_block(pos)
+            {
+                self.after_prose_edit(window, cx);
+            }
+            return;
+        }
+        let head = self.editor.document.selection().head;
+        let src = self.editor.document.source();
+        let line_start = src[..head.min(src.len())]
+            .rfind('\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let _ = self.editor.document.select(Selection::caret(line_start));
+        let _ = self.editor.insert("\n\n");
+        let _ = self.editor.document.select(Selection::caret(line_start));
+        self.changed(window, cx);
+    }
+
+    pub(super) fn insert_paragraph_below(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        if self.is_prose_mode() {
+            let pos = self
+                .selected_image
+                .take()
+                .or_else(|| self.prose.active_top_level_block_pos());
+            if let Some(pos) = pos
+                && self.prose.continue_after_block(pos)
+            {
+                self.after_prose_edit(window, cx);
+            }
+            return;
+        }
+        let head = self.editor.document.selection().head;
+        let src = self.editor.document.source();
+        let line_end = src[head.min(src.len())..]
+            .find('\n')
+            .map(|i| head.min(src.len()) + i)
+            .unwrap_or(src.len());
+        let _ = self.editor.document.select(Selection::caret(line_end));
+        let _ = self.editor.insert("\n\n");
+        self.changed(window, cx);
+    }
+
+    pub(super) fn delete_current_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        if self.is_prose_mode() {
+            let pos = self
+                .selected_image
+                .take()
+                .or_else(|| self.prose.active_top_level_block_pos());
+            if let Some(pos) = pos
+                && self.prose.delete_block_at(pos)
+            {
+                self.after_prose_edit(window, cx);
+            }
+            return;
+        }
+        let head = self.editor.document.selection().head;
+        let src = self.editor.document.source();
+        let clamped = head.min(src.len());
+        let line_start = src[..clamped].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line_end = src[clamped..]
+            .find('\n')
+            .map(|i| clamped + i + 1)
+            .unwrap_or(src.len());
+        let _ = self.editor.document.select(Selection {
+            anchor: line_start,
+            head: line_end,
+        });
+        let _ = self.editor.insert("");
+        self.changed(window, cx);
+    }
+
+    pub(super) fn trigger_paste(
+        &mut self,
+        plain: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only {
+            return;
+        }
+        window.focus(&self.focus, cx);
+        if plain {
+            window.dispatch_action(Box::new(PastePlainText), cx);
+        } else {
+            window.dispatch_action(Box::new(Paste), cx);
+        }
     }
 
     fn copy(&mut self, cut: bool, window: &mut Window, cx: &mut Context<Self>) {
