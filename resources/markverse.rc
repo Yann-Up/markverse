@@ -15,7 +15,6 @@
 
 1 ICON "markverse.ico"
 2 ICON "markverse-doc.ico"
-1 24 "markverse.manifest"
 
 1 VERSIONINFO
 FILEVERSION MV_VER_MAJOR,MV_VER_MINOR,MV_VER_PATCH,0

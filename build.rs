@@ -7,7 +7,6 @@ use std::{
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=resources/markverse.rc");
-    println!("cargo:rerun-if-changed=resources/markverse.manifest");
     println!("cargo:rerun-if-changed=resources/markverse.ico");
     println!("cargo:rerun-if-changed=resources/markverse-doc.ico");
 
