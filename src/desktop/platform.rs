@@ -17,12 +17,12 @@ use gpui_kit::{App, Window};
 use gpui_kit::{Decorations, WindowButton, WindowButtonLayout};
 
 /// Unified MarkVerse titlebar height in DIP across platforms.
-pub const TITLEBAR_HEIGHT: f32 = 38.0;
+pub const TITLEBAR_HEIGHT: f32 = 40.0;
 
 /// Vertical and horizontal origin of macOS native traffic light buttons inside
-/// the 38 DIP titlebar (`(38 - 14) / 2 = 12` DIP vertical centering; right edge
+/// the 40 DIP titlebar (`(40 - 14) / 2 = 13` DIP vertical centering; right edge
 /// sits near `14 + 52 = 66` DIP, leaving a crisp 12 DIP gap before `78` DIP).
-pub const MACOS_TRAFFIC_LIGHT_ORIGIN: (f32, f32) = (14.0, 12.0);
+pub const MACOS_TRAFFIC_LIGHT_ORIGIN: (f32, f32) = (14.0, 13.0);
 
 /// Horizontal clearance reserved on the left edge when macOS traffic lights
 /// are visible in the titlebar.

@@ -123,51 +123,17 @@ impl Workbench {
         let has_tab = !self.tabs.is_empty();
         let is_preview = self.active_writer().is_some_and(|w| w.read(cx).read_only);
 
-        // Option B: while writing, show a quiet minimal reading-mode icon button;
-        // when in read-only reading mode, elevate into an unmistakable status pill
-        // ("只读阅读 · 编辑") so the user never mistakes read-only for an editor bug.
         let t = crate::i18n::t(self.prefs.language);
         let mode_button: AnyElement = if is_preview {
-            Button::new("mode-toggle")
-                .ghost()
-                .selected(true)
-                .h(px(26.))
-                .px(px(9.))
-                .mr(px(4.))
-                .rounded_full()
-                .bg(p.accent_soft(if p.dark { 0.22 } else { 0.12 }))
-                .border_1()
-                .border_color(p.accent_soft(if p.dark { 0.42 } else { 0.28 }))
-                .text_color(rgb(p.accent))
-                .accessibility_label(t.switch_to_write_mode)
-                .tooltip(t.switch_to_write_tooltip)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .text_size(px(ui - 1.2))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(icon("read").with_size(px(12.5)))
-                        .child(t.mode_readonly_badge)
-                        .child(div().w(px(1.)).h(px(10.)).bg(p.accent_soft(if p.dark {
-                            0.45
-                        } else {
-                            0.35
-                        })))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(3.))
-                                .child(icon("edit").with_size(px(11.5)))
-                                .child(t.bubble_edit_mode),
-                        ),
-                )
+            button("mode-toggle", "edit", t.switch_to_write_tooltip, p, cx)
+                .compact()
+                .quiet()
+                .active(true)
                 .on_click(cx.listener(|s, _, w, c| s.set_mode(false, false, w, c)))
                 .into_any_element()
         } else {
             button("mode-toggle", "read", t.switch_to_preview_tooltip, p, cx)
+                .compact()
                 .quiet()
                 .on_click(cx.listener(|s, _, w, c| s.set_mode(false, true, w, c)))
                 .into_any_element()

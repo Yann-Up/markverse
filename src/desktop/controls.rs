@@ -63,8 +63,8 @@ impl IconButton {
     }
 
     pub fn compact(mut self) -> Self {
-        self.glyph_size = 14.5;
-        self.button = self.button.size(px(26.)).rounded(px(6.));
+        self.glyph_size = 15.5;
+        self.button = self.button.size(px(28.)).rounded(px(7.));
         self
     }
 
