@@ -513,9 +513,9 @@ pub const BLOCKS: [BlockEntry; 14] = [
     },
 ];
 
-/// Display order for the grouped `/` Slash Menu (Style -> Lists -> Insert),
+/// Display order for the grouped `/` Slash Menu (Pinned AI -> Style -> Lists -> Insert),
 /// preserving `BLOCKS` indices and top Style muscle-memory positions.
-const SLASH_ORDER: [usize; 14] = [0, 1, 2, 3, 6, 4, 5, 8, 12, 11, 7, 13, 10, 9];
+const SLASH_ORDER: [usize; 14] = [12, 0, 1, 2, 3, 6, 4, 5, 8, 11, 7, 13, 10, 9];
 
 pub fn localized_block_group(index: usize, lang: crate::preferences::UiLanguage) -> &'static str {
     let t = crate::i18n::t(lang);
@@ -4352,9 +4352,85 @@ impl Render for Writer {
                 .border_color(rgb(sp.edge))
                 .rounded(px(9.))
                 .shadow_md();
+            let has_pinned_ai = choices.first() == Some(&12);
+            let pinned_ai_h = if has_pinned_ai { row_h + 9. } else { 0. };
+            let scroll_list_h = if has_pinned_ai {
+                (final_list_h - pinned_ai_h).max(row_h)
+            } else {
+                final_list_h
+            };
+
+            if has_pinned_ai {
+                let b = &BLOCKS[12];
+                let is_selected = selected == 0;
+                let hint_label = super::platform::shift_shortcut("K");
+                menu = menu.child(
+                    div()
+                        .id(("slash-row", 12usize))
+                        .pb(px(4.))
+                        .mb(px(4.))
+                        .border_b_1()
+                        .border_color(Hsla {
+                            a: 0.55,
+                            ..rgb(sp.edge).into()
+                        })
+                        .on_hover(cx.listener(|s, hovered: &bool, _, c| {
+                            if *hovered && s.slash != Some(0) {
+                                s.slash = Some(0);
+                                c.notify();
+                            }
+                        }))
+                        .child(
+                            Button::new(("slash", 12usize))
+                                .ghost()
+                                .h(px(row_h))
+                                .w_full()
+                                .px(px(8.))
+                                .rounded(px(6.))
+                                .justify_start()
+                                .when(is_selected, |btn| btn.bg(rgb(sp.hover)))
+                                .accessibility_label(localized_block_title(12, self.language))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(9.))
+                                        .child(
+                                            div()
+                                                .size(px(16.))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_color(rgb(sp.accent))
+                                                .child(icon(b.icon).with_size(px(15.))),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(sp.ink))
+                                                .text_ellipsis()
+                                                .child(localized_block_title(12, self.language)),
+                                        )
+                                        .child(
+                                            super::ui::UiKbd::new(hint_label, sp)
+                                                .compact()
+                                                .active(is_selected),
+                                        ),
+                                )
+                                .on_click(cx.listener(|s, _, w, c| s.block(12, w, c))),
+                        ),
+                );
+            }
+
             let mut items = div()
                 .id("slash-choices")
-                .h(px(final_list_h))
+                .h(px(scroll_list_h))
                 .overflow_y_scroll()
                 .track_scroll(&self.slash_scroll);
             if choices.is_empty() {
@@ -4370,7 +4446,11 @@ impl Render for Writer {
                 );
             }
             let mut last_group = "";
+            let mut first_in_scroll = true;
             for (position, index) in choices.iter().copied().enumerate() {
+                if has_pinned_ai && position == 0 {
+                    continue;
+                }
                 let b = &BLOCKS[index];
                 if b.group != last_group {
                     last_group = b.group;
@@ -4378,7 +4458,7 @@ impl Render for Writer {
                         div()
                             .h(px(group_h))
                             .px(px(8.))
-                            .pt(px(if position == 0 { 2. } else { 5. }))
+                            .pt(px(if first_in_scroll { 2. } else { 5. }))
                             .flex()
                             .items_center()
                             .text_size(px(11.5))
@@ -4390,6 +4470,7 @@ impl Render for Writer {
                             .child(localized_block_group(index, self.language)),
                     );
                 }
+                first_in_scroll = false;
                 let is_selected = position == selected;
                 items = items.child(
                     div()
