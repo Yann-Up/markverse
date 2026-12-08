@@ -26,6 +26,74 @@ impl Render for ResizeDragPlaceholder {
     }
 }
 
+/// Clean floating Document Info card shown when hovering the footer word count.
+struct DocInfoTooltip {
+    summary: String,
+    rows: Vec<(String, String)>,
+    palette: Palette,
+    mono_font: SharedString,
+}
+
+impl Render for DocInfoTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let fp = self.palette;
+        let has_rows = !self.rows.is_empty();
+        let mut card = div()
+            .min_w(px(210.))
+            .max_w(px(300.))
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(9.))
+            .bg(rgb(fp.paper))
+            .border_1()
+            .border_color(rgb(fp.edge))
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(17.))
+                    .text_color(rgb(fp.ink))
+                    .child(self.summary.clone()),
+            );
+
+        if has_rows {
+            let mut meta_box = div()
+                .pt(px(6.))
+                .border_t_1()
+                .border_color(Hsla {
+                    a: 0.5,
+                    ..rgb(fp.edge).into()
+                })
+                .flex()
+                .flex_col()
+                .gap(px(4.));
+            for (label, value) in &self.rows {
+                meta_box = meta_box.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(14.))
+                        .text_size(px(11.))
+                        .child(div().text_color(rgb(fp.muted)).child(label.clone()))
+                        .child(
+                            div()
+                                .font_family(self.mono_font.clone())
+                                .text_color(rgb(fp.ink))
+                                .child(value.clone()),
+                        ),
+                );
+            }
+            card = card.child(meta_box);
+        }
+        card
+    }
+}
+
 /// Disclosure chevron rotated smoothly by GPUI Kit's spring physics (`spring_control`).
 #[derive(IntoElement)]
 struct SpringChevron {
@@ -2050,29 +2118,26 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.p();
+        let ui = f32::from(self.prefs.ui_scale);
         let Some(tab) = self.active_tab() else {
-            let status = self
-                .session_error
-                .clone()
-                .or(self.notice.clone())
-                .unwrap_or_else(|| {
-                    crate::i18n::t(self.prefs.language)
-                        .status_no_open_doc
-                        .into()
-                });
+            let Some(status) = self.session_error.clone().or(self.notice.clone()) else {
+                return Empty.into_any_element();
+            };
             return div()
                 .id("footer")
-                .h(px(26.))
+                .h(px(28.))
                 .w_full()
                 .flex_shrink_0()
                 .bg(rgb(p.paper))
                 .border_t_1()
-                .border_color(rgb(p.edge))
+                .border_color(Hsla {
+                    a: 0.45,
+                    ..rgb(p.edge).into()
+                })
                 .px(px(14.))
                 .flex()
                 .items_center()
-                .justify_between()
-                .text_size(px(11.5))
+                .text_size(px(ui - 1.5))
                 .text_color(rgb(p.muted))
                 .child(status)
                 .into_any_element();
@@ -2086,7 +2151,7 @@ impl Workbench {
         let stats = crate::document::count_document_stats(source);
         let t = crate::i18n::t(self.prefs.language);
         let words_label = t.words_count(stats.words, stats.cjk_chars == 0 && stats.latin_words > 0);
-        let stats_tooltip = if stats.words == 0 {
+        let stats_summary = if stats.words == 0 {
             t.status_blank_doc.to_owned()
         } else {
             t.word_stats_tooltip(
@@ -2097,50 +2162,95 @@ impl Workbench {
                 stats.read_minutes,
             )
         };
-        let status = self
+
+        // Build structured document metadata rows for the hover card
+        let mut info_rows: Vec<(String, String)> = Vec::new();
+        if let Some(ref file) = tab.file {
+            if let Some(created) = file.created {
+                info_rows.push((
+                    t.doc_info_created.to_owned(),
+                    crate::storage::format_timestamp(created),
+                ));
+            }
+            if let Some(modified) = file.modified {
+                info_rows.push((
+                    t.doc_info_modified.to_owned(),
+                    crate::storage::format_timestamp(modified),
+                ));
+            }
+            let eol = if source.contains("\r\n") {
+                "CRLF"
+            } else {
+                "LF"
+            };
+            info_rows.push((
+                t.doc_info_size.to_owned(),
+                format!(
+                    "{} · {eol}",
+                    crate::updater::format_bytes(source.len() as u64)
+                ),
+            ));
+        }
+
+        // Only surface status text when noteworthy (unsaved / saving / conflict / error / ephemeral).
+        let quiet_status: Option<String> = self
             .session_error
             .clone()
             .or(self.notice.clone())
-            .unwrap_or_else(|| {
+            .or_else(|| {
                 if tab.saving {
-                    t.status_saving.into()
+                    Some(t.status_saving.into())
                 } else if tab.conflict {
-                    t.status_conflict_save_copy.into()
+                    Some(t.status_conflict_save_copy.into())
                 } else if dirty {
-                    if tab.recovered {
+                    Some(if tab.recovered {
                         t.status_recovered_draft.into()
                     } else if self.session_saved == self.session_generation && !self.ephemeral {
                         t.status_draft_backed_up.into()
                     } else {
                         t.status_unsaved.into()
-                    }
+                    })
                 } else if self.ephemeral {
-                    t.status_sample_memory.into()
-                } else if tab.file.is_some() {
-                    t.status_saved.into()
+                    Some(t.status_sample_memory.into())
                 } else {
-                    t.status_new_doc.into()
+                    None
                 }
             });
+
         let mut safe_head = head.min(source.len());
         while safe_head > 0 && !source.is_char_boundary(safe_head) {
             safe_head -= 1;
         }
         let line = source[..safe_head].bytes().filter(|&b| b == b'\n').count() + 1;
+
+        let toc_active = has_headings
+            && !self.focus_mode
+            && ((wide_canvas && self.toc_pinned) || (!wide_canvas && self.toc_narrow_open));
+        let sep = || {
+            div()
+                .text_color(Hsla {
+                    a: 0.38,
+                    ..rgb(p.muted).into()
+                })
+                .child("·")
+        };
+
+        let fp = p.floating();
+        let mono_font = cx.theme().mono_font_family.clone();
+
         div()
-            .h(px(26.))
+            .h(px(28.))
             .flex_shrink_0()
             .px(px(12.))
             .flex()
             .items_center()
-            .gap(px(8.))
             .bg(rgb(p.paper))
             .border_t_1()
             .border_color(Hsla {
-                a: 0.55 * chrome_opacity,
+                a: 0.45 * chrome_opacity,
                 ..rgb(p.edge).into()
             })
-            .text_size(px(f32::from(self.prefs.ui_scale) - 1.5))
+            .text_size(px(ui - 1.5))
             .text_color(rgb(p.muted))
             .child(
                 div()
@@ -2149,26 +2259,20 @@ impl Workbench {
                     .h_full()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(6.))
                     .opacity(chrome_opacity)
+                    // ── Left: lightweight view toggles (Outline + Source) ──
                     .child(
                         Button::new("footer-outline")
                             .ghost()
-                            .h(px(20.))
-                            .px(px(6.))
-                            .rounded(px(4.))
-                            .text_size(px(f32::from(self.prefs.ui_scale) - 1.5))
-                            .text_color(rgb(
-                                if has_headings
-                                    && !self.focus_mode
-                                    && ((wide_canvas && self.toc_pinned)
-                                        || (!wide_canvas && self.toc_narrow_open))
-                                {
-                                    p.ink
-                                } else {
-                                    p.muted
-                                },
-                            ))
+                            .h(px(22.))
+                            .px(px(7.))
+                            .rounded(px(5.))
+                            .text_size(px(ui - 1.5))
+                            .text_color(rgb(if toc_active { p.accent } else { p.muted }))
+                            .when(toc_active, |b| {
+                                b.bg(p.accent_soft(if p.dark { 0.20 } else { 0.11 }))
+                            })
                             .tooltip(if has_headings {
                                 t.status_toggle_toc
                             } else {
@@ -2193,76 +2297,18 @@ impl Workbench {
                                 c.notify();
                             })),
                     )
-                    .when(read_only, |d| {
-                        d.child(
-                            Button::new("footer-enter-write")
-                                .ghost()
-                                .h(px(20.))
-                                .px(px(6.))
-                                .rounded(px(4.))
-                                .text_size(px(11.5))
-                                .text_color(Hsla {
-                                    a: 0.80,
-                                    ..rgb(p.muted).into()
-                                })
-                                .tooltip(t.status_preview_click_write)
-                                .label(t.status_preview_badge)
-                                .on_click(cx.listener(|s, _, w, c| s.set_mode(false, false, w, c))),
-                        )
-                    })
                     .when(!read_only, |d| {
                         d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(5.))
-                                .when(dirty || self.session_error.is_some(), |d| {
-                                    d.child(div().size(px(5.)).rounded_full().bg(rgb(p.accent)))
-                                })
-                                .child(status),
-                        )
-                    })
-                    .child(div().flex_1())
-                    .when(!read_only, |d| {
-                        d.child(
-                            Button::new("footer-focus")
-                                .ghost()
-                                .h(px(20.))
-                                .px(px(6.))
-                                .rounded(px(4.))
-                                .text_size(px(f32::from(self.prefs.ui_scale) - 1.5))
-                                .text_color(rgb(if self.paragraph_focus {
-                                    p.accent
-                                } else {
-                                    p.muted
-                                }))
-                                .when(self.paragraph_focus, |b| b.bg(rgb(p.hover)))
-                                .tooltip(t.status_focus_tooltip)
-                                .label(t.status_focus_short)
-                                .on_click(cx.listener(|s, _, _, c| s.toggle_paragraph_focus(c))),
-                        )
-                        .child(
-                            Button::new("footer-typewriter")
-                                .ghost()
-                                .h(px(20.))
-                                .px(px(6.))
-                                .rounded(px(4.))
-                                .text_size(px(f32::from(self.prefs.ui_scale) - 1.5))
-                                .text_color(rgb(if self.typewriter { p.accent } else { p.muted }))
-                                .when(self.typewriter, |b| b.bg(rgb(p.hover)))
-                                .tooltip(t.status_typewriter_tooltip)
-                                .label(t.status_typewriter_short)
-                                .on_click(cx.listener(|s, _, w, c| s.toggle_typewriter(w, c))),
-                        )
-                        .child(
                             Button::new("footer-source")
                                 .ghost()
-                                .h(px(20.))
-                                .px(px(6.))
-                                .rounded(px(4.))
-                                .text_size(px(f32::from(self.prefs.ui_scale) - 1.5))
+                                .h(px(22.))
+                                .px(px(7.))
+                                .rounded(px(5.))
+                                .text_size(px(ui - 1.5))
                                 .text_color(rgb(if source_mode { p.accent } else { p.muted }))
-                                .when(source_mode, |b| b.bg(rgb(p.hover)))
+                                .when(source_mode, |b| {
+                                    b.bg(p.accent_soft(if p.dark { 0.20 } else { 0.11 }))
+                                })
                                 .tooltip(platform::labeled_shift_shortcut(
                                     t.status_source_tooltip,
                                     "M",
@@ -2283,22 +2329,56 @@ impl Workbench {
                                 })),
                         )
                     })
-                    .when(read_only && stats.read_minutes > 0, |d| {
-                        d.child(div().child(t.read_minutes_short(stats.read_minutes)))
+                    .child(div().flex_1())
+                    // ── Right: quiet status (only when noteworthy) · words (+ doc info hover) · line (source mode only) ──
+                    .when_some(quiet_status, |d, msg| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .when(dirty || self.session_error.is_some() || tab.conflict, |d| {
+                                    d.child(div().size(px(5.)).rounded_full().bg(rgb(p.accent)))
+                                })
+                                .child(msg),
+                        )
+                        .child(sep())
                     })
                     .child(
                         div()
                             .id("footer-word-stats")
-                            .min_w(px(64.))
-                            .text_right()
-                            .tooltip(move |w, c| {
-                                gpui_kit::component::tooltip::Tooltip::new(stats_tooltip.clone())
-                                    .build(w, c)
+                            .h(px(22.))
+                            .px(px(7.))
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .hover(move |s| {
+                                s.bg(Hsla {
+                                    a: if p.dark { 0.10 } else { 0.05 },
+                                    ..rgb(p.ink).into()
+                                })
+                            })
+                            .tooltip(move |_, cx| {
+                                let summary = stats_summary.clone();
+                                let rows = info_rows.clone();
+                                let mono = mono_font.clone();
+                                cx.new(move |_| DocInfoTooltip {
+                                    summary,
+                                    rows,
+                                    palette: fp,
+                                    mono_font: mono,
+                                })
+                                .into()
                             })
                             .child(words_label),
                     )
-                    .when(!read_only, |d| {
-                        d.child(div().w(px(58.)).text_right().child(t.line_number(line)))
+                    .when(source_mode && !read_only, |d| {
+                        d.child(sep()).child(
+                            div()
+                                .px(px(4.))
+                                .text_color(rgb(p.muted))
+                                .child(t.line_number(line)),
+                        )
                     }),
             )
             .into_any_element()

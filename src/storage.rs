@@ -7,6 +7,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::SystemTime,
 };
 
 const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
@@ -31,8 +32,29 @@ pub fn display_path(path: &Path) -> String {
 pub struct FileSnapshot {
     pub path: PathBuf,
     pub source: Arc<str>,
+    /// Unix epoch seconds (niche-optimized `NonZeroI64` keeps `FileSnapshot` compact).
+    pub created: Option<std::num::NonZeroI64>,
+    pub modified: Option<std::num::NonZeroI64>,
     permissions: Permissions,
     read_limit: u64,
+}
+
+fn system_time_to_unix(st: SystemTime) -> Option<std::num::NonZeroI64> {
+    st.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .and_then(std::num::NonZeroI64::new)
+}
+
+/// Format a Unix epoch timestamp in local time (`YYYY-MM-DD HH:MM`).
+pub fn format_timestamp(secs: std::num::NonZeroI64) -> String {
+    chrono::DateTime::from_timestamp(secs.get(), 0)
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
 }
 
 pub fn open(path: &Path) -> io::Result<FileSnapshot> {
@@ -56,6 +78,8 @@ pub(crate) fn open_bounded(path: &Path, limit: u64) -> io::Result<FileSnapshot> 
     Ok(FileSnapshot {
         path: fs::canonicalize(path)?,
         source: source.into(),
+        created: metadata.created().ok().and_then(system_time_to_unix),
+        modified: metadata.modified().ok().and_then(system_time_to_unix),
         permissions: metadata.permissions(),
         read_limit: limit,
     })
@@ -122,9 +146,21 @@ pub fn save(snapshot: &FileSnapshot, source: Arc<str>) -> io::Result<FileSnapsho
     let temp = write_temp(&snapshot.path, &source, Some(snapshot.permissions.clone()))?;
     check(snapshot)?;
     fs::rename(&temp.0, &snapshot.path)?;
+    let fresh_meta = fs::metadata(&snapshot.path).ok();
     Ok(FileSnapshot {
         path: snapshot.path.clone(),
         source,
+        created: snapshot.created.or_else(|| {
+            fresh_meta
+                .as_ref()
+                .and_then(|m| m.created().ok())
+                .and_then(system_time_to_unix)
+        }),
+        modified: fresh_meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(system_time_to_unix)
+            .or_else(|| system_time_to_unix(SystemTime::now())),
         permissions: snapshot.permissions.clone(),
         read_limit: snapshot.read_limit,
     })
@@ -155,11 +191,13 @@ pub fn create(path: &Path, source: Arc<str>) -> io::Result<FileSnapshot> {
         dest.write_all(source.as_bytes())?;
         dest.sync_all()?;
     }
-    let permissions = fs::metadata(&path)?.permissions();
+    let meta = fs::metadata(&path)?;
     Ok(FileSnapshot {
         path,
         source,
-        permissions,
+        created: meta.created().ok().and_then(system_time_to_unix),
+        modified: meta.modified().ok().and_then(system_time_to_unix),
+        permissions: meta.permissions(),
         read_limit: MAX_FILE_BYTES,
     })
 }
