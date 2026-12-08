@@ -492,7 +492,7 @@ impl Workbench {
                                 } else {
                                     tab.name.clone()
                                 };
-                                (name, tab.dirty(cx), tab.writer.read(cx).read_only)
+                                (tab.id, name, tab.dirty(cx), tab.writer.read(cx).read_only)
                             })
                         } else {
                             None
@@ -506,9 +506,11 @@ impl Workbench {
                                 .items_center()
                                 .justify_center()
                                 .px(px(12.))
-                                .when_some(doc_title, |c, (title, dirty, read_only)| {
+                                .when_some(doc_title, |c, (tab_id, title, dirty, read_only)| {
                                     c.child(
                                         div()
+                                            .id("titlebar-doc-title")
+                                            .occlude()
                                             .flex()
                                             .items_center()
                                             .gap(px(6.))
@@ -516,6 +518,13 @@ impl Workbench {
                                             .overflow_hidden()
                                             .text_size(px(ui - 0.5))
                                             .text_color(rgb(p.muted))
+                                            .on_mouse_down(
+                                                MouseButton::Right,
+                                                cx.listener(move |s, ev: &MouseDownEvent, w, c| {
+                                                    c.stop_propagation();
+                                                    s.open_document_menu(tab_id, ev.position, w, c);
+                                                }),
+                                            )
                                             .when(read_only, |d| {
                                                 d.child(
                                                     div()
@@ -864,7 +873,10 @@ impl Workbench {
                     )
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |s, _, w, c| s.show_panel(Panel::Document(id), w, c)),
+                        cx.listener(move |s, ev: &MouseDownEvent, w, c| {
+                            c.stop_propagation();
+                            s.open_document_menu(id, ev.position, w, c);
+                        }),
                     )
                     .child(
                         Button::new(("activate", id))
@@ -1610,12 +1622,13 @@ impl Workbench {
                 if !query.is_empty() && !tab.name.to_lowercase().contains(&query) {
                     continue;
                 }
+                let tab_id = tab.id;
                 let active = index == self.active;
                 let dirty = tab.dirty(cx);
                 let title = display_note_name(&tab.name, self.prefs.hide_md_ext);
                 let fg_hex = if active { p.ink } else { inactive_label_fg };
                 open_list = open_list.child(
-                    Button::new(("file", tab.id))
+                    Button::new(("file", tab_id))
                         .ghost()
                         .h(px(28.))
                         .w_full()
@@ -1660,6 +1673,13 @@ impl Workbench {
                                             .bg(rgb(p.accent)),
                                     )
                                 }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |s, ev: &MouseDownEvent, w, c| {
+                                c.stop_propagation();
+                                s.open_document_menu(tab_id, ev.position, w, c);
+                            }),
                         )
                         .on_click(cx.listener(move |s, _, w, c| s.activate(index, w, c))),
                 );
