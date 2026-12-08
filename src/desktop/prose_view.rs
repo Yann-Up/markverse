@@ -4060,14 +4060,14 @@ fn render_block_node(
             };
 
             div()
+                .relative()
                 .w_full()
                 .my(px(8.))
-                .flex()
-                .flex_col()
-                .gap(px(5.))
+                .child(table_box)
                 .when(
                     is_active
                         && !writer.read_only
+                        && !writer.dragging
                         && (writer.prose.selection().empty() || writer.suppress_bubble),
                     |d| {
                         d.child(
@@ -4078,7 +4078,9 @@ fn render_block_node(
                                 .occlude()
                                 .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
                                 .on_scroll(|_, _, c| c.stop_propagation())
-                                .self_start()
+                                .absolute()
+                                .top(px(-38.))
+                                .left_0()
                                 .h(px(32.))
                                 .px(px(4.))
                                 .flex()
@@ -4088,7 +4090,7 @@ fn render_block_node(
                                 .border_1()
                                 .border_color(rgb(surface.edge))
                                 .rounded(px(8.))
-                                .shadow_sm()
+                                .shadow_md()
                                 .child(make_tbtn(
                                     ("pm-row-up", my_table_id),
                                     "row-above",
@@ -4143,7 +4145,6 @@ fn render_block_node(
                         )
                     },
                 )
-                .child(table_box)
                 .into_any_element()
         }
         "horizontalRule" => div()
