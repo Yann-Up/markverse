@@ -267,7 +267,6 @@ pub struct Writer {
     pub prose_font: crate::preferences::ProseFont,
     pub prose_font_family: String,
     pub code_font_family: String,
-    pub reading_ribbon: bool,
     pub auto_pairs: bool,
     pub tab_size: u8,
     pub paragraph_focus: bool,
@@ -637,7 +636,6 @@ impl Writer {
             prose_font: crate::preferences::ProseFont::System,
             prose_font_family: String::new(),
             code_font_family: String::new(),
-            reading_ribbon: true,
             auto_pairs: true,
             tab_size: 2,
             paragraph_focus: false,
@@ -4341,91 +4339,8 @@ impl Render for Writer {
                 }
             }
         }
-        if self.read_only && self.reading_ribbon {
-            root = root.child(ReadingRibbonElement {
-                scroll: self.scroll.clone(),
-                accent: p.accent,
-            });
-        }
         root = root.vertical_scrollbar(&self.scroll);
         root.into_any_element()
-    }
-}
-
-/// Whisper-thin `1.5px` silk reading progress strand painted directly on the GPU
-/// at the top edge of Preview Mode as the user scrolls through a document.
-struct ReadingRibbonElement {
-    scroll: ScrollHandle,
-    accent: u32,
-}
-
-impl Element for ReadingRibbonElement {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        Some("reading-ribbon".into())
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, ()) {
-        let mut style = Style {
-            position: Position::Absolute,
-            ..Default::default()
-        };
-        style.inset.top = px(0.).into();
-        style.inset.left = px(0.).into();
-        style.inset.right = px(0.).into();
-        style.size.height = px(2.).into();
-        (window.request_layout(style, [], cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut (),
-        _: &mut Window,
-        _: &mut App,
-    ) {
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut (),
-        _: &mut (),
-        window: &mut Window,
-        _: &mut App,
-    ) {
-        let max_y = f32::from(self.scroll.max_offset().y).abs();
-        let scrolled = f32::from(-self.scroll.offset().y).max(0.);
-        if max_y < 40. || scrolled < 2. {
-            return;
-        }
-        let ratio = (scrolled / max_y).clamp(0., 1.);
-        let width = bounds.size.width * ratio;
-        if width <= px(1.) {
-            return;
-        }
-        let mut color: Hsla = rgb(self.accent).into();
-        color.a = 0.62;
-        window.paint_quad(fill(
-            Bounds::new(bounds.origin, size(width, px(1.5))),
-            color,
-        ));
     }
 }
 

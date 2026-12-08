@@ -410,7 +410,7 @@ impl Workbench {
                                 } else {
                                     tab.name.clone()
                                 };
-                                (name, tab.dirty(cx))
+                                (name, tab.dirty(cx), tab.writer.read(cx).read_only)
                             })
                         } else {
                             None
@@ -424,7 +424,7 @@ impl Workbench {
                                 .items_center()
                                 .justify_center()
                                 .px(px(12.))
-                                .when_some(doc_title, |c, (title, dirty)| {
+                                .when_some(doc_title, |c, (title, dirty, read_only)| {
                                     c.child(
                                         div()
                                             .flex()
@@ -434,6 +434,14 @@ impl Workbench {
                                             .overflow_hidden()
                                             .text_size(px(ui - 0.5))
                                             .text_color(rgb(p.muted))
+                                            .when(read_only, |d| {
+                                                d.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_color(rgb(p.muted))
+                                                        .child(icon("lock").with_size(px(12.5))),
+                                                )
+                                            })
                                             .when(dirty, |d| {
                                                 d.child(
                                                     div()
@@ -792,7 +800,24 @@ impl Workbench {
                             .text_size(px(ui - 1.0))
                             .font_weight(FontWeight::NORMAL)
                             .tooltip(tooltip)
-                            .child(div().w_full().min_w_0().text_ellipsis().child(label))
+                            .child({
+                                let read_only = tab.writer.read(cx).read_only;
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .when(read_only, |d| {
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_color(rgb(p.muted))
+                                                .child(icon("lock").with_size(px(12.))),
+                                        )
+                                    })
+                                    .child(div().flex_1().min_w_0().text_ellipsis().child(label))
+                            })
                             .on_click(cx.listener(move |s, _, w, c| s.activate(index, w, c))),
                     )
                     .child(

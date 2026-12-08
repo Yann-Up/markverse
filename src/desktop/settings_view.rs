@@ -5,8 +5,9 @@ use super::theme::{
     resolve_code_font, resolve_prose_font, resolve_ui_font,
 };
 use super::ui::{
-    ButtonScale, ButtonTone, FeedbackTone, SelectEntry, UiButton, UiInlineNotice, UiKbd,
-    UiSegmented, UiSelectPopover, UiSelectTrigger, UiStepper, UiSwitch, UiTextArea, UiTextField,
+    ButtonScale, ButtonTone, FeedbackTone, SelectEntry, SelectLeading, UiButton, UiInlineNotice,
+    UiKbd, UiSegmented, UiSelectPopover, UiSelectTrigger, UiStepper, UiSwitch, UiTextArea,
+    UiTextField,
 };
 use super::views::button;
 use super::workbench::{FontPickerTarget, Panel, UpdateDownloadState, Workbench};
@@ -58,6 +59,13 @@ enum FontMenuRow {
     Section(SharedString),
     Item(FontOptionItem),
     Hint(SharedString),
+}
+
+fn language_leading(lang: UiLanguage) -> SelectLeading {
+    match language_flag_asset(lang) {
+        Some(path) => SelectLeading::Image(path.into()),
+        None => SelectLeading::Glyph("繁".into()),
+    }
 }
 
 /// Render a clean, airy Settings row with a primary title, subtle description,
@@ -739,7 +747,7 @@ impl Workbench {
                     self.font_picker_anchors[FontPickerTarget::Language.index()].clone(),
                     fp,
                 )
-                .leading_image(language_flag_asset(self.prefs.language))
+                .leading(language_leading(self.prefs.language))
                 .width(184.)
                 .on_click(cx.listener(|s, _, w, c| {
                     s.toggle_font_picker(FontPickerTarget::Language, w, c);
@@ -1241,18 +1249,6 @@ impl Workbench {
                             "set-grp-reading",
                             Some(t.set_sec_editor_reading_sidebar.into()),
                         )
-                        .child(setting_row(
-                            t.set_reading_ribbon,
-                            t.set_reading_ribbon_desc,
-                            fp,
-                            UiSwitch::new(
-                                "pref-reading-ribbon",
-                                self.prefs.reading_ribbon,
-                                t.set_reading_ribbon,
-                                fp,
-                            )
-                            .on_click(cx.listener(|s, _, _, c| s.toggle_reading_ribbon(c))),
-                        ))
                         .child(setting_row(
                             t.set_toc_auto,
                             t.set_toc_auto_desc,
@@ -2852,17 +2848,15 @@ impl Workbench {
                     FontMenuRow::Hint(h) => SelectEntry::Hint(h),
                     FontMenuRow::Item(item) => {
                         let weak_item = weak.clone();
-                        let leading_image = match &item.action {
-                            FontOptionAction::Language(lang) => {
-                                Some(language_flag_asset(*lang).into())
-                            }
+                        let leading = match &item.action {
+                            FontOptionAction::Language(lang) => Some(language_leading(*lang)),
                             _ => None,
                         };
                         let action = item.action;
                         SelectEntry::Item {
                             label: item.label,
                             hint: item.hint,
-                            leading_image,
+                            leading,
                             preview_font: item.preview_font,
                             selected: item.selected,
                             on_select: Rc::new(move |w, c| {

@@ -986,7 +986,6 @@ impl Workbench {
             writer.prose_font = self.prefs.prose_font;
             writer.prose_font_family = self.prefs.prose_font_family.clone();
             writer.code_font_family = self.prefs.code_font_family.clone();
-            writer.reading_ribbon = self.prefs.reading_ribbon;
             writer.auto_pairs = self.prefs.auto_pairs;
             writer.tab_size = self.prefs.tab_size;
             writer.paragraph_focus = self.paragraph_focus;
@@ -2156,7 +2155,6 @@ impl Workbench {
         let prose_font = self.prefs.prose_font;
         let prose_font_family = self.prefs.prose_font_family.clone();
         let code_font_family = self.prefs.code_font_family.clone();
-        let reading_ribbon = self.prefs.reading_ribbon;
         let auto_pairs = self.prefs.auto_pairs;
         let tab_size = self.prefs.tab_size;
         let load_remote_images = self.prefs.media.load_remote_images;
@@ -2175,7 +2173,6 @@ impl Workbench {
                 writer.prose_font = prose_font;
                 writer.prose_font_family = prose_font_family.clone();
                 writer.code_font_family = code_font_family.clone();
-                writer.reading_ribbon = reading_ribbon;
                 writer.auto_pairs = auto_pairs;
                 writer.tab_size = tab_size;
                 writer.paragraph_focus = self.paragraph_focus;
@@ -2378,12 +2375,6 @@ impl Workbench {
     }
     pub(super) fn toggle_open_in_preview(&mut self, c: &mut Context<Self>) {
         self.prefs.open_in_preview = !self.prefs.open_in_preview;
-        c.notify();
-        self.persist_preferences(c);
-    }
-    pub(super) fn toggle_reading_ribbon(&mut self, c: &mut Context<Self>) {
-        self.prefs.reading_ribbon = !self.prefs.reading_ribbon;
-        self.sync_writers_preferences(c);
         c.notify();
         self.persist_preferences(c);
     }
