@@ -28,69 +28,74 @@ impl Render for ResizeDragPlaceholder {
 
 /// Clean floating Document Info card shown when hovering the footer word count.
 struct DocInfoTooltip {
-    summary: String,
-    rows: Vec<(String, String)>,
+    stat_rows: Vec<(String, String)>,
+    meta_rows: Vec<(String, String)>,
     palette: Palette,
-    mono_font: SharedString,
 }
 
 impl Render for DocInfoTooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let fp = self.palette;
-        let has_rows = !self.rows.is_empty();
+        let render_row = |label: &str, value: &str| {
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(16.))
+                .text_size(px(12.))
+                .line_height(px(18.))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(rgb(fp.muted))
+                        .child(label.to_owned()),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(rgb(fp.ink))
+                        .child(value.to_owned()),
+                )
+        };
+
         let mut card = div()
-            .min_w(px(210.))
-            .max_w(px(300.))
-            .px(px(12.))
-            .py(px(10.))
-            .rounded(px(9.))
+            .w(px(236.))
+            .px(px(14.))
+            .py(px(11.))
+            .rounded(px(10.))
             .bg(rgb(fp.paper))
             .border_1()
             .border_color(rgb(fp.edge))
             .shadow_md()
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .line_height(px(17.))
-                    .text_color(rgb(fp.ink))
-                    .child(self.summary.clone()),
-            );
+            .gap(px(5.));
 
-        if has_rows {
+        for (label, value) in &self.stat_rows {
+            card = card.child(render_row(label, value));
+        }
+
+        if !self.meta_rows.is_empty() {
             let mut meta_box = div()
-                .pt(px(6.))
+                .mt(px(4.))
+                .pt(px(8.))
                 .border_t_1()
                 .border_color(Hsla {
-                    a: 0.5,
+                    a: 0.55,
                     ..rgb(fp.edge).into()
                 })
                 .flex()
                 .flex_col()
-                .gap(px(4.));
-            for (label, value) in &self.rows {
-                meta_box = meta_box.child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(14.))
-                        .text_size(px(11.))
-                        .child(div().text_color(rgb(fp.muted)).child(label.clone()))
-                        .child(
-                            div()
-                                .font_family(self.mono_font.clone())
-                                .text_color(rgb(fp.ink))
-                                .child(value.clone()),
-                        ),
-                );
+                .gap(px(5.));
+            for (label, value) in &self.meta_rows {
+                meta_box = meta_box.child(render_row(label, value));
             }
             card = card.child(meta_box);
         }
-        card
+
+        // Lift the card cleanly above the bottom status bar so it never covers the trigger.
+        div().pb(px(18.)).pr(px(4.)).child(card)
     }
 }
 
@@ -2151,29 +2156,57 @@ impl Workbench {
         let stats = crate::document::count_document_stats(source);
         let t = crate::i18n::t(self.prefs.language);
         let words_label = t.words_count(stats.words, stats.cjk_chars == 0 && stats.latin_words > 0);
-        let stats_summary = if stats.words == 0 {
-            t.status_blank_doc.to_owned()
+
+        // Structured 2-column stat rows (never wraps awkwardly or collides with divider).
+        let is_zh = matches!(
+            self.prefs.language,
+            crate::preferences::UiLanguage::ZhCn | crate::preferences::UiLanguage::ZhTw
+        );
+        let mut stat_rows: Vec<(String, String)> = Vec::new();
+        if stats.words == 0 {
+            stat_rows.push((t.status_blank_doc.to_owned(), "0".to_owned()));
         } else {
-            t.word_stats_tooltip(
-                stats.words,
-                stats.cjk_chars,
-                stats.latin_words,
-                stats.chars_no_space,
-                stats.read_minutes,
-            )
-        };
+            stat_rows.push((
+                if is_zh { "字数" } else { "Words" }.to_owned(),
+                words_label.clone(),
+            ));
+            if stats.cjk_chars > 0 && stats.latin_words > 0 {
+                stat_rows.push((
+                    if is_zh {
+                        "中文 / 英文"
+                    } else {
+                        "CJK / Latin"
+                    }
+                    .to_owned(),
+                    format!("{} / {}", stats.cjk_chars, stats.latin_words),
+                ));
+            }
+            stat_rows.push((
+                if is_zh {
+                    "字符（非空）"
+                } else {
+                    "Characters"
+                }
+                .to_owned(),
+                stats.chars_no_space.to_string(),
+            ));
+            stat_rows.push((
+                if is_zh { "预计阅读" } else { "Reading" }.to_owned(),
+                t.read_minutes_short(stats.read_minutes),
+            ));
+        }
 
         // Build structured document metadata rows for the hover card
-        let mut info_rows: Vec<(String, String)> = Vec::new();
+        let mut meta_rows: Vec<(String, String)> = Vec::new();
         if let Some(ref file) = tab.file {
             if let Some(created) = file.created {
-                info_rows.push((
+                meta_rows.push((
                     t.doc_info_created.to_owned(),
                     crate::storage::format_timestamp(created),
                 ));
             }
             if let Some(modified) = file.modified {
-                info_rows.push((
+                meta_rows.push((
                     t.doc_info_modified.to_owned(),
                     crate::storage::format_timestamp(modified),
                 ));
@@ -2183,7 +2216,7 @@ impl Workbench {
             } else {
                 "LF"
             };
-            info_rows.push((
+            meta_rows.push((
                 t.doc_info_size.to_owned(),
                 format!(
                     "{} · {eol}",
@@ -2236,7 +2269,6 @@ impl Workbench {
         };
 
         let fp = p.floating();
-        let mono_font = cx.theme().mono_font_family.clone();
 
         div()
             .h(px(28.))
@@ -2359,14 +2391,12 @@ impl Workbench {
                                 })
                             })
                             .tooltip(move |_, cx| {
-                                let summary = stats_summary.clone();
-                                let rows = info_rows.clone();
-                                let mono = mono_font.clone();
+                                let stat_rows = stat_rows.clone();
+                                let meta_rows = meta_rows.clone();
                                 cx.new(move |_| DocInfoTooltip {
-                                    summary,
-                                    rows,
+                                    stat_rows,
+                                    meta_rows,
                                     palette: fp,
-                                    mono_font: mono,
                                 })
                                 .into()
                             })
