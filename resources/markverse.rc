@@ -1,11 +1,25 @@
 #pragma code_page(65001)
 
+#ifndef MV_VER_MAJOR
+#define MV_VER_MAJOR 0
+#endif
+#ifndef MV_VER_MINOR
+#define MV_VER_MINOR 1
+#endif
+#ifndef MV_VER_PATCH
+#define MV_VER_PATCH 0
+#endif
+#ifndef MV_VER_STR
+#define MV_VER_STR "0.1.0"
+#endif
+
 1 ICON "markverse.ico"
 2 ICON "markverse-doc.ico"
+1 24 "markverse.manifest"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION MV_VER_MAJOR,MV_VER_MINOR,MV_VER_PATCH,0
+PRODUCTVERSION MV_VER_MAJOR,MV_VER_MINOR,MV_VER_PATCH,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -17,12 +31,14 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "MarkVerse\0"
-            VALUE "FileDescription", "MarkVerse\0"
-            VALUE "FileVersion", "0.1.0.0\0"
+            VALUE "FileDescription", "MarkVerse — Local-first Markdown Editor\0"
+            VALUE "FileVersion", MV_VER_STR "\0"
             VALUE "InternalName", "MarkVerse\0"
+            VALUE "LegalCopyright", "Copyright (c) MarkVerse Contributors (MIT License)\0"
             VALUE "OriginalFilename", "markverse.exe\0"
             VALUE "ProductName", "MarkVerse\0"
-            VALUE "ProductVersion", "0.1.0\0"
+            VALUE "ProductVersion", MV_VER_STR "\0"
+            VALUE "Comments", "https://github.com/markverse-app/markverse\0"
         END
     END
     BLOCK "VarFileInfo"

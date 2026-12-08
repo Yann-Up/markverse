@@ -7,6 +7,7 @@ use std::{
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=resources/markverse.rc");
+    println!("cargo:rerun-if-changed=resources/markverse.manifest");
     println!("cargo:rerun-if-changed=resources/markverse.ico");
     println!("cargo:rerun-if-changed=resources/markverse-doc.ico");
 
@@ -37,8 +38,19 @@ fn compile_windows_resources() -> Option<PathBuf> {
     let res_file = out_dir.join("markverse.res");
     let rc_exe = find_rc_exe()?;
 
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".into());
+    let core_ver = pkg_ver.split('-').next().unwrap_or("0.1.0");
+    let mut nums = core_ver.split('.').map(|s| s.parse::<u16>().unwrap_or(0));
+    let major = nums.next().unwrap_or(0);
+    let minor = nums.next().unwrap_or(1);
+    let patch = nums.next().unwrap_or(0);
+
     let status = Command::new(&rc_exe)
         .arg("/nologo")
+        .arg(format!("/DMV_VER_MAJOR={major}"))
+        .arg(format!("/DMV_VER_MINOR={minor}"))
+        .arg(format!("/DMV_VER_PATCH={patch}"))
+        .arg(format!("/DMV_VER_STR=\"{pkg_ver}\""))
         .arg("/fo")
         .arg(&res_file)
         .arg("/I")

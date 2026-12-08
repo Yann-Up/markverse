@@ -562,21 +562,24 @@ pub fn run() {
             });
             let async_cx = cx.to_async();
             if let Some(rx) = single_instance::start_listener() {
-                let ipc_view = view.clone();
-                let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+                let ipc_view = view.downgrade();
                 cx.spawn(async move |cx| {
                     loop {
-                        let rx_bg = rx.clone();
-                        let received =
-                            cx.background_executor()
-                                .spawn(async move {
-                                    rx_bg.lock().ok().and_then(|guard| guard.recv().ok())
-                                })
-                                .await;
+                        let received = match rx.try_recv() {
+                            Ok(msg) => Some(msg),
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(100))
+                                    .await;
+                                continue;
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+                        };
                         let Some((open_new_window, ipc_paths)) = received else {
                             break;
                         };
-                        if open_new_window {
+                        let needs_new_window = open_new_window || ipc_view.upgrade().is_none();
+                        if needs_new_window {
                             cx.update(|cx| {
                                 let opts = self::options(cx);
                                 let opened = gpui_kit::open_window(opts, cx, |window, cx| {
@@ -591,10 +594,10 @@ pub fn run() {
                                 }
                                 cx.activate(true);
                             });
-                        } else {
+                        } else if let Some(view) = ipc_view.upgrade() {
                             let _ = cx.update_window(handle, |_, w, c| {
                                 if !ipc_paths.is_empty() {
-                                    ipc_view.update(c, |s, c| s.open_external(ipc_paths, w, c));
+                                    view.update(c, |s, c| s.open_external(ipc_paths, w, c));
                                 }
                                 w.activate_window();
                                 c.activate(true);
@@ -604,15 +607,33 @@ pub fn run() {
                 })
                 .detach();
             }
+            let url_view = view.downgrade();
             let callback = Box::new(move |urls: Vec<String>| {
                 let mut async_cx = async_cx.clone();
-                let paths = urls
+                let paths: Vec<std::path::PathBuf> = urls
                     .iter()
                     .filter_map(|s| url::Url::parse(s).ok().and_then(|u| u.to_file_path().ok()))
                     .collect();
-                let _ = async_cx.update_window(handle, |_, w, c| {
-                    view.update(c, |s, c| s.open_external(paths, w, c))
-                });
+                if let Some(view) = url_view.upgrade() {
+                    let _ = async_cx.update_window(handle, |_, w, c| {
+                        view.update(c, |s, c| s.open_external(paths, w, c))
+                    });
+                } else {
+                    async_cx.update(|cx| {
+                        let opts = self::options(cx);
+                        let opened = gpui_kit::open_window(opts, cx, |window, cx| {
+                            cx.new(|cx| Workbench::new_window(false, false, window, cx))
+                        });
+                        if let Ok((new_handle, new_view)) = opened
+                            && !paths.is_empty()
+                        {
+                            let _ = new_handle.update(cx, |_, w, c| {
+                                new_view.update(c, |s, c| s.open_external(paths, w, c))
+                            });
+                        }
+                        cx.activate(true);
+                    });
+                }
             });
             *handler.borrow_mut() = Some(callback);
         }
