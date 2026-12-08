@@ -2721,7 +2721,6 @@ impl Render for Workbench {
         let quiet_active = self.prefs.auto_quiet_chrome
             && self.typing_quiet
             && !is_preview
-            && !self.sidebar
             && !self.focus_mode
             && !has_panel
             && !self.search_open

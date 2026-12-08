@@ -1108,7 +1108,6 @@ impl Workbench {
                     if s.active_writer().is_some_and(|w| !w.read(c).read_only)
                         && s.panel.is_none()
                         && !s.search_open
-                        && !s.sidebar
                     {
                         s.typing_quiet = true;
                     }
