@@ -3049,11 +3049,36 @@ impl Render for Workbench {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, _, w, c| {
-                    // Clicking blank chrome outside the editor collapses any open raw HTML/YAML/Math block.
+                    // Clicking blank chrome outside the editor collapses any open raw block,
+                    // dismisses active table focus, and cancels any active text/image selection.
                     if let Some(writer) = s.active_writer() {
                         writer.update(c, |writer, c| {
-                            if writer.caret_placed && writer.prose.in_raw_block() {
-                                writer.caret_placed = false;
+                            let mut changed = false;
+                            if writer.selected_image.take().is_some() {
+                                changed = true;
+                            }
+                            if writer.uses_prose_canvas() {
+                                if !writer.prose.selection().empty() {
+                                    let head = writer.prose.selection().head();
+                                    writer.prose.set_text_selection(head, head);
+                                    changed = true;
+                                }
+                                if writer.caret_placed
+                                    && (writer.prose.in_raw_block() || writer.prose.in_table())
+                                {
+                                    writer.caret_placed = false;
+                                    changed = true;
+                                }
+                            } else if !writer.editor.document.selection().range().is_empty() {
+                                let head = writer.editor.document.selection().head;
+                                let _ = writer
+                                    .editor
+                                    .select(crate::document::Selection { anchor: head, head });
+                                changed = true;
+                            }
+                            if changed {
+                                writer.dragging = false;
+                                writer.drag_anchor = None;
                                 writer.prose_overlay_dirty = true;
                                 writer.changed(w, c);
                             }

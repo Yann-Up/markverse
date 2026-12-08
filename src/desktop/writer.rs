@@ -369,6 +369,7 @@ pub struct Writer {
     pub(super) prose_overlay_dirty: bool,
     bounds: Bounds<Pixels>,
     pub(super) dragging: bool,
+    pub(super) drag_anchor: Option<usize>,
     pub(super) suppress_bubble: bool,
     pub(super) reveal: bool,
     pub(super) jump_to_top: bool,
@@ -745,6 +746,7 @@ impl Writer {
             prose_overlay_dirty: false,
             bounds: Bounds::default(),
             dragging: false,
+            drag_anchor: None,
             suppress_bubble: false,
             reveal: false,
             jump_to_top: false,
@@ -2378,19 +2380,67 @@ impl Writer {
             self.prose.cancel_preedit();
             self.slash = None;
             self.focus(window, cx);
-            let direct_hit = self.prose_layout.borrow().hit_test_block(event.position);
+            let (direct_hit, hit_table, hit) = {
+                let layout = self.prose_layout.borrow();
+                (
+                    layout.hit_test_block(event.position),
+                    layout.table_at(event.position),
+                    layout.pos_at_with_affinity(event.position),
+                )
+            };
             if !direct_hit && self.caret_placed && self.prose.in_raw_block() {
                 self.caret_placed = false;
                 self.dragging = false;
+                self.drag_anchor = None;
+                self.prose_overlay_dirty = true;
+                self.changed(window, cx);
+                return;
+            }
+            if !direct_hit && event.click_count >= 2 {
+                // Double/triple-clicking in empty whitespace outside any text block
+                // must never snap to a distant paragraph above/below and select its words.
+                if !self.prose.selection().empty() {
+                    let head = self.prose.selection().head();
+                    self.prose.set_text_selection(head, head);
+                }
+                if self.prose.in_table() {
+                    self.caret_placed = false;
+                }
+                self.dragging = false;
+                self.drag_anchor = None;
+                self.prose_overlay_dirty = true;
+                self.changed(window, cx);
+                return;
+            }
+            if !direct_hit && !event.modifiers.shift && !self.prose.selection().empty() {
+                // Clicking empty whitespace outside any text block cleanly cancels
+                // the current selection and dismisses the floating bubble menu.
+                let head = self.prose.selection().head();
+                self.prose.set_text_selection(head, head);
+                if self.prose.in_table() {
+                    self.caret_placed = false;
+                }
+                self.dragging = false;
+                self.drag_anchor = None;
+                self.prose_overlay_dirty = true;
+                self.changed(window, cx);
+                return;
+            }
+            if let Some((pos, _)) = hit
+                && let Some(target_table) = self.prose.table_pos_at(pos)
+                && hit_table != Some(target_table)
+            {
+                if self.prose.in_table() {
+                    self.caret_placed = false;
+                }
+                self.dragging = false;
+                self.drag_anchor = None;
                 self.prose_overlay_dirty = true;
                 self.changed(window, cx);
                 return;
             }
             self.dragging = event.click_count == 1;
-            let hit = self
-                .prose_layout
-                .borrow()
-                .pos_at_with_affinity(event.position);
+            self.drag_anchor = None;
             if let Some((pos, downstream)) = hit {
                 self.caret_placed = true;
                 self.caret_downstream = downstream;
@@ -2400,10 +2450,13 @@ impl Writer {
                     self.prose.select_block_at(pos);
                 } else {
                     let anchor = if event.modifiers.shift {
-                        self.prose.selection().anchor()
+                        self.prose.selection_anchor_pos()
                     } else {
                         pos
                     };
+                    if self.dragging {
+                        self.drag_anchor = Some(anchor);
+                    }
                     self.prose.set_text_selection(anchor, pos);
                     if self.read_only || event.modifiers.control || event.modifiers.platform {
                         if let Some(href) = self.prose.active_link_href() {
@@ -2484,6 +2537,7 @@ impl Writer {
         if self.dragging {
             if event.pressed_button != Some(MouseButton::Left) {
                 self.dragging = false;
+                self.drag_anchor = None;
                 return;
             }
             if self.uses_prose_canvas() {
@@ -2493,7 +2547,9 @@ impl Writer {
                     .pos_at_with_affinity(event.position);
                 if let Some((pos, downstream)) = hit {
                     self.caret_downstream = downstream;
-                    let anchor = self.prose.selection().anchor();
+                    let anchor = self
+                        .drag_anchor
+                        .unwrap_or_else(|| self.prose.selection_anchor_pos());
                     self.prose.set_text_selection(anchor, pos);
                     self.prose_overlay_dirty = true;
                     self.changed(window, cx);
@@ -2544,6 +2600,7 @@ impl Writer {
             return;
         }
         self.dragging = false;
+        self.drag_anchor = None;
         if self.is_prose_mode() && !self.prose.selection().empty() {
             self.prose_overlay_dirty = true;
         }

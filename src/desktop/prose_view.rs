@@ -87,6 +87,8 @@ pub(super) const VIRTUALIZE_THRESHOLD: usize = 140;
 pub(super) struct ProseLayout {
     pub blocks: Vec<TextBlockLayout>,
     pub top_blocks: Vec<(usize, Bounds<Pixels>)>,
+    /// Exact visual bounding boxes `(table_node_pos, bounds)` of rendered tables.
+    pub table_bounds: Vec<(usize, Bounds<Pixels>)>,
     /// Persistent per-top-level-block height cache (in px) for large-document virtualization.
     pub measured_heights: Vec<f32>,
     /// Frame-local `(block_index, min_top, max_bottom)` spans so multi-unit lists accumulate cleanly.
@@ -100,6 +102,7 @@ impl ProseLayout {
     pub fn clear(&mut self) {
         self.blocks.clear();
         self.top_blocks.clear();
+        self.table_bounds.clear();
         self.frame_block_spans.clear();
     }
 
@@ -161,6 +164,21 @@ impl ProseLayout {
             }
         }
         total_blocks
+    }
+
+    /// Record a rendered table's exact visual border box.
+    pub fn push_table_bounds(&mut self, table_pos: usize, bounds: Bounds<Pixels>) {
+        self.table_bounds.push((table_pos, bounds));
+    }
+
+    /// Return the document position of the table whose visual box directly
+    /// contains `pt`, or `None` if `pt` is outside every rendered table.
+    pub fn table_at(&self, pt: Point<Pixels>) -> Option<usize> {
+        self.table_bounds
+            .iter()
+            .rev()
+            .find(|(_, b)| b.contains(&pt))
+            .map(|(pos, _)| *pos)
     }
 
     /// Whether `pt` directly lands inside any rendered textblock's bounding box.
@@ -858,10 +876,14 @@ impl Element for TextBlockElement {
         let writer = self.writer.read(cx);
         let p = writer.palette;
         let sel = writer.prose.selection();
+        let is_cell_selection = sel
+            .as_custom::<crate::rich_editor::tables::CellSelection>()
+            .is_some();
         let (sel_from, sel_to) = (sel.from(), sel.to());
         let sel_head = sel.head();
         let focus = writer.focus_handle_clone();
         let caret_visible = sel.empty()
+            && !is_cell_selection
             && writer.caret_placed
             && writer.selected_image.is_none()
             && writer.blink_on
@@ -933,7 +955,11 @@ impl Element for TextBlockElement {
         }
 
         // 2. Paint selection highlights intersecting this textblock (shared selection geometry)
-        if sel_from < sel_to && sel_to > self.content_start && sel_from < self.content_end {
+        if !is_cell_selection
+            && sel_from < sel_to
+            && sel_to > self.content_start
+            && sel_from < self.content_end
+        {
             let b_from = sel_from.max(self.content_start) - self.content_start;
             let b_to = sel_to.min(self.content_end) - self.content_start;
             for seg in segs.iter() {
@@ -1094,6 +1120,68 @@ impl Element for BlockBoundsProbe {
         self.layout
             .borrow_mut()
             .push_top_block(self.index, self.block_index, bounds);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+}
+
+/// Zero-paint overlay element that records a table's exact visual bounding box
+/// during `prepaint` so clicks in the empty page margin beside a table never
+/// falsely activate the table or its floating toolbar.
+struct TableBoundsHook {
+    table_pos: usize,
+    layout: Rc<RefCell<ProseLayout>>,
+}
+
+impl Element for TableBoundsHook {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let style = Style {
+            position: Position::Absolute,
+            inset: Edges::all(px(0.).into()),
+            ..Default::default()
+        };
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+        self.layout
+            .borrow_mut()
+            .push_table_bounds(self.table_pos, bounds);
     }
 
     fn paint(
@@ -3949,9 +4037,17 @@ fn render_block_node(
             } else {
                 Vec::new()
             };
-            let is_active = !writer.read_only && bctx.active_table_pos == Some(node_pos);
+            let is_active =
+                !writer.read_only && writer.caret_placed && bctx.active_table_pos == Some(node_pos);
+            let selected_cells: Vec<usize> = writer
+                .prose
+                .selection()
+                .as_custom::<crate::rich_editor::tables::CellSelection>()
+                .map(|cs| cs.cell_positions())
+                .unwrap_or_default();
             let mut table_box = div()
                 .id(("pm-table", my_table_id))
+                .relative()
                 .w_full()
                 .bg(rgb(p.paper))
                 .border_1()
@@ -3969,7 +4065,11 @@ fn render_block_node(
                 .rounded(px(9.))
                 .overflow_hidden()
                 .flex()
-                .flex_col();
+                .flex_col()
+                .child(TableBoundsHook {
+                    table_pos: node_pos,
+                    layout: writer.prose_layout.clone(),
+                });
 
             let mut rpos = node_pos + 1;
             for r_idx in 0..node.child_count() {
@@ -4017,6 +4117,7 @@ fn render_block_node(
                         ));
                         ipos += ssz;
                     }
+                    let cell_selected = selected_cells.contains(&cpos);
                     row_div = row_div.child(
                         div()
                             .w(relative(share))
@@ -4024,7 +4125,7 @@ fn render_block_node(
                             .min_w_0()
                             .px(px(11.))
                             .py(px(6.))
-                            .when(is_header, |d| {
+                            .when(is_header && !cell_selected, |d| {
                                 d.bg(Hsla {
                                     a: 0.72,
                                     ..rgb(p.rail).into()
@@ -4033,6 +4134,13 @@ fn render_block_node(
                                 .when(r_idx == 0 && c_idx + 1 == col_count, |d| {
                                     d.rounded_tr(px(8.))
                                 })
+                            })
+                            .when(cell_selected, |d| {
+                                d.bg(p.selection_bg())
+                                    .when(r_idx == 0 && c_idx == 0, |d| d.rounded_tl(px(8.)))
+                                    .when(r_idx == 0 && c_idx + 1 == col_count, |d| {
+                                        d.rounded_tr(px(8.))
+                                    })
                             })
                             .when(c_idx > 0, |d| d.border_l_1().border_color(rgb(p.edge)))
                             .child(cell_content),
@@ -8341,5 +8449,23 @@ mod tests {
             shares[2] >= 0.10,
             "short column must retain a readable minimum share: {shares:?}"
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn prose_layout_table_at_distinguishes_table_interior_from_side_margins() {
+        let mut layout = ProseLayout::default();
+        layout.push_table_bounds(
+            12,
+            Bounds::new(point(px(200.), px(100.)), size(px(600.), px(140.))),
+        );
+        // Clicks in the blank left/right margin on the same horizontal row must NOT hit the table.
+        assert_eq!(layout.table_at(point(px(80.), px(160.))), None);
+        assert_eq!(layout.table_at(point(px(860.), px(160.))), None);
+        // Clicks above/below the table box must NOT hit the table.
+        assert_eq!(layout.table_at(point(px(400.), px(90.))), None);
+        assert_eq!(layout.table_at(point(px(400.), px(250.))), None);
+        // Click inside the table box hits the table.
+        assert_eq!(layout.table_at(point(px(210.), px(160.))), Some(12));
+        assert_eq!(layout.table_at(point(px(790.), px(230.))), Some(12));
     }
 }

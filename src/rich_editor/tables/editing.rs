@@ -37,6 +37,10 @@ pub struct TableEditingOptions {
     /// Whether a whole table can be node-selected; when false, a selected
     /// table becomes a selection of all its cells.
     pub allow_table_node_selection: bool,
+    /// Whether text selections spanning multiple cells of a table remain
+    /// character-level [`TextSelection`]s instead of being normalized into a
+    /// block [`CellSelection`].
+    pub allow_cross_cell_text_selection: bool,
 }
 
 /// The key of [`table_editing`].
@@ -373,6 +377,11 @@ impl PluginSpec for TableEditing {
         _old: &EditorState,
         new: &EditorState,
     ) -> Option<Transaction> {
+        if self.options.allow_cross_cell_text_selection
+            && matches!(new.selection().kind(), SelectionKind::Text(_))
+        {
+            return None;
+        }
         let selection = normalize_selection(
             new.doc(),
             new.selection(),

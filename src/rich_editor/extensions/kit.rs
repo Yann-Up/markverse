@@ -1144,6 +1144,7 @@ pub fn table() -> Extension {
             "cellMinWidth": 25,
             "lastColumnResizable": true,
             "allowTableNodeSelection": false,
+            "allowCrossCellTextSelection": false,
             "fullWidth": false,
         }))
         .add_keyboard_shortcuts(|_| table_keys())
@@ -1151,6 +1152,8 @@ pub fn table() -> Extension {
             let mut options = TableEditingOptions::default();
             options.allow_table_node_selection =
                 opt_bool(cx.options, "allowTableNodeSelection", false);
+            options.allow_cross_cell_text_selection =
+                opt_bool(cx.options, "allowCrossCellTextSelection", false);
             vec![fix_tables_plugin(), table_editing(options)]
         })
 }

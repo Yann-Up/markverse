@@ -157,7 +157,9 @@ impl ProseEngine {
         let extensions = vec![
             kit::core_keymap(),
             kit::starter_kit().configure(json!({ "typography": false })),
-            kit::table_kit(),
+            kit::table_kit().configure(json!({
+                "table": { "allowCrossCellTextSelection": true }
+            })),
         ];
         let manager = Arc::new(
             ExtensionManager::new(extensions).expect("MarkVerse ProseMirror schema is valid"),
@@ -546,6 +548,10 @@ impl ProseEngine {
             }
         }
 
+        if self.is_cross_cell_text_selection() {
+            return self.delete_cross_cell_text_selection(Some(text));
+        }
+
         let mut tr = self.state.tr();
         tr.set_origin(TransactionOrigin::Input);
         tr.insert_text(text, None, None);
@@ -847,6 +853,8 @@ impl ProseEngine {
     }
 
     /// Set a text selection between two ProseMirror document positions.
+    /// Keeps character-level [`TextSelection`] even across table cells so
+    /// dragging across cells highlights exact text rather than whole cell blocks.
     pub fn set_text_selection(&mut self, anchor: usize, head: usize) -> bool {
         let max = self.state.doc().content().size();
         let a = anchor.min(max);
@@ -855,6 +863,130 @@ impl ProseEngine {
         let mut tr = self.state.tr();
         tr.set_selection(sel);
         self.apply(tr)
+    }
+
+    /// Whether the current selection is a non-empty [`TextSelection`] spanning
+    /// across two different cells of the same table.
+    fn is_cross_cell_text_selection(&self) -> bool {
+        let sel = self.state.selection();
+        if sel.empty() || sel.as_text().is_none() {
+            return false;
+        }
+        let doc = self.state.doc();
+        let (Ok(from), Ok(to)) = (doc.resolve(sel.from()), doc.resolve(sel.to())) else {
+            return false;
+        };
+        let (Some(a), Some(b)) = (cell_around(&from), cell_around(&to)) else {
+            return false;
+        };
+        a.pos != b.pos && self.table_pos_at(sel.from()) == self.table_pos_at(sel.to())
+    }
+
+    /// Exact selected text for a cross-cell [`TextSelection`] within one table:
+    /// cells in the same row are separated by `\t`, rows by `\n`.
+    fn cross_cell_selected_text(&self) -> Option<String> {
+        if !self.is_cross_cell_text_selection() {
+            return None;
+        }
+        let sel = self.state.selection();
+        let (from, to) = (sel.from(), sel.to());
+        let doc = self.state.doc();
+        let table_pos = self.table_pos_at(from)?;
+        let table = doc.node_at(table_pos)?;
+        let mut rows_out = Vec::new();
+        let mut rpos = table_pos + 1;
+        for r_idx in 0..table.child_count() {
+            let row = table.child(r_idx);
+            let r_sz = row.node_size();
+            let mut cols_out = Vec::new();
+            let mut cpos = rpos + 1;
+            for c_idx in 0..row.child_count() {
+                let cell = row.child(c_idx);
+                let c_sz = cell.node_size();
+                let c_start = cpos + 1;
+                let c_end = cpos + c_sz - 1;
+                let lo = from.max(c_start);
+                let hi = to.min(c_end);
+                if lo <= hi && from < c_end && to > c_start {
+                    cols_out.push(doc.text_between(lo, hi, Some("\n"), None));
+                }
+                cpos += c_sz;
+            }
+            if !cols_out.is_empty() {
+                rows_out.push(cols_out.join("\t"));
+            }
+            rpos += r_sz;
+        }
+        Some(rows_out.join("\n"))
+    }
+
+    /// Safely delete (and optionally replace) a cross-cell [`TextSelection`]
+    /// inside a table without removing cell/row boundaries.
+    fn delete_cross_cell_text_selection(&mut self, insert: Option<&str>) -> bool {
+        let sel = self.state.selection();
+        let (from, to) = (sel.from(), sel.to());
+        let doc = self.state.doc();
+        let Some(table_pos) = self.table_pos_at(from) else {
+            return false;
+        };
+        let Some(table) = doc.node_at(table_pos) else {
+            return false;
+        };
+        // Collect overlapping character ranges inside each cell textblock.
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut rpos = table_pos + 1;
+        for r_idx in 0..table.child_count() {
+            let row = table.child(r_idx);
+            let r_sz = row.node_size();
+            let mut cpos = rpos + 1;
+            for c_idx in 0..row.child_count() {
+                let cell = row.child(c_idx);
+                let c_sz = cell.node_size();
+                let mut ipos = cpos + 1;
+                for k in 0..cell.child_count() {
+                    let sub = cell.child(k);
+                    let s_sz = sub.node_size();
+                    if sub.is_textblock() {
+                        let s_start = ipos + 1;
+                        let s_end = ipos + s_sz - 1;
+                        let lo = from.max(s_start);
+                        let hi = to.min(s_end);
+                        if lo < hi {
+                            ranges.push((lo, hi));
+                        }
+                    }
+                    ipos += s_sz;
+                }
+                cpos += c_sz;
+            }
+            rpos += r_sz;
+        }
+        let mut tr = self.state.tr();
+        tr.set_origin(TransactionOrigin::Input);
+        for (lo, hi) in ranges.into_iter().rev() {
+            let _ = tr.delete(lo, hi);
+        }
+        let caret = from.min(tr.doc().content().size());
+        if let Some(text) = insert
+            && !text.is_empty()
+        {
+            let _ = tr.insert_text(text, Some(caret), Some(caret));
+        } else {
+            let collapsed = TextSelection::create(tr.doc(), caret, None);
+            tr.set_selection(collapsed);
+        }
+        self.apply(tr)
+    }
+
+    /// Document position of the true selection anchor. For a [`CellSelection`],
+    /// returns a position inside the anchor cell rather than the head cell's
+    /// start (since `CellSelection::anchor()` points into the head cell).
+    pub fn selection_anchor_pos(&self) -> usize {
+        let sel = self.state.selection();
+        if let Some(cells) = sel.as_custom::<CellSelection>() {
+            return cells.anchor_cell().pos + 1;
+        }
+        sel.anchor()
     }
 
     pub fn select_all(&mut self) -> bool {
@@ -895,6 +1027,29 @@ impl ProseEngine {
     /// Plain text inside the current selection (for link label / search).
     pub fn selected_text(&self) -> String {
         let sel = self.state.selection();
+        if let Some(cells) = sel.as_custom::<CellSelection>() {
+            let table = cells.table();
+            let (map, _, rect) = cells.rect();
+            let mut seen = std::collections::HashSet::new();
+            let mut rows = Vec::new();
+            for row in rect.top..rect.bottom {
+                let mut cols = Vec::new();
+                for col in rect.left..rect.right {
+                    let pos = map.map[row * map.width + col];
+                    if !seen.insert(pos) {
+                        continue;
+                    }
+                    if let Some(cell) = table.node_at(pos) {
+                        cols.push(cell.text_content());
+                    }
+                }
+                rows.push(cols.join("\t"));
+            }
+            return rows.join("\n");
+        }
+        if let Some(cross) = self.cross_cell_selected_text() {
+            return cross;
+        }
         if sel.empty() {
             return String::new();
         }
@@ -918,6 +1073,9 @@ impl ProseEngine {
         } else {
             text.to_owned()
         };
+        if self.is_cross_cell_text_selection() {
+            return self.delete_cross_cell_text_selection(Some(&normalized));
+        }
         let mut tr = self.state.tr();
         tr.set_origin(TransactionOrigin::Paste);
         tr.insert_text(&normalized, None, None);
@@ -928,6 +1086,40 @@ impl ProseEngine {
     /// bold/italic/code/links, tables, lists and code blocks survive copy-paste!).
     pub fn selected_markdown(&self) -> String {
         let sel = self.state.selection();
+        if let Some(cells) = sel.as_custom::<CellSelection>() {
+            let (_, _, rect) = cells.rect();
+            if rect.top == 0 {
+                let slice = cells.cells_content();
+                let schema = self.state.schema();
+                let first_name = slice
+                    .content
+                    .first_child()
+                    .map(|c| c.ty().name())
+                    .unwrap_or("");
+                let fragment = if first_name == "tableRow" {
+                    schema
+                        .node_type("table")
+                        .and_then(|ty| ty.create_checked(None, slice.content.clone(), vec![]).ok())
+                        .map(Fragment::from)
+                } else {
+                    Some(slice.content.clone())
+                };
+                if let Some(fragment) = fragment
+                    && let Ok(temp_doc) =
+                        schema
+                            .top_node_type()
+                            .create_checked(None, fragment, vec![])
+                    && let Ok(md) = self.markdown.serialize(&temp_doc)
+                    && !md.trim_start().starts_with("<table")
+                {
+                    return md;
+                }
+            }
+            return self.selected_text();
+        }
+        if let Some(cross) = self.cross_cell_selected_text() {
+            return cross;
+        }
         if sel.empty() {
             return String::new();
         }
@@ -1053,8 +1245,24 @@ impl ProseEngine {
         let sel = self.state.selection();
         let doc = self.state.doc();
         let doc_size = doc.content().size();
-        let fragment = if sel.empty() || (sel.from() <= 1 && sel.to() >= doc_size.saturating_sub(1))
-        {
+        let fragment = if let Some(cells) = sel.as_custom::<CellSelection>() {
+            let slice = cells.cells_content();
+            let first_name = slice
+                .content
+                .first_child()
+                .map(|c| c.ty().name())
+                .unwrap_or("");
+            if first_name == "tableRow" {
+                self.state
+                    .schema()
+                    .node_type("table")
+                    .and_then(|ty| ty.create_checked(None, slice.content.clone(), vec![]).ok())
+                    .map(Fragment::from)
+                    .unwrap_or(slice.content)
+            } else {
+                slice.content
+            }
+        } else if sel.empty() || (sel.from() <= 1 && sel.to() >= doc_size.saturating_sub(1)) {
             doc.content().clone()
         } else {
             match doc.slice(sel.from(), sel.to(), false) {
@@ -1104,6 +1312,24 @@ impl ProseEngine {
     /// Delete the current selection (for cut).
     pub fn delete_selection(&mut self) -> bool {
         self.cancel_preedit();
+        if self.is_cross_cell_text_selection() {
+            return self.delete_cross_cell_text_selection(None);
+        }
+        if self
+            .state
+            .selection()
+            .as_custom::<CellSelection>()
+            .is_some()
+        {
+            let cmd = crate::rich_editor::tables::delete_cell_selection();
+            let mut produced: Option<Transaction> = None;
+            if cmd(&self.state, Some(&mut |tr| produced = Some(tr)))
+                && let Some(tr) = produced
+            {
+                return self.apply(tr);
+            }
+            return false;
+        }
         if self.state.selection().empty() {
             return false;
         }
@@ -1201,6 +1427,9 @@ impl ProseEngine {
                 }
             }
         }
+        if self.is_cross_cell_text_selection() {
+            return self.delete_cross_cell_text_selection(None);
+        }
         if self.state.selection().empty() && self.try_delete_adjacent_image(false) {
             return true;
         }
@@ -1249,6 +1478,9 @@ impl ProseEngine {
         if !self.last_op_was_delete {
             self.close_history();
             self.last_op_was_delete = true;
+        }
+        if self.is_cross_cell_text_selection() {
+            return self.delete_cross_cell_text_selection(None);
         }
         if self.state.selection().empty() && self.try_delete_adjacent_image(true) {
             return true;
@@ -3634,15 +3866,35 @@ impl ProseEngine {
         sel.from() < end && sel.to() > node_pos
     }
 
-    /// Whether the caret is inside a raw passthrough block (`html`, `frontmatter`, `math`, etc.).
+    /// Whether the caret is inside a collapsible raw/preview block (`html`, `frontmatter`,
+    /// `math` code block, `mermaid` diagram block, or a standalone `$...$` math paragraph)
+    /// that collapses back to its rendered preview when clicking outside.
     pub fn in_raw_block(&self) -> bool {
         self.state
             .doc()
             .resolve(self.state.selection().head())
             .is_ok_and(|rpos| {
                 let p = rpos.parent();
-                p.ty().name() == "codeBlock"
-                    && p.attrs().get("raw").and_then(Value::as_str).is_some()
+                if p.ty().name() == "codeBlock" {
+                    if p.attrs().get("raw").and_then(Value::as_str).is_some() {
+                        return true;
+                    }
+                    if p.attrs()
+                        .get("language")
+                        .and_then(Value::as_str)
+                        .is_some_and(|l| l.eq_ignore_ascii_case("mermaid"))
+                    {
+                        return true;
+                    }
+                }
+                if p.ty().name() == "paragraph" {
+                    let text = p.text_content();
+                    let trimmed = text.trim();
+                    if trimmed.len() >= 3 && trimmed.starts_with('$') && trimmed.ends_with('$') {
+                        return true;
+                    }
+                }
+                false
             })
     }
 
@@ -3663,19 +3915,21 @@ impl ProseEngine {
             .is_some()
     }
 
-    /// Document position of the enclosing `table` node, if the caret is inside one.
-    pub fn active_table_pos(&self) -> Option<usize> {
-        let rpos = self
-            .state
-            .doc()
-            .resolve(self.state.selection().head())
-            .ok()?;
+    /// Document position of the enclosing `table` node, if `pos` is inside one.
+    pub fn table_pos_at(&self, pos: usize) -> Option<usize> {
+        let size = self.state.doc().content().size();
+        let rpos = self.state.doc().resolve(pos.min(size)).ok()?;
         for d in (1..=rpos.depth).rev() {
             if table_role(rpos.node(d).ty()) == Some(TableRole::Table) {
                 return Some(rpos.before(d));
             }
         }
         None
+    }
+
+    /// Document position of the enclosing `table` node, if the caret is inside one.
+    pub fn active_table_pos(&self) -> Option<usize> {
+        self.table_pos_at(self.state.selection().head())
     }
 
     /// Top-level child index containing the current caret (used for Paragraph Focus Mode).
@@ -4761,5 +5015,78 @@ mod tests {
         assert!(cmd_eng.insert_image("./a.png", "a"));
         assert!(cmd_eng.to_markdown().contains("![a](./a.png)"));
         assert!(!cmd_eng.to_markdown().contains("xyz"));
+    }
+
+    #[test]
+    fn table_cross_cell_drag_keeps_multi_cell_selection_and_copies_all_cells() {
+        let mut eng = ProseEngine::from_markdown(
+            "Before\n\n| A | B |\n| --- | --- |\n| C | D |\n| E | F |\n\nAfter\n",
+        );
+        // Find exact text positions for cells A, C, D, E, F and outside paragraphs.
+        let doc = eng.doc().clone();
+        let mut positions = std::collections::HashMap::new();
+        let mut walk = |node: &Node, offset: usize| {
+            if node.is_text()
+                && let Some(t) = node.text()
+            {
+                positions.insert(t.to_owned(), offset);
+            }
+        };
+        fn visit(node: &Node, base: usize, f: &mut impl FnMut(&Node, usize)) {
+            let mut pos = base;
+            for i in 0..node.child_count() {
+                let child = node.child(i);
+                f(child, pos);
+                if !child.is_leaf() {
+                    visit(child, pos + 1, f);
+                }
+                pos += child.node_size();
+            }
+        }
+        visit(&doc, 0, &mut walk);
+
+        let pos_before = positions["Before"];
+        let pos_a = positions["A"];
+        let pos_c = positions["C"];
+        let pos_d = positions["D"];
+        let pos_e = positions["E"];
+        let pos_f = positions["F"];
+
+        // `table_pos_at` returns None outside the table and Some(table_pos) inside.
+        assert_eq!(eng.table_pos_at(pos_before), None);
+        let table_pos = eng.table_pos_at(pos_a).expect("A must be inside table");
+        assert_eq!(eng.table_pos_at(pos_f), Some(table_pos));
+
+        // Dragging from middle of cell A ("A") into cell C ("C") keeps character-level
+        // TextSelection (NOT whole-cell block selection), preserving A through C.
+        assert!(eng.set_text_selection(pos_a, pos_c + 1));
+        assert!(
+            eng.selection().as_custom::<CellSelection>().is_none(),
+            "cross-cell drag must remain character-level TextSelection, not block CellSelection"
+        );
+        assert_eq!(eng.selection().from(), pos_a);
+        assert_eq!(eng.selection().to(), pos_c + 1);
+        assert_eq!(eng.selected_text(), "A\tB\nC");
+        assert_eq!(eng.selected_markdown(), "A\tB\nC");
+
+        // Subsequent drag move using `selection_anchor_pos()` extends down to E without dropping A!
+        let anchor = eng.selection_anchor_pos();
+        assert_eq!(anchor, pos_a);
+        assert!(eng.set_text_selection(anchor, pos_e + 1));
+        assert!(eng.selection().as_custom::<CellSelection>().is_none());
+        assert_eq!(eng.selected_text(), "A\tB\nC\tD\nE");
+
+        // Deleting a cross-cell text selection clears only the selected text and keeps the table intact.
+        assert!(eng.set_text_selection(pos_c, pos_d + 1));
+        assert_eq!(eng.selected_text(), "C\tD");
+        assert!(eng.delete_selection());
+        assert!(eng.to_markdown().contains("| A | B |"));
+        assert!(eng.to_markdown().contains("| E | F |"));
+
+        // Dragging back into a single cell selects just that cell's characters.
+        let _ = pos_d;
+        assert!(eng.set_text_selection(pos_a, pos_a + 1));
+        assert!(eng.selection().as_custom::<CellSelection>().is_none());
+        assert_eq!(eng.selected_text(), "A");
     }
 }
