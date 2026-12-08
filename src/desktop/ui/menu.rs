@@ -312,6 +312,9 @@ impl RenderOnce for UiMenuRow {
             rgb(p.muted).into()
         };
         let compact_kbd = matches!(self.density, MenuRowDensity::Compact);
+        let hover = self.on_hover;
+        let hover_id =
+            ElementId::NamedChild(std::sync::Arc::new(self.id.clone()), "__row_hover".into());
 
         let mut btn = Button::new(self.id)
             .ghost()
@@ -345,6 +348,7 @@ impl RenderOnce for UiMenuRow {
 
         btn = btn.child(
             div()
+                .id(hover_id)
                 .group("ui-menu-row")
                 .w_full()
                 .h_full()
@@ -381,16 +385,15 @@ impl RenderOnce for UiMenuRow {
                 .when_some(self.shortcut, |d, key| {
                     let kbd = UiKbd::new(key, p).active(active_vis);
                     d.child(if compact_kbd { kbd.compact() } else { kbd })
+                })
+                .when_some(hover, |d, handler| {
+                    d.on_hover(move |hovered, w, c| handler(hovered, w, c))
                 }),
         );
 
         if let Some(handler) = self.on_click {
             btn = btn.on_click(move |ev, w, c| handler(ev, w, c));
         }
-        if let Some(handler) = self.on_hover {
-            btn = btn.on_hover(move |hovered, w, c| handler(hovered, w, c));
-        }
-
         btn
     }
 }

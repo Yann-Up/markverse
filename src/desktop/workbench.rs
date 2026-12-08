@@ -4472,7 +4472,10 @@ accent = "#88c0d0"
                     self.set_mode(next, false, w, c);
                 }
             }
-            CommandAction::OpenAppearance => self.show_panel(Panel::Appearance, w, c),
+            CommandAction::OpenAppearance => {
+                self.settings_tab = 1;
+                self.show_panel(Panel::Appearance, w, c);
+            }
             CommandAction::SetPalette(idx) => {
                 self.set_palette(idx, w, c);
                 self.focus_writer(w, c);

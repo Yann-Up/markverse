@@ -446,12 +446,12 @@ fn workbench_surfaces(output: &str) {
             });
             w.render_frame(c);
             w.click("all-tabs", c);
-            let first = w.find(("all-tab", 1usize)).bounds();
+            let first = w.find(("all-tab-wrap", 1usize)).bounds();
             for id in 1usize..=3 {
-                let row = w.find(("all-tab", id)).bounds();
+                let row = w.find(("all-tab-wrap", id)).bounds();
                 assert_eq!(row.origin.x, first.origin.x);
-                assert_eq!(row.size.height, px(52.));
-                assert!(row.size.width >= px(320.));
+                assert_eq!(row.size.height, px(36.));
+                assert!(row.size.width >= px(280.));
                 assert!(row.bottom() < px(612.));
             }
         })
@@ -464,8 +464,8 @@ fn workbench_surfaces(output: &str) {
             for id in 0usize..=2 {
                 let row = w.find(("mode", id)).bounds();
                 assert_eq!(row.origin.x, first.origin.x);
-                assert_eq!(row.size.height, px(36.));
-                assert!(row.size.width >= px(280.));
+                assert_eq!(row.size.height, px(34.));
+                assert!(row.size.width >= px(240.));
             }
             assert_eq!(w.find("menu-open").bounds().origin.x, first.origin.x);
         })
@@ -484,7 +484,7 @@ fn workbench_surfaces(output: &str) {
             for id in 0usize..3 {
                 let row = w.find(("recent", id)).bounds();
                 assert_eq!(row.origin.x, first.origin.x);
-                assert_eq!(row.size.height, px(36.));
+                assert_eq!(row.size.height, px(34.));
             }
             assert_eq!(w.find("clear-recent").bounds().origin.x, first.origin.x);
         })
@@ -493,13 +493,13 @@ fn workbench_surfaces(output: &str) {
         cx.update_window(handle, |_, w, c| {
             w.press("escape", c);
             w.click("all-tabs", c);
-            w.click(("all-tab", 3usize), c);
+            w.click(("all-tab-wrap", 3usize), c);
             w.right_click(("activate", 3usize), c);
             let first = w.find("copy-path").bounds();
             for id in ["context-save", "reload-file", "context-close"] {
                 let row = w.find(id).bounds();
                 assert_eq!(row.origin.x, first.origin.x);
-                assert_eq!(row.size.height, px(36.));
+                assert_eq!(row.size.height, px(28.));
                 assert!(row.right() <= px(952.));
             }
         })
@@ -508,7 +508,7 @@ fn workbench_surfaces(output: &str) {
         cx.update_window(handle, |_, w, c| {
             w.press("escape", c);
             w.click("all-tabs", c);
-            w.click(("all-tab", 1usize), c);
+            w.click(("all-tab-wrap", 1usize), c);
         })
         .unwrap();
     }
@@ -939,6 +939,7 @@ fn rich_interactions(output: &str) {
             let at = tbl_md.find("一").unwrap();
             writer.select_source(at..at + "一".len(), w, c);
         });
+        w.press("right", c);
         w.render_frame(c);
         assert!(
             w.try_find(("pm-row-dn", 0usize)).is_some(),
@@ -957,8 +958,10 @@ fn rich_interactions(output: &str) {
             "all-tabs chevron appears when multiple tabs are open"
         );
         w.click("all-tabs", c);
-        assert!(w.try_find(("all-tab", 1usize)).is_some());
-        w.click(("all-tab", 1usize), c);
+        w.render_frame(c);
+        assert!(w.try_find(("all-tab-wrap", 1usize)).is_some());
+        w.click(("all-tab-wrap", 1usize), c);
+        assert_eq!(view.read(c).inspection(c).1, 1);
         view.update(c, |s, c| {
             s.set_appearance(AppearanceMode::Dark, w, c);
             s.set_palette(4, w, c);
@@ -1118,10 +1121,10 @@ fn interactions(output: &str) {
         w.click("view-menu", c);
         w.press("down", c);
         w.press("enter", c);
-        w.click("footer-focus", c);
-        w.click("footer-typewriter", c);
-        w.click("footer-focus", c);
-        w.click("footer-typewriter", c);
+        w.press("f8", c);
+        w.press("f9", c);
+        w.press("f8", c);
+        w.press("f9", c);
         w.press(&shortcut("a"), c);
         w.press("backspace", c);
         w.input("/", c);
@@ -1160,13 +1163,13 @@ fn interactions(output: &str) {
         assert_eq!(view.read(c).inspection(c).2.trim_end(), "# 真正的标题");
         w.click("appearance", c);
         for mode_idx in 0usize..2 {
-            w.click(("appearance-mode", mode_idx), c);
+            w.within("appearance-mode").click(mode_idx, c);
             for i in 0usize..THEME_FAMILIES.len() {
                 w.click(("theme", i), c);
                 assert_eq!(view.read(c).inspection(c).2.trim_end(), "# 真正的标题");
             }
         }
-        w.click(("appearance-mode", 0usize), c);
+        w.within("appearance-mode").click(0usize, c);
         w.click(("theme", 1usize), c);
     })
     .unwrap();

@@ -7,6 +7,7 @@ use super::workbench::Panel;
 use super::*;
 use assets::icon;
 use gpui_kit::{
+    TestSupportExt,
     component::{
         Sizable,
         button::{Button, ButtonVariants},
@@ -975,6 +976,7 @@ impl Workbench {
                     tab_rows = tab_rows.child(
                         div()
                             .id(("all-tab-wrap", tab.id))
+                            .test_support()
                             .w_full()
                             .h(px(36.))
                             .px(px(8.))
