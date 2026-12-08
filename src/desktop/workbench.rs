@@ -799,12 +799,24 @@ impl Workbench {
             exit_after_checkpoint: false,
             save_and_exit: false,
             discard_on_exit: false,
-            _checkpoint: cx.spawn(async move |this, c| {
+            _checkpoint: cx.spawn_in(window, async move |this, c| {
                 loop {
                     c.background_executor()
                         .timer(std::time::Duration::from_millis(250))
                         .await;
-                    if this.update(c, |s, c| s.checkpoint_due(c)).is_err() {
+                    if this
+                        .update_in(c, |s, w, c| {
+                            s.checkpoint_due(c);
+                            if s.prefs.autosave
+                                && !s.ephemeral
+                                && s.session_last_change.elapsed()
+                                    >= std::time::Duration::from_millis(1200)
+                            {
+                                s.autosave_dirty_tabs(w, c);
+                            }
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -825,6 +837,12 @@ impl Workbench {
             weak.update(c, |s, c| s.request_window_close(w, c))
                 .unwrap_or(true)
         });
+        let blur_sub = cx.observe_window_activation(window, |s, w, c| {
+            if !w.is_window_active() && s.prefs.autosave_on_blur && !s.ephemeral {
+                s.autosave_dirty_tabs(w, c);
+            }
+        });
+        s._subscriptions.push(blur_sub);
         s.focus_writer(window, cx);
         s.restoring = false;
         s.sync_media_inputs_from_prefs(window, cx);
@@ -1210,6 +1228,15 @@ impl Workbench {
         }
     }
     pub(super) fn request_window_close(&mut self, w: &mut Window, c: &mut Context<Self>) -> bool {
+        if self.prefs.close_behavior == preferences::CloseBehavior::Minimize
+            && !self.ephemeral
+            && !self.exit_after_checkpoint
+            && !self.save_and_exit
+            && !self.discard_on_exit
+        {
+            w.minimize_window();
+            return false;
+        }
         if self.tabs.iter().any(|t| t.saving) {
             self.notice = Some(
                 crate::i18n::t(self.prefs.language)
@@ -1410,19 +1437,28 @@ impl Workbench {
                         c.notify();
                         return;
                     }
-                    // Replace a single pristine blank untitled tab so opening a file enters
-                    // borderless single-document Preview Mode cleanly without leaving a ghost tab.
+                    // Replace a single pristine blank untitled tab, OR in single-document
+                    // mode (`!multi_tab`) replace the active tab if it has no unsaved edits.
                     let replace_blank = s.tabs.len() == 1
                         && s.tabs[0].path.is_none()
                         && !s.tabs[0].dirty(c)
                         && s.tabs[0].writer.read(c).editor.document.source().is_empty();
+                    let replace_single = !s.prefs.multi_tab
+                        && !s.tabs.is_empty()
+                        && s.tabs.get(s.active).is_some_and(|t| !t.dirty(c));
                     s.remember(&file.path, c);
                     s.cancel_input(w, c);
                     if replace_blank {
                         s.tabs.clear();
+                    } else if replace_single {
+                        s.tabs.remove(s.active);
                     }
                     s.add_tab(name, source, Some(file), w, c);
-                    if preview && let Some(writer) = s.active_writer() {
+                    // Re-read `s.prefs.open_in_preview` after async disk read so
+                    // startup CLI opens honor persisted preferences reliably.
+                    if (preview || s.prefs.open_in_preview)
+                        && let Some(writer) = s.active_writer()
+                    {
                         writer.update(c, |writer, c| writer.mode(false, true, w, c));
                     }
                 }
@@ -2071,6 +2107,20 @@ impl Workbench {
         self.sync_media_inputs_from_prefs(w, c);
         self.sync_ai_inputs_from_prefs(w, c);
         self.sync_writers_preferences(c);
+        // Retroactively apply `open_in_preview` to clean file-backed tabs opened
+        // during startup before async preferences finished loading.
+        if self.prefs.open_in_preview {
+            for tab in &self.tabs {
+                if tab.path.is_some() && !tab.dirty(c) {
+                    let writer = tab.writer.clone();
+                    writer.update(c, |writer, c| {
+                        if !writer.read_only && !writer.editor.source_mode() {
+                            writer.mode(false, true, w, c);
+                        }
+                    });
+                }
+            }
+        }
     }
     fn apply_active_palette(&mut self, w: &mut Window, c: &mut Context<Self>) {
         let p = self.p();
@@ -2564,6 +2614,107 @@ impl Workbench {
         self.prefs.autosave = on;
         c.notify();
         self.persist_preferences(c);
+    }
+
+    pub(super) fn set_autosave_on_blur(&mut self, on: bool, c: &mut Context<Self>) {
+        self.prefs.autosave_on_blur = on;
+        c.notify();
+        self.persist_preferences(c);
+    }
+
+    pub(super) fn set_startup_behavior(
+        &mut self,
+        behavior: preferences::StartupBehavior,
+        c: &mut Context<Self>,
+    ) {
+        self.prefs.startup_behavior = behavior;
+        c.notify();
+        self.persist_preferences(c);
+    }
+
+    pub(super) fn set_close_behavior(
+        &mut self,
+        behavior: preferences::CloseBehavior,
+        c: &mut Context<Self>,
+    ) {
+        self.prefs.close_behavior = behavior;
+        c.notify();
+        self.persist_preferences(c);
+    }
+
+    pub(super) fn set_external_change_policy(
+        &mut self,
+        policy: preferences::ExternalChangePolicy,
+        c: &mut Context<Self>,
+    ) {
+        self.prefs.external_change_policy = policy;
+        c.notify();
+        self.persist_preferences(c);
+    }
+
+    pub(super) fn set_multi_tab(&mut self, on: bool, c: &mut Context<Self>) {
+        self.prefs.multi_tab = on;
+        if !on && self.tabs.len() > 1 {
+            // Keep the active tab plus any unsaved dirty tabs so nothing is ever lost.
+            let active_id = self.tabs.get(self.active).map(|t| t.id);
+            let mut kept = Vec::with_capacity(self.tabs.len());
+            let mut new_active = 0usize;
+            for tab in self.tabs.drain(..) {
+                let is_active = Some(tab.id) == active_id;
+                if is_active || tab.dirty(c) {
+                    if is_active {
+                        new_active = kept.len();
+                    }
+                    kept.push(tab);
+                }
+            }
+            self.tabs = kept;
+            self.active = new_active.min(self.tabs.len().saturating_sub(1));
+            self.session_changed();
+        }
+        c.notify();
+        self.persist_preferences(c);
+    }
+
+    pub(super) fn set_update_auto_check(&mut self, on: bool, c: &mut Context<Self>) {
+        self.prefs.update_auto_check = on;
+        c.notify();
+        self.persist_preferences(c);
+    }
+
+    pub(super) fn open_config_directory(&mut self, c: &mut Context<Self>) {
+        if self.ephemeral {
+            self.notice = Some(
+                crate::i18n::t(self.prefs.language)
+                    .notice_preview_no_themes_dir
+                    .into(),
+            );
+            c.notify();
+            return;
+        }
+        let Some(dir) = preferences::path().and_then(|p| p.parent().map(PathBuf::from)) else {
+            self.notice = Some(
+                crate::i18n::t(self.prefs.language)
+                    .notice_no_config_dir
+                    .into(),
+            );
+            c.notify();
+            return;
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        self.reveal_in_file_manager(&dir);
+    }
+
+    pub(super) fn autosave_dirty_tabs(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        let to_save: Vec<usize> = self
+            .tabs
+            .iter()
+            .filter(|t| t.file.is_some() && !t.saving && !t.conflict && !t.recovered && t.dirty(c))
+            .map(|t| t.id)
+            .collect();
+        for tab_id in to_save {
+            self.write_document(tab_id, None, None, w, c);
+        }
     }
     pub(super) fn toggle_paragraph_focus(&mut self, c: &mut Context<Self>) {
         self.paragraph_focus = !self.paragraph_focus;
@@ -3331,7 +3482,7 @@ accent = "#88c0d0"
                     .await;
                 // Auto-dismiss transient toasts (~2.5s for info/success, ~5s for errors)
                 // and run optional idle autosave for named, clean-conflict dirty tabs.
-                let _ = this.update_in(cx, |s, w, c| {
+                let _ = this.update_in(cx, |s, _w, c| {
                     match s.notice.as_deref() {
                         Some(msg) => {
                             let is_error = notice_looks_like_error(msg);
@@ -3357,25 +3508,7 @@ accent = "#88c0d0"
                             last_notice_seen = None;
                         }
                     }
-                    if s.prefs.autosave
-                        && s.session_last_change.elapsed() >= std::time::Duration::from_millis(1500)
-                    {
-                        let to_save: Vec<usize> = s
-                            .tabs
-                            .iter()
-                            .filter(|t| {
-                                t.file.is_some()
-                                    && !t.saving
-                                    && !t.conflict
-                                    && !t.recovered
-                                    && t.dirty(c)
-                            })
-                            .map(|t| t.id)
-                            .collect();
-                        for tab_id in to_save {
-                            s.write_document(tab_id, None, None, w, c);
-                        }
-                    }
+                    // Idle autosave runs in the 250ms `_checkpoint` loop for crisp ~1.2s responsiveness.
                 });
                 let targets: Vec<(usize, PathBuf, Arc<str>, u64, bool)> =
                     match this.read_with(cx, |s, c| {
@@ -3438,7 +3571,11 @@ accent = "#88c0d0"
                             continue;
                         }
                         let cur_rev = s.tabs[idx].writer.read(c).editor.document.revision();
-                        if !s.tabs[idx].dirty(c) && cur_rev == rev {
+                        if s.prefs.external_change_policy
+                            == preferences::ExternalChangePolicy::AutoReload
+                            && !s.tabs[idx].dirty(c)
+                            && cur_rev == rev
+                        {
                             let name = s.tabs[idx].name.clone();
                             s.tabs[idx].writer.update(c, |writer, c| {
                                 writer.cancel_composition(w, c);
@@ -4217,7 +4354,11 @@ impl Workbench {
     /// Never surfaces errors or interrupts writing when offline or rate-limited;
     /// only reveals the subtle titlebar Update pill when a newer release exists.
     pub(super) fn check_for_updates_silent(&mut self, cx: &mut Context<Self>) {
-        if self.ephemeral || self.update.checking || self.update.fetched_source.is_some() {
+        if self.ephemeral
+            || !self.prefs.update_auto_check
+            || self.update.checking
+            || self.update.fetched_source.is_some()
+        {
             return;
         }
         let source = self.prefs.update_source;

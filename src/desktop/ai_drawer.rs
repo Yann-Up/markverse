@@ -42,7 +42,7 @@ pub(super) enum ChatApplyMode {
 impl Workbench {
     pub(super) fn toggle_ai_drawer(&mut self, w: &mut Window, c: &mut Context<Self>) {
         if !self.prefs.ai.enabled {
-            self.settings_tab = 5;
+            self.settings_tab = 4;
             self.show_panel(Panel::Appearance, w, c);
             return;
         }
@@ -81,7 +81,7 @@ impl Workbench {
     }
 
     pub(super) fn open_ai_settings(&mut self, w: &mut Window, c: &mut Context<Self>) {
-        self.settings_tab = 5;
+        self.settings_tab = 4;
         self.show_panel(Panel::Appearance, w, c);
     }
 

@@ -108,6 +108,75 @@ pub enum LineEndingPref {
     Crlf,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum StartupBehavior {
+    #[default]
+    RestoreSession,
+    BlankPage,
+}
+
+impl StartupBehavior {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RestoreSession => "restore",
+            Self::BlankPage => "blank",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "restore" => Some(Self::RestoreSession),
+            "blank" => Some(Self::BlankPage),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CloseBehavior {
+    #[default]
+    Quit,
+    Minimize,
+}
+
+impl CloseBehavior {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Quit => "quit",
+            Self::Minimize => "minimize",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "quit" => Some(Self::Quit),
+            "minimize" => Some(Self::Minimize),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ExternalChangePolicy {
+    #[default]
+    Prompt,
+    AutoReload,
+}
+
+impl ExternalChangePolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Prompt => "prompt",
+            Self::AutoReload => "auto_reload",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "prompt" => Some(Self::Prompt),
+            "auto_reload" => Some(Self::AutoReload),
+            _ => None,
+        }
+    }
+}
+
 impl LineEndingPref {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -433,6 +502,15 @@ pub struct Preferences {
     /// Code-block Tab indentation width (`2` | `4`).
     pub tab_size: u8,
 
+    // ── General / Window & Lifecycle ────────────────────────────────────────
+    pub startup_behavior: StartupBehavior,
+    pub close_behavior: CloseBehavior,
+    /// Automatically save named, non-conflicting dirty documents when the window loses focus.
+    pub autosave_on_blur: bool,
+    pub external_change_policy: ExternalChangePolicy,
+    /// Show Chrome-style multi-tab bar (`true`) or quiet single-document mode (`false`).
+    pub multi_tab: bool,
+
     // ── Files ───────────────────────────────────────────────────────────────
     pub line_ending: LineEndingPref,
     /// Automatically save named, non-conflicting dirty documents after typing idle.
@@ -445,6 +523,7 @@ pub struct Preferences {
     pub ai: AiPreferences,
 
     // ── Software Updates ────────────────────────────────────────────────────
+    pub update_auto_check: bool,
     pub update_source: crate::updater::UpdateSource,
     pub update_include_prerelease: bool,
 }
@@ -478,10 +557,16 @@ impl Default for Preferences {
             typewriter: false,
             auto_pairs: true,
             tab_size: 2,
+            startup_behavior: StartupBehavior::RestoreSession,
+            close_behavior: CloseBehavior::Quit,
+            autosave_on_blur: false,
+            external_change_policy: ExternalChangePolicy::Prompt,
+            multi_tab: true,
             line_ending: LineEndingPref::Auto,
             autosave: false,
             media: MediaPreferences::default(),
             ai: AiPreferences::default(),
+            update_auto_check: true,
             update_source: crate::updater::UpdateSource::GitHub,
             update_include_prerelease: true,
         }
@@ -766,6 +851,27 @@ impl Preferences {
                     result.ai.system_prompt = decode_multiline_setting(value)
                         .ok_or_else(|| io::Error::other("AI 风格提示词无效"))?;
                 }
+                "startup_behavior" => {
+                    result.startup_behavior = StartupBehavior::parse(value)
+                        .ok_or_else(|| io::Error::other("未知启动行为配置"))?;
+                }
+                "close_behavior" => {
+                    result.close_behavior = CloseBehavior::parse(value)
+                        .ok_or_else(|| io::Error::other("未知关闭窗口行为配置"))?;
+                }
+                "autosave_on_blur" => {
+                    result.autosave_on_blur = value.parse().map_err(io::Error::other)?;
+                }
+                "external_change_policy" => {
+                    result.external_change_policy = ExternalChangePolicy::parse(value)
+                        .ok_or_else(|| io::Error::other("未知外部变更处理策略"))?;
+                }
+                "multi_tab" => {
+                    result.multi_tab = value.parse().map_err(io::Error::other)?;
+                }
+                "update_auto_check" => {
+                    result.update_auto_check = value.parse().map_err(io::Error::other)?;
+                }
                 "update_source" => {
                     result.update_source = crate::updater::UpdateSource::parse(value)
                         .ok_or_else(|| io::Error::other("未知软件更新源"))?;
@@ -844,7 +950,13 @@ ai_fast_model={}\n\
 ai_temperature={}\n\
 ai_system_prompt={}\n\
 update_source={}\n\
-update_include_prerelease={}\n",
+update_include_prerelease={}\n\
+startup_behavior={}\n\
+close_behavior={}\n\
+autosave_on_blur={}\n\
+external_change_policy={}\n\
+multi_tab={}\n\
+update_auto_check={}\n",
             self.theme,
             self.appearance.as_str(),
             system,
@@ -897,6 +1009,12 @@ update_include_prerelease={}\n",
             encode_multiline_setting(&self.ai.system_prompt),
             self.update_source.as_str(),
             self.update_include_prerelease,
+            self.startup_behavior.as_str(),
+            self.close_behavior.as_str(),
+            self.autosave_on_blur,
+            self.external_change_policy.as_str(),
+            self.multi_tab,
+            self.update_auto_check,
         )
         .into()
     }
@@ -1186,6 +1304,12 @@ mod tests {
                 system_prompt:
                     "保持克制简洁的中文技术写作风格\n- 优先使用短句\n- 路径用 C:\\Docs 示例".into(),
             },
+            startup_behavior: StartupBehavior::BlankPage,
+            close_behavior: CloseBehavior::Minimize,
+            autosave_on_blur: true,
+            external_change_policy: ExternalChangePolicy::AutoReload,
+            multi_tab: false,
+            update_auto_check: false,
             update_source: crate::updater::UpdateSource::Cnb,
             update_include_prerelease: false,
         };

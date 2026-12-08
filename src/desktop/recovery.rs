@@ -129,6 +129,12 @@ impl Workbench {
                                 s.tabs[i].conflict = true;
                                 continue;
                             }
+                            if s.prefs.startup_behavior
+                                == crate::preferences::StartupBehavior::BlankPage
+                                && !d.dirty
+                            {
+                                continue;
+                            }
                             s.add_tab(d.name, d.source.clone(), restored.file, w, c);
                             let i = s.tabs.len() - 1;
                             s.tabs[i].saved = Arc::from(d.original);

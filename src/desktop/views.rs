@@ -182,7 +182,7 @@ impl Workbench {
         let focus_left_spacer = platform::titlebar_left_inset(is_macos, is_fullscreen, false, true);
         let actions_right_pad = platform::titlebar_right_padding(has_right_controls);
 
-        let show_inline_tabs = has_tab && !self.focus_mode;
+        let show_inline_tabs = has_tab && !self.focus_mode && self.prefs.multi_tab;
         let viewport_w = f32::from(window.viewport_size().width);
         let bar_w = if has_right_controls {
             (viewport_w - 102.0).max(320.0)
@@ -399,7 +399,54 @@ impl Workbench {
                             .child(div().w(px(12.)).flex_shrink_0())
                     })
                     .when(!show_inline_tabs, |d| {
-                        d.child(div().flex_1().min_w(px(12.)))
+                        let doc_title = if has_tab && !self.focus_mode && !self.prefs.multi_tab {
+                            self.active_tab().map(|tab| {
+                                let name = if self.prefs.hide_md_ext {
+                                    tab.name
+                                        .strip_suffix(".md")
+                                        .or_else(|| tab.name.strip_suffix(".markdown"))
+                                        .unwrap_or(&tab.name)
+                                        .to_owned()
+                                } else {
+                                    tab.name.clone()
+                                };
+                                (name, tab.dirty(cx))
+                            })
+                        } else {
+                            None
+                        };
+                        d.child(
+                            div()
+                                .flex_1()
+                                .min_w(px(12.))
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .px(px(12.))
+                                .when_some(doc_title, |c, (title, dirty)| {
+                                    c.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .max_w(px(360.))
+                                            .overflow_hidden()
+                                            .text_size(px(ui - 0.5))
+                                            .text_color(rgb(p.muted))
+                                            .when(dirty, |d| {
+                                                d.child(
+                                                    div()
+                                                        .size(px(6.))
+                                                        .rounded_full()
+                                                        .bg(rgb(p.accent))
+                                                        .flex_shrink_0(),
+                                                )
+                                            })
+                                            .child(title),
+                                    )
+                                }),
+                        )
                     })
                     .child(
                         div()

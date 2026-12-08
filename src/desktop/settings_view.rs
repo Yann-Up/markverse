@@ -13,8 +13,9 @@ use super::workbench::{FontPickerTarget, Panel, UpdateDownloadState, Workbench};
 use crate::ai::{AI_PRESETS, AiProtocol, ai_preset};
 use crate::media::{S3_PRESETS, preview_local_markdown_path, s3_preset};
 use crate::preferences::{
-    AiProviderPresetId, AppearanceMode, ImageNamingRule, ImageStorageMode, LineEndingPref,
-    LocalImageLayout, ProseFont, S3PresetId, UiLanguage,
+    AiProviderPresetId, AppearanceMode, CloseBehavior, ExternalChangePolicy, ImageNamingRule,
+    ImageStorageMode, LineEndingPref, LocalImageLayout, ProseFont, S3PresetId, StartupBehavior,
+    UiLanguage,
 };
 use crate::updater::{CURRENT_VERSION, SemVer, UpdateSource, find_latest_update, format_bytes};
 use gpui_kit::{
@@ -587,14 +588,13 @@ impl Workbench {
             (1. - progress) * if interactive { -5. } else { -2. }
         };
 
-        let tabs: [(&str, &str, &str); 8] = [
+        let tabs: [(&str, &str, &str); 7] = [
+            ("settings", t.set_tab_general, t.set_tab_general_sub),
             ("appearance", t.set_tab_appearance, t.set_tab_appearance_sub),
-            ("paragraph", t.set_tab_typography, t.set_tab_typography_sub),
-            ("read", t.set_tab_reading, t.set_tab_reading_sub),
-            ("edit", t.set_tab_writing, t.set_tab_writing_sub),
+            ("edit", t.set_tab_editor, t.set_tab_editor_sub),
             ("image", t.set_tab_media, t.set_tab_media_sub),
             ("sparkles", t.set_tab_ai, t.set_tab_ai_sub),
-            ("folder", t.set_tab_files, t.set_tab_files_sub),
+            ("code", t.set_tab_shortcuts, t.set_tab_shortcuts_sub),
             ("refresh", t.set_tab_updates, t.set_tab_updates_sub),
         ];
 
@@ -693,7 +693,7 @@ impl Workbench {
                         s.settings_tab = idx;
                         s.font_picker = None;
                         s.settings_scroll.set_offset(point(px(0.), px(0.)));
-                        if idx == 7
+                        if idx == 6
                             && s.update.fetched_source.is_none()
                             && !s.update.checking
                             && !s.ephemeral
@@ -729,7 +729,7 @@ impl Workbench {
 
         match active_tab {
             0 => {
-                // ── Tab 0: 外观与主题（明暗模式 × 8 套日夜双生配色主题）─────────
+                // ── Tab 0: 通用（语言、启动与窗口、自动保存与文件、数据目录）─────
                 let lang_trigger = UiSelectTrigger::new(
                     "ui-lang-select",
                     self.prefs.language.native_name(),
@@ -741,6 +741,149 @@ impl Workbench {
                 .on_click(cx.listener(|s, _, w, c| {
                     s.toggle_font_picker(FontPickerTarget::Language, w, c);
                 }));
+                body = body
+                    .child(
+                        setting_group("set-grp-general-lang", None).child(
+                            setting_row(t.set_language, t.set_language_desc, fp, lang_trigger)
+                                .border_b_0(),
+                        ),
+                    )
+                    .child(
+                        setting_group(
+                            "set-grp-startup-window",
+                            Some(t.set_sec_startup_window.into()),
+                        )
+                        .child(setting_row(
+                            t.set_startup_behavior,
+                            t.set_startup_behavior_desc,
+                            fp,
+                            UiSegmented::render(
+                                "startup-behavior",
+                                &[
+                                    (t.set_startup_restore, StartupBehavior::RestoreSession),
+                                    (t.set_startup_blank, StartupBehavior::BlankPage),
+                                ],
+                                self.prefs.startup_behavior,
+                                fp,
+                                |s, b, _, c| s.set_startup_behavior(b, c),
+                                window,
+                                cx,
+                            ),
+                        ))
+                        .child(
+                            setting_row(
+                                t.set_close_behavior,
+                                t.set_close_behavior_desc,
+                                fp,
+                                UiSegmented::render(
+                                    "close-behavior",
+                                    &[
+                                        (t.set_close_quit, CloseBehavior::Quit),
+                                        (t.set_close_minimize, CloseBehavior::Minimize),
+                                    ],
+                                    self.prefs.close_behavior,
+                                    fp,
+                                    |s, b, _, c| s.set_close_behavior(b, c),
+                                    window,
+                                    cx,
+                                ),
+                            )
+                            .border_b_0(),
+                        ),
+                    )
+                    .child(
+                        setting_group("set-grp-saving-files", Some(t.set_sec_saving_files.into()))
+                            .child(setting_row(
+                                t.set_autosave,
+                                t.set_autosave_desc,
+                                fp,
+                                UiSwitch::new(
+                                    "pref-autosave",
+                                    self.prefs.autosave,
+                                    t.set_autosave,
+                                    fp,
+                                )
+                                .on_click(cx.listener(
+                                    |s, _, _, c| {
+                                        let next = !s.prefs.autosave;
+                                        s.set_autosave(next, c);
+                                    },
+                                )),
+                            ))
+                            .child(setting_row(
+                                t.set_autosave_blur,
+                                t.set_autosave_blur_desc,
+                                fp,
+                                UiSwitch::new(
+                                    "pref-autosave-blur",
+                                    self.prefs.autosave_on_blur,
+                                    t.set_autosave_blur,
+                                    fp,
+                                )
+                                .on_click(cx.listener(
+                                    |s, _, _, c| {
+                                        let next = !s.prefs.autosave_on_blur;
+                                        s.set_autosave_on_blur(next, c);
+                                    },
+                                )),
+                            ))
+                            .child(setting_row(
+                                t.set_ext_change,
+                                t.set_ext_change_desc,
+                                fp,
+                                UiSegmented::render(
+                                    "ext-change-policy",
+                                    &[
+                                        (t.set_ext_prompt, ExternalChangePolicy::Prompt),
+                                        (t.set_ext_auto_reload, ExternalChangePolicy::AutoReload),
+                                    ],
+                                    self.prefs.external_change_policy,
+                                    fp,
+                                    |s, pol, _, c| s.set_external_change_policy(pol, c),
+                                    window,
+                                    cx,
+                                ),
+                            ))
+                            .child(
+                                setting_row(
+                                    t.set_line_ending,
+                                    t.set_line_ending_desc,
+                                    fp,
+                                    UiSegmented::render(
+                                        "line-ending",
+                                        &[
+                                            (t.set_le_auto, LineEndingPref::Auto),
+                                            ("LF", LineEndingPref::Lf),
+                                            ("CRLF", LineEndingPref::Crlf),
+                                        ],
+                                        self.prefs.line_ending,
+                                        fp,
+                                        |s, le, _, c| s.set_line_ending(le, c),
+                                        window,
+                                        cx,
+                                    ),
+                                )
+                                .border_b_0(),
+                            ),
+                    )
+                    .child(
+                        setting_group("set-grp-data-dirs", Some(t.set_sec_data_dirs.into())).child(
+                            setting_row(
+                                t.set_open_config_dir,
+                                t.set_open_config_dir_desc,
+                                fp,
+                                UiButton::new("settings-open-config-dir", t.set_open_dir_btn, fp)
+                                    .scale(ButtonScale::Sm)
+                                    .tone(ButtonTone::Secondary)
+                                    .icon("folder")
+                                    .on_click(cx.listener(|s, _, _, c| s.open_config_directory(c))),
+                            )
+                            .border_b_0(),
+                        ),
+                    );
+            }
+            1 => {
+                // ── Tab 1: 外观（明暗模式 × 16 套主题画廊 + 界面字体/缩放）────────
                 body = body
                     .child(setting_row(
                         t.set_appearance_mode,
@@ -773,24 +916,72 @@ impl Workbench {
                             ),
                         )
                         .child(div().py(px(10.)).child(self.theme_swatch_grid(cx)))
-                        .child(setting_row(
-                            t.set_custom_themes,
-                            t.set_custom_themes_desc,
-                            fp,
-                            UiButton::new("settings-open-themes-dir", t.set_open_themes_dir, fp)
+                        .child(
+                            setting_row(
+                                t.set_custom_themes,
+                                t.set_custom_themes_desc,
+                                fp,
+                                UiButton::new(
+                                    "settings-open-themes-dir",
+                                    t.set_open_themes_dir,
+                                    fp,
+                                )
                                 .scale(ButtonScale::Sm)
                                 .tone(ButtonTone::Secondary)
                                 .icon("folder")
                                 .on_click(cx.listener(|s, _, _, c| s.open_custom_themes_folder(c))),
-                        ))
-                        .child(
-                            setting_row(t.set_language, t.set_language_desc, fp, lang_trigger)
-                                .border_b_0(),
+                            )
+                            .border_b_0(),
                         ),
+                    )
+                    .child(
+                        setting_group("set-grp-interface", Some(t.set_sec_interface.into()))
+                            .child(self.font_trigger_row(
+                                FontPickerTarget::Ui,
+                                t.set_ui_font,
+                                t.set_ui_font_desc,
+                                fp,
+                                cx,
+                            ))
+                            .child(setting_row(
+                                t.set_ui_scale,
+                                t.set_ui_scale_desc,
+                                fp,
+                                UiSegmented::render(
+                                    "ui-scale",
+                                    &[
+                                        (t.set_scale_compact, 12u8),
+                                        (t.set_scale_default, 13u8),
+                                        (t.set_scale_comfortable, 14u8),
+                                    ],
+                                    self.prefs.ui_scale,
+                                    fp,
+                                    |s, val, w, c| s.set_ui_scale(val, w, c),
+                                    window,
+                                    cx,
+                                ),
+                            ))
+                            .child(
+                                setting_row(
+                                    t.set_auto_quiet,
+                                    t.set_auto_quiet_desc,
+                                    fp,
+                                    UiSwitch::new(
+                                        "pref-auto-quiet",
+                                        self.prefs.auto_quiet_chrome,
+                                        t.set_auto_quiet,
+                                        fp,
+                                    )
+                                    .on_click(
+                                        cx.listener(|s, _, _, c| s.toggle_auto_quiet_chrome(c)),
+                                    ),
+                                )
+                                .border_b_0(),
+                            ),
                     );
             }
-            1 => {
-                // ── Tab 1: 字体与排版（全部字体与排版统一归集）─────────────────
+            2 => {
+                // ── Tab 2: 编辑器（多标签页、字体排版、写作辅助与阅读侧栏）────────
                 let resolved_prose = resolve_prose_font(
                     self.prefs.prose_font,
                     &self.prefs.prose_font_family,
@@ -807,35 +998,40 @@ impl Workbench {
                 preview_content.gap.height = Some(px(7.).into());
                 body = body
                     .child(
-                        setting_group("set-grp-interface", Some(t.set_sec_interface.into()))
-                            .child(self.font_trigger_row(
-                                FontPickerTarget::Ui,
-                                t.set_ui_font,
-                                t.set_ui_font_desc,
+                        setting_group(
+                            "set-grp-editor-tabs",
+                            Some(t.set_sec_editor_tabs.into()),
+                        )
+                        .child(setting_row(
+                            t.set_multi_tab,
+                            t.set_multi_tab_desc,
+                            fp,
+                            UiSwitch::new(
+                                "pref-multi-tab",
+                                self.prefs.multi_tab,
+                                t.set_multi_tab,
                                 fp,
-                                cx,
-                            ))
-                            .child(
-                                setting_row(
-                                    t.set_ui_scale,
-                                    t.set_ui_scale_desc,
+                            )
+                            .on_click(cx.listener(|s, _, _, c| {
+                                let next = !s.prefs.multi_tab;
+                                s.set_multi_tab(next, c);
+                            })),
+                        ))
+                        .child(
+                            setting_row(
+                                t.set_open_preview,
+                                t.set_open_preview_desc,
+                                fp,
+                                UiSwitch::new(
+                                    "pref-open-preview",
+                                    self.prefs.open_in_preview,
+                                    t.set_open_preview,
                                     fp,
-                                    UiSegmented::render(
-                                        "ui-scale",
-                                        &[
-                                            (t.set_scale_compact, 12u8),
-                                            (t.set_scale_default, 13u8),
-                                            (t.set_scale_comfortable, 14u8),
-                                        ],
-                                        self.prefs.ui_scale,
-                                        fp,
-                                        |s, val, w, c| s.set_ui_scale(val, w, c),
-                                        window,
-                                        cx,
-                                    ),
                                 )
-                                .border_b_0(),
-                            ),
+                                .on_click(cx.listener(|s, _, _, c| s.toggle_open_in_preview(c))),
+                            )
+                            .border_b_0(),
+                        ),
                     )
                     .child(
                         setting_group("set-grp-doc-fonts", Some(t.set_sec_doc_fonts.into()))
@@ -982,24 +1178,66 @@ impl Workbench {
                                 )
                                 .border_b_0(),
                             ),
-                    );
-            }
-            2 => {
-                // ── Tab 2: 阅读与预览 ────────────────────────────────────────
-                body = body.child(
-                    setting_group("set-grp-reading", None)
+                    )
+                    .child(
+                        setting_group(
+                            "set-grp-writing",
+                            Some(t.set_sec_editor_writing.into()),
+                        )
                         .child(setting_row(
-                            t.set_open_preview,
-                            t.set_open_preview_desc,
+                            t.set_paragraph_focus,
+                            t.set_paragraph_focus_desc,
                             fp,
                             UiSwitch::new(
-                                "pref-open-preview",
-                                self.prefs.open_in_preview,
-                                t.set_open_preview,
+                                "pref-para-focus",
+                                self.paragraph_focus,
+                                t.set_paragraph_focus,
                                 fp,
                             )
-                            .on_click(cx.listener(|s, _, _, c| s.toggle_open_in_preview(c))),
+                            .on_click(cx.listener(|s, _, _, c| s.toggle_paragraph_focus(c))),
                         ))
+                        .child(setting_row(
+                            t.set_typewriter,
+                            t.set_typewriter_desc,
+                            fp,
+                            UiSwitch::new("pref-typewriter", self.typewriter, t.set_typewriter, fp)
+                                .on_click(cx.listener(|s, _, w, c| s.toggle_typewriter(w, c))),
+                        ))
+                        .child(setting_row(
+                            t.set_auto_pairs,
+                            t.set_auto_pairs_desc,
+                            fp,
+                            UiSwitch::new(
+                                "pref-auto-pairs",
+                                self.prefs.auto_pairs,
+                                t.set_auto_pairs,
+                                fp,
+                            )
+                            .on_click(cx.listener(|s, _, _, c| s.toggle_auto_pairs(c))),
+                        ))
+                        .child(
+                            setting_row(
+                                t.set_tab_size,
+                                t.set_tab_size_desc,
+                                fp,
+                                UiSegmented::render(
+                                    "tab-size",
+                                    &[(t.set_spaces_2, 2u8), (t.set_spaces_4, 4u8)],
+                                    self.prefs.tab_size,
+                                    fp,
+                                    |s, sz, _, c| s.set_tab_size(sz, c),
+                                    window,
+                                    cx,
+                                ),
+                            )
+                            .border_b_0(),
+                        ),
+                    )
+                    .child(
+                        setting_group(
+                            "set-grp-reading",
+                            Some(t.set_sec_editor_reading_sidebar.into()),
+                        )
                         .child(setting_row(
                             t.set_reading_ribbon,
                             t.set_reading_ribbon_desc,
@@ -1053,76 +1291,10 @@ impl Workbench {
                             )
                             .border_b_0(),
                         ),
-                );
+                    );
             }
             3 => {
-                // ── Tab 3: 写作体验 ──────────────────────────────────────────
-                body = body.child(
-                    setting_group("set-grp-writing", None)
-                        .child(setting_row(
-                            t.set_auto_quiet,
-                            t.set_auto_quiet_desc,
-                            fp,
-                            UiSwitch::new(
-                                "pref-auto-quiet",
-                                self.prefs.auto_quiet_chrome,
-                                t.set_auto_quiet,
-                                fp,
-                            )
-                            .on_click(cx.listener(|s, _, _, c| s.toggle_auto_quiet_chrome(c))),
-                        ))
-                        .child(setting_row(
-                            t.set_paragraph_focus,
-                            t.set_paragraph_focus_desc,
-                            fp,
-                            UiSwitch::new(
-                                "pref-para-focus",
-                                self.paragraph_focus,
-                                t.set_paragraph_focus,
-                                fp,
-                            )
-                            .on_click(cx.listener(|s, _, _, c| s.toggle_paragraph_focus(c))),
-                        ))
-                        .child(setting_row(
-                            t.set_typewriter,
-                            t.set_typewriter_desc,
-                            fp,
-                            UiSwitch::new("pref-typewriter", self.typewriter, t.set_typewriter, fp)
-                                .on_click(cx.listener(|s, _, w, c| s.toggle_typewriter(w, c))),
-                        ))
-                        .child(setting_row(
-                            t.set_auto_pairs,
-                            t.set_auto_pairs_desc,
-                            fp,
-                            UiSwitch::new(
-                                "pref-auto-pairs",
-                                self.prefs.auto_pairs,
-                                t.set_auto_pairs,
-                                fp,
-                            )
-                            .on_click(cx.listener(|s, _, _, c| s.toggle_auto_pairs(c))),
-                        ))
-                        .child(
-                            setting_row(
-                                t.set_tab_size,
-                                t.set_tab_size_desc,
-                                fp,
-                                UiSegmented::render(
-                                    "tab-size",
-                                    &[(t.set_spaces_2, 2u8), (t.set_spaces_4, 4u8)],
-                                    self.prefs.tab_size,
-                                    fp,
-                                    |s, sz, _, c| s.set_tab_size(sz, c),
-                                    window,
-                                    cx,
-                                ),
-                            )
-                            .border_b_0(),
-                        ),
-                );
-            }
-            4 => {
-                // ── Tab 4: 图片与资源（本地存储 + S3 对象存储 + 远程缓存）──────────
+                // ── Tab 3: 图片与媒体（本地存储 + S3 对象存储 + 远程缓存）──────────
                 let media = &self.prefs.media;
                 let active_preset = s3_preset(media.s3.preset);
                 let field_block = |label: &'static str, hint: Option<&str>, field: UiTextField| {
@@ -1617,8 +1789,8 @@ impl Workbench {
                         );
                 }
             }
-            5 => {
-                // ── Tab 5: AI 助手（多厂商模型预设 · 系统密钥链 · 连通性测试）───
+            4 => {
+                // ── Tab 4: AI 助手（多厂商模型预设 · 系统密钥链 · 连通性测试）───
                 let ai = self.prefs.ai.clone();
                 let active_preset = ai_preset(ai.preset);
                 let effective_model = if ai.model.trim().is_empty() {
@@ -1939,8 +2111,8 @@ impl Workbench {
                         );
                 }
             }
-            6 => {
-                // ── Tab 6: 文件与快捷键 ──────────────────────────────────────
+            5 => {
+                // ── Tab 5: 快捷键（全局导航、写作编辑与文档操作速查）────────────
                 let mod_key = if cfg!(target_os = "macos") {
                     "⌘"
                 } else {
@@ -1964,7 +2136,7 @@ impl Workbench {
                     (t.sc_typewriter, "F9".into()),
                 ];
 
-                let mut grid = div().flex().flex_wrap().gap(px(8.)).pt(px(6.));
+                let mut grid = div().flex().flex_wrap().gap(px(8.)).pt(px(8.));
                 for (name, key) in shortcuts {
                     grid = grid.child(
                         div()
@@ -1984,38 +2156,7 @@ impl Workbench {
                     );
                 }
 
-                body = body
-                    .child(setting_row(
-                        t.set_autosave,
-                        t.set_autosave_desc,
-                        fp,
-                        UiSwitch::new("pref-autosave", self.prefs.autosave, t.set_autosave, fp)
-                            .on_click(cx.listener(|s, _, _, c| {
-                                let next = !s.prefs.autosave;
-                                s.set_autosave(next, c);
-                            })),
-                    ))
-                    .child(setting_row(
-                        t.set_line_ending,
-                        t.set_line_ending_desc,
-                        fp,
-                        UiSegmented::render(
-                            "line-ending",
-                            &[
-                                (t.set_le_auto, LineEndingPref::Auto),
-                                ("LF", LineEndingPref::Lf),
-                                ("CRLF", LineEndingPref::Crlf),
-                            ],
-                            self.prefs.line_ending,
-                            fp,
-                            |s, le, _, c| s.set_line_ending(le, c),
-                            window,
-                            cx,
-                        ),
-                    ));
-                body = body
-                    .child(section_heading(t.set_sec_shortcuts, fp))
-                    .child(grid);
+                body = body.child(grid);
             }
             _ => {
                 // ── Tab 7: 软件更新（更新源切换、下载校验与版本更新日志）────────
@@ -2245,6 +2386,21 @@ impl Workbench {
                     "set-grp-update-config",
                     Some(t.set_sec_update_config.into()),
                 )
+                .child(setting_row(
+                    t.upd_auto_check_label,
+                    t.upd_auto_check_desc,
+                    fp,
+                    UiSwitch::new(
+                        "upd-auto-check-switch",
+                        self.prefs.update_auto_check,
+                        t.upd_auto_check_label,
+                        fp,
+                    )
+                    .on_click(cx.listener(|s, _, _, c| {
+                        let next = !s.prefs.update_auto_check;
+                        s.set_update_auto_check(next, c);
+                    })),
+                ))
                 .child(setting_row(
                     t.upd_source_label,
                     t.upd_source_desc,
