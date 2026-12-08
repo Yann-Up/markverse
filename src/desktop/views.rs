@@ -847,7 +847,10 @@ impl Workbench {
                             c.notify();
                         }
                     }))
-                    .children(tabs),
+                    .children(tabs)
+                    // Trailing spacer ensures the rightmost active tab's close button
+                    // and right concave fillet (-11px) are never clipped by overflow_x_scroll.
+                    .child(div().w(px(14.)).flex_shrink_0()),
             )
             .child(
                 div()
@@ -2594,6 +2597,13 @@ impl Workbench {
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_window_title(window, cx);
+        let vp_w = f32::from(window.viewport_size().width);
+        if (vp_w - self.last_viewport_w).abs() > 1.0 {
+            self.last_viewport_w = vp_w;
+            if !self.tabs.is_empty() {
+                self.tab_scroll.scroll_to_item(self.active);
+            }
+        }
         if std::mem::take(&mut self.panel_focus_pending) && self.panel.is_some() {
             window.focus(&self.panel_focus, cx);
         }
