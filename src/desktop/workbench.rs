@@ -1004,6 +1004,7 @@ impl Workbench {
             writer.line_height_ratio = f32::from(self.prefs.line_height_x100) / 100.;
             writer.code_size = f32::from(self.prefs.code_size);
             writer.column = self.column;
+            writer.table_auto_width = self.prefs.table_auto_width;
             writer.serif = self.serif;
             writer.prose_font = self.prefs.prose_font;
             writer.prose_font_family = self.prefs.prose_font_family.clone();
@@ -2332,6 +2333,7 @@ impl Workbench {
                 writer.ai_enabled = ai_enabled;
                 writer.language = language;
                 writer.column = self.column;
+                writer.table_auto_width = self.prefs.table_auto_width;
                 writer.serif = self.serif;
                 writer.prose_font = prose_font;
                 writer.prose_font_family = prose_font_family.clone();
@@ -2763,6 +2765,20 @@ impl Workbench {
         for t in &self.tabs {
             t.writer.update(c, |w, c| {
                 w.column = column;
+                c.notify();
+            });
+        }
+        c.notify();
+        self.persist_preferences(c);
+    }
+    pub(super) fn set_table_auto_width(&mut self, auto_width: bool, c: &mut Context<Self>) {
+        if self.prefs.table_auto_width == auto_width {
+            return;
+        }
+        self.prefs.table_auto_width = auto_width;
+        for t in &self.tabs {
+            t.writer.update(c, |w, c| {
+                w.table_auto_width = auto_width;
                 c.notify();
             });
         }

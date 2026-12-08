@@ -1182,22 +1182,39 @@ impl Workbench {
                                 .on_dec(cx.listener(|s, _, _, c| s.resize_code(-1, c)))
                                 .on_inc(cx.listener(|s, _, _, c| s.resize_code(1, c))),
                             ))
+                            .child(setting_row(
+                                t.set_column_width,
+                                t.set_column_width_desc,
+                                fp,
+                                UiSegmented::render(
+                                    "col-width",
+                                    &[
+                                        (t.set_col_narrow, 640u16),
+                                        (t.set_col_standard, 720u16),
+                                        (t.set_col_wide, 840u16),
+                                        (t.set_col_full, 960u16),
+                                    ],
+                                    self.column as u16,
+                                    fp,
+                                    |s, w, _, c| s.set_column(f32::from(w), c),
+                                    window,
+                                    cx,
+                                ),
+                            ))
                             .child(
                                 setting_row(
-                                    t.set_column_width,
-                                    t.set_column_width_desc,
+                                    t.set_table_col_width,
+                                    t.set_table_col_width_desc,
                                     fp,
                                     UiSegmented::render(
-                                        "col-width",
+                                        "table-col-width",
                                         &[
-                                            (t.set_col_narrow, 640u16),
-                                            (t.set_col_standard, 720u16),
-                                            (t.set_col_wide, 840u16),
-                                            (t.set_col_full, 960u16),
+                                            (t.set_table_col_auto, true),
+                                            (t.set_table_col_equal, false),
                                         ],
-                                        self.column as u16,
+                                        self.prefs.table_auto_width,
                                         fp,
-                                        |s, w, _, c| s.set_column(f32::from(w), c),
+                                        |s, auto, _, c| s.set_table_auto_width(auto, c),
                                         window,
                                         cx,
                                     ),

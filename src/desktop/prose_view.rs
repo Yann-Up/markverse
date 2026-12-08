@@ -3944,7 +3944,11 @@ fn render_block_node(
             // REAL PERSISTENT VISUAL TABLE GRID — stays a crisp grid while typing inside ANY cell!
             let my_table_id = *table_idx;
             *table_idx += 1;
-            let col_shares = compute_table_col_shares(node);
+            let col_shares = if writer.table_auto_width {
+                compute_table_col_shares(node)
+            } else {
+                Vec::new()
+            };
             let is_active = !writer.read_only && bctx.active_table_pos == Some(node_pos);
             let mut table_box = div()
                 .id(("pm-table", my_table_id))

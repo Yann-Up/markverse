@@ -653,6 +653,8 @@ pub struct Preferences {
     pub code_size: u8,
     /// Reading column width in DIP (`640` | `720` | `840` | `960`).
     pub column: u16,
+    /// Whether Markdown tables auto-fit column widths by cell content (`true`) or use equal widths (`false`).
+    pub table_auto_width: bool,
     /// Resizable file sidebar width in DIP (`SIDEBAR_WIDTH_MIN..=SIDEBAR_WIDTH_MAX`).
     pub sidebar_width: u16,
 
@@ -718,6 +720,7 @@ impl Default for Preferences {
             line_height_x100: 168,
             code_size: 14,
             column: 720,
+            table_auto_width: true,
             sidebar_width: SIDEBAR_WIDTH_DEFAULT,
             open_in_preview: false,
             reading_ribbon: true,
@@ -885,6 +888,9 @@ impl Preferences {
                     if ![640, 720, 840, 960].contains(&result.column) {
                         return Err(io::Error::other("阅读宽度超出范围"));
                     }
+                }
+                "table_auto_width" => {
+                    result.table_auto_width = value.parse().map_err(io::Error::other)?;
                 }
                 "sidebar_width" => {
                     result.sidebar_width = value.parse().map_err(io::Error::other)?;
@@ -1101,6 +1107,7 @@ prose={}\n\
 line_height={}\n\
 code_size={}\n\
 column={}\n\
+table_auto_width={}\n\
 sidebar_width={}\n\
 open_in_preview={}\n\
 reading_ribbon={}\n\
@@ -1159,6 +1166,7 @@ update_auto_check={}\n",
             self.line_height_x100,
             self.code_size,
             self.column,
+            self.table_auto_width,
             self.sidebar_width
                 .clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX),
             self.open_in_preview,
@@ -1467,6 +1475,7 @@ mod tests {
             line_height_x100: 185,
             code_size: 14,
             column: 960,
+            table_auto_width: false,
             sidebar_width: 320,
             open_in_preview: false,
             reading_ribbon: false,
