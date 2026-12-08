@@ -1397,15 +1397,31 @@ impl ProseEngine {
             self.last_op_was_delete = true;
         }
         // Guard block-start Backspace BEFORE image deletion and ProseMirror's `join_backward`:
-        // 1. At the start of a heading, ALWAYS peel heading -> paragraph first instead of
-        //    touching whatever block (image, codeBlock, etc.) sits above it.
-        // 2. Never merge prose into a preceding codeBlock / raw HTML / YAML / Math block.
+        // 1. If a `horizontalRule` sits immediately before the start of the current
+        //    block (even a heading), Backspace removes the horizontal rule directly
+        //    without stripping the heading format first.
+        // 2. Otherwise at the start of a heading, peel heading -> paragraph first
+        //    instead of touching whatever block (image, codeBlock, etc.) sits above it.
+        // 3. Never merge prose into a preceding codeBlock / raw HTML / YAML / Math block.
         if self.state.selection().empty() {
             let head = self.state.selection().head();
             if let Ok(rpos) = self.state.doc().resolve(head)
                 && rpos.parent().inline_content()
                 && head <= rpos.start(rpos.depth)
             {
+                if rpos.depth >= 1 && rpos.index(rpos.depth - 1) > 0 {
+                    let container = rpos.node(rpos.depth - 1);
+                    let prev_sibling = container.child(rpos.index(rpos.depth - 1) - 1);
+                    if prev_sibling.ty().name() == "horizontalRule" {
+                        let hr_to = rpos.before(rpos.depth);
+                        let hr_from = hr_to.saturating_sub(prev_sibling.node_size());
+                        let mut tr = self.state.tr();
+                        tr.set_origin(TransactionOrigin::Input);
+                        if tr.delete(hr_from, hr_to).is_ok() {
+                            return self.apply(tr);
+                        }
+                    }
+                }
                 let parent_name = rpos.parent().ty().name();
                 if parent_name == "heading" {
                     return self.run_command("setParagraph", Value::Null);
@@ -1481,6 +1497,29 @@ impl ProseEngine {
         }
         if self.is_cross_cell_text_selection() {
             return self.delete_cross_cell_text_selection(None);
+        }
+        if self.state.selection().empty() {
+            let head = self.state.selection().head();
+            if let Ok(rpos) = self.state.doc().resolve(head)
+                && rpos.parent().inline_content()
+                && head >= rpos.end(rpos.depth)
+                && rpos.depth >= 1
+            {
+                let container = rpos.node(rpos.depth - 1);
+                let next_idx = rpos.index(rpos.depth - 1) + 1;
+                if next_idx < container.child_count() {
+                    let next_sibling = container.child(next_idx);
+                    if next_sibling.ty().name() == "horizontalRule" {
+                        let hr_from = rpos.after(rpos.depth);
+                        let hr_to = hr_from + next_sibling.node_size();
+                        let mut tr = self.state.tr();
+                        tr.set_origin(TransactionOrigin::Input);
+                        if tr.delete(hr_from, hr_to).is_ok() {
+                            return self.apply(tr);
+                        }
+                    }
+                }
+            }
         }
         if self.state.selection().empty() && self.try_delete_adjacent_image(true) {
             return true;
@@ -5088,5 +5127,37 @@ mod tests {
         assert!(eng.set_text_selection(pos_a, pos_a + 1));
         assert!(eng.selection().as_custom::<CellSelection>().is_none());
         assert_eq!(eng.selected_text(), "A");
+    }
+
+    #[test]
+    fn backspace_at_heading_start_deletes_preceding_horizontal_rule_without_stripping_heading() {
+        let mut eng = ProseEngine::from_markdown("Above\n\n---\n\n# 121\n");
+        // Find the start of heading "121"
+        let doc = eng.doc().clone();
+        let mut heading_start = None;
+        let mut pos = 0usize;
+        for i in 0..doc.child_count() {
+            let child = doc.child(i);
+            if child.ty().name() == "heading" {
+                heading_start = Some(pos + 1);
+                break;
+            }
+            pos += child.node_size();
+        }
+        let heading_start = heading_start.expect("heading must exist");
+        eng.set_text_selection(heading_start, heading_start);
+        assert!(eng.delete_backward());
+        let md = eng.to_markdown();
+        assert!(
+            !md.contains("---"),
+            "horizontal rule should be deleted: {md}"
+        );
+        assert!(
+            md.contains("# 121"),
+            "heading format must stay intact after deleting horizontal rule: {md}"
+        );
+        // Single undo restores the horizontal rule cleanly.
+        assert!(eng.undo());
+        assert!(eng.to_markdown().contains("---"));
     }
 }
