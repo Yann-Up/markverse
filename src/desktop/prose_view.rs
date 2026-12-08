@@ -3944,6 +3944,7 @@ fn render_block_node(
             // REAL PERSISTENT VISUAL TABLE GRID — stays a crisp grid while typing inside ANY cell!
             let my_table_id = *table_idx;
             *table_idx += 1;
+            let col_shares = compute_table_col_shares(node);
             let is_active = !writer.read_only && bctx.active_table_pos == Some(node_pos);
             let mut table_box = div()
                 .id(("pm-table", my_table_id))
@@ -3978,9 +3979,23 @@ fn render_block_node(
 
                 let mut cpos = rpos + 1;
                 let col_count = row.child_count();
+                let mut col_cursor = 0usize;
                 for c_idx in 0..col_count {
                     let cell = row.child(c_idx).clone();
                     let c_sz = cell.node_size();
+                    let colspan = cell
+                        .attrs()
+                        .get("colspan")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1)
+                        .max(1) as usize;
+                    let share: f32 = if !col_shares.is_empty() {
+                        let end = (col_cursor + colspan).min(col_shares.len());
+                        col_shares[col_cursor.min(end)..end].iter().sum()
+                    } else {
+                        1.0 / (col_count.max(1) as f32)
+                    };
+                    col_cursor += colspan;
                     let is_header = cell.ty().name() == "tableHeader";
                     let cell_ctx = BlockCtx {
                         in_table: true,
@@ -4000,7 +4015,8 @@ fn render_block_node(
                     }
                     row_div = row_div.child(
                         div()
-                            .flex_1()
+                            .w(relative(share))
+                            .flex_shrink_0()
                             .min_w_0()
                             .px(px(11.))
                             .py(px(6.))
@@ -7982,6 +7998,79 @@ fn render_ghost_ink_overlay(
 
 /// Reusable detached native Markdown AST renderer for live Inline AI diff previews
 /// and M4 AI Companion Chat bubbles (completely isolated from `ProseLayout`).
+/// Estimate the longest single-line visual width (in CJK-em units) of a table cell.
+fn table_cell_visual_units(text: &str) -> f32 {
+    text.split('\n')
+        .map(|line| {
+            line.trim()
+                .chars()
+                .map(|c| if c.is_ascii() { 0.58 } else { 1.0 })
+                .sum::<f32>()
+        })
+        .fold(0.0_f32, f32::max)
+}
+
+/// Compute normalized column width shares (summing to `1.0`) from actual cell content.
+///
+/// Short columns stay compact (with a readable floor) while long prose/description
+/// columns receive proportionally more width, without storing any layout metadata in
+/// the underlying plain-text Markdown file. Empty tables remain evenly distributed.
+fn compute_table_col_shares(table: &Node) -> Vec<f32> {
+    let mut col_max: Vec<f32> = Vec::new();
+    for r in 0..table.child_count() {
+        let row = table.child(r);
+        let mut col_cursor = 0usize;
+        for c in 0..row.child_count() {
+            let cell = row.child(c);
+            let colspan = cell
+                .attrs()
+                .get("colspan")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .max(1) as usize;
+            let needed = col_cursor + colspan;
+            if col_max.len() < needed {
+                col_max.resize(needed, 0.0);
+            }
+            let units = table_cell_visual_units(&cell.text_content());
+            if colspan == 1 {
+                col_max[col_cursor] = col_max[col_cursor].max(units);
+            } else {
+                let per_col = units / (colspan as f32);
+                for slot in &mut col_max[col_cursor..needed] {
+                    *slot = slot.max(per_col);
+                }
+            }
+            col_cursor = needed;
+        }
+    }
+    if col_max.is_empty() {
+        return Vec::new();
+    }
+    const MIN_WEIGHT: f32 = 4.5;
+    const LINEAR_KNEE: f32 = 14.0;
+    const MAX_RAW_UNITS: f32 = 48.0;
+    let weights: Vec<f32> = col_max
+        .into_iter()
+        .map(|raw| {
+            let capped = raw.min(MAX_RAW_UNITS);
+            let shaped = if capped <= LINEAR_KNEE {
+                capped
+            } else {
+                LINEAR_KNEE + (capped - LINEAR_KNEE).powf(0.78)
+            };
+            shaped.max(MIN_WEIGHT)
+        })
+        .collect();
+    let total: f32 = weights.iter().sum();
+    if total <= 0.0 {
+        let eq = 1.0 / (weights.len() as f32);
+        vec![eq; weights.len()]
+    } else {
+        weights.into_iter().map(|w| w / total).collect()
+    }
+}
+
 pub(super) fn render_markdown_preview_blocks(
     doc: &Node,
     p: Palette,
@@ -8148,6 +8237,7 @@ fn render_preview_node(
             list.into_any_element()
         }
         "table" => {
+            let col_shares = compute_table_col_shares(node);
             let mut table = div()
                 .w_full()
                 .rounded(px(7.))
@@ -8164,11 +8254,27 @@ fn render_preview_node(
                     .flex()
                     .when(is_hdr, |d| d.bg(rgb(p.rail)))
                     .when(r > 0, |d| d.border_t_1().border_color(rgb(p.edge)));
-                for c_idx in 0..row.child_count() {
+                let col_count = row.child_count();
+                let mut col_cursor = 0usize;
+                for c_idx in 0..col_count {
                     let cell = row.child(c_idx);
+                    let colspan = cell
+                        .attrs()
+                        .get("colspan")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1)
+                        .max(1) as usize;
+                    let share: f32 = if !col_shares.is_empty() {
+                        let end = (col_cursor + colspan).min(col_shares.len());
+                        col_shares[col_cursor.min(end)..end].iter().sum()
+                    } else {
+                        1.0 / (col_count.max(1) as f32)
+                    };
+                    col_cursor += colspan;
                     row_el = row_el.child(
                         div()
-                            .flex_1()
+                            .w(relative(share))
+                            .flex_shrink_0()
                             .min_w_0()
                             .px(px(8.))
                             .py(px(5.))
@@ -8198,5 +8304,37 @@ fn render_preview_node(
                 &node.text_content(),
             ))
             .into_any_element(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn table_col_shares_balance_short_and_long_columns_and_keep_empty_tables_even() {
+        let empty = crate::prose_engine::ProseEngine::from_markdown(
+            "|   |   |   |\n| --- | --- | --- |\n|   |   |   |\n",
+        );
+        let shares = compute_table_col_shares(empty.doc().child(0));
+        assert_eq!(shares.len(), 3);
+        assert!((shares.iter().sum::<f32>() - 1.0).abs() < 1e-4);
+        assert!((shares[0] - shares[1]).abs() < 1e-4);
+        assert!((shares[1] - shares[2]).abs() < 1e-4);
+
+        let api = crate::prose_engine::ProseEngine::from_markdown(
+            "| 参数 | 类型 | 必填 | 说明 |\n| --- | --- | --- | --- |\n| deviceId | string | 是 | 平台设备唯一标识，作为连接 MQTT 服务时的 clientId 与 username 使用 |\n",
+        );
+        let shares = compute_table_col_shares(api.doc().child(0));
+        assert_eq!(shares.len(), 4);
+        assert!((shares.iter().sum::<f32>() - 1.0).abs() < 1e-4);
+        assert!(
+            shares[3] > shares[2] * 3.0,
+            "description column should be substantially wider than short column: {shares:?}"
+        );
+        assert!(
+            shares[2] >= 0.10,
+            "short column must retain a readable minimum share: {shares:?}"
+        );
     }
 }
