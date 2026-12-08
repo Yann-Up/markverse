@@ -26,8 +26,9 @@ AppPublisher=MarkVerse
 AppPublisherURL=https://github.com/markverse-app/markverse
 AppSupportURL=https://github.com/markverse-app/markverse/issues
 AppUpdatesURL=https://github.com/markverse-app/markverse/releases
-DefaultDirName={autopf}\MarkVerse
+DefaultDirName={localappdata}\MarkVerse
 DefaultGroupName=MarkVerse
+DisableProgramGroupPage=yes
 AllowNoIcons=yes
 LicenseFile=..\LICENSE
 OutputDir={#OutputDir}
@@ -38,8 +39,8 @@ UninstallDisplayName=MarkVerse
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+ShowLanguageDialog=no
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ChangesAssociations=yes
@@ -48,8 +49,6 @@ RestartApplications=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
-Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
-Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
