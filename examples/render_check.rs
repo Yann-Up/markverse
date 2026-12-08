@@ -1162,6 +1162,7 @@ fn interactions(output: &str) {
         w.press(&shortcut("z"), c);
         assert_eq!(view.read(c).inspection(c).2.trim_end(), "# 真正的标题");
         w.click("appearance", c);
+        w.click(("settings-tab", 1usize), c);
         for mode_idx in 0usize..2 {
             w.within("appearance-mode").click(mode_idx, c);
             for i in 0usize..THEME_FAMILIES.len() {

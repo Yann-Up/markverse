@@ -4473,7 +4473,7 @@ accent = "#88c0d0"
                 }
             }
             CommandAction::OpenAppearance => {
-                self.settings_tab = 1;
+                self.settings_tab = 0;
                 self.show_panel(Panel::Appearance, w, c);
             }
             CommandAction::SetPalette(idx) => {

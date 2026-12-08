@@ -731,7 +731,7 @@ impl Workbench {
                                 .active(matches!(self.panel, Some(Panel::Appearance)))
                                 .on_click(cx.listener(
                                     |s, _, w, c| {
-                                        s.settings_tab = 1;
+                                        s.settings_tab = 0;
                                         s.show_panel(Panel::Appearance, w, c);
                                     },
                                 )),
@@ -3098,7 +3098,7 @@ impl Render for Workbench {
             .on_action(cx.listener(|s, _: &OpenReplace, w, c| s.open_replace(w, c)))
             .on_action(cx.listener(|s, _: &FolderSearch, w, c| s.open_folder_search(w, c)))
             .on_action(cx.listener(|s, _: &Appearance, w, c| {
-                s.settings_tab = 1;
+                s.settings_tab = 0;
                 s.show_panel(Panel::Appearance, w, c);
             }))
             .on_action(cx.listener(|s, _: &EditLink, w, c| s.open_link(w, c)))
