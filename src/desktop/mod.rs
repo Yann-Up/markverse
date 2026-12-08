@@ -171,6 +171,149 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("escape", Dismiss, Some("MarkVerse")),
     ]);
 }
+
+/// Convert a pressed GPUI [`Keystroke`] into a normalized GPUI binding string
+/// (e.g. `"ctrl-shift-m"`, `"f10"`), rejecting bare modifier presses or
+/// unmodified printable characters.
+pub(super) fn keystroke_to_binding(ks: &gpui::Keystroke) -> Option<String> {
+    let key = ks.key.to_ascii_lowercase();
+    if key.is_empty()
+        || matches!(
+            key.as_str(),
+            "control" | "shift" | "alt" | "platform" | "meta" | "super" | "fn" | "capslock"
+        )
+    {
+        return None;
+    }
+    let is_fn_key =
+        key.starts_with('f') && key.len() >= 2 && key[1..].bytes().all(|b| b.is_ascii_digit());
+    let has_primary_mod = ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt;
+    if !has_primary_mod && !is_fn_key {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if ks.modifiers.control {
+        parts.push("ctrl");
+    }
+    if ks.modifiers.platform {
+        parts.push("cmd");
+    }
+    if ks.modifiers.alt {
+        parts.push("alt");
+    }
+    if ks.modifiers.shift {
+        parts.push("shift");
+    }
+    let mut out = parts.join("-");
+    if !out.is_empty() {
+        out.push('-');
+    }
+    out.push_str(&key);
+    crate::preferences::valid_shortcut_binding(&out).then_some(out)
+}
+
+/// Live-apply user shortcut overrides in the `"MarkVerse"` key context without
+/// disturbing GPUI Kit or editor-internal bindings.
+pub(super) fn apply_custom_shortcuts(
+    overrides: &std::collections::BTreeMap<String, String>,
+    cx: &mut App,
+) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    static INTERNED: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    static PREV_BOUND: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
+
+    let intern = |raw: &str| -> &'static str {
+        let pool = INTERNED.get_or_init(|| Mutex::new(HashSet::new()));
+        if let Ok(mut set) = pool.lock() {
+            if let Some(&existing) = set.get(raw) {
+                return existing;
+            }
+            let leaked: &'static str = Box::leak(raw.to_owned().into_boxed_str());
+            set.insert(leaked);
+            return leaked;
+        }
+        ""
+    };
+
+    let prev_lock = PREV_BOUND.get_or_init(|| Mutex::new(Vec::new()));
+    let mut unbinds: Vec<KeyBinding> = Vec::new();
+
+    // Unbind all defaults for customizable actions plus any previously bound customs.
+    for spec in crate::preferences::CUSTOMIZABLE_SHORTCUTS {
+        unbinds.push(KeyBinding::new(
+            spec.default_win,
+            gpui::NoAction,
+            Some("MarkVerse"),
+        ));
+        if spec.default_mac != spec.default_win {
+            unbinds.push(KeyBinding::new(
+                spec.default_mac,
+                gpui::NoAction,
+                Some("MarkVerse"),
+            ));
+        }
+    }
+    if let Ok(prev) = prev_lock.lock() {
+        for &key in prev.iter() {
+            if !key.is_empty() {
+                unbinds.push(KeyBinding::new(key, gpui::NoAction, Some("MarkVerse")));
+            }
+        }
+    }
+    cx.bind_keys(unbinds);
+
+    // Re-bind every customizable action to its effective keystroke (override or default).
+    let mut bindings: Vec<KeyBinding> = Vec::new();
+    let mut bound_keys: Vec<&'static str> = Vec::new();
+    for spec in crate::preferences::CUSTOMIZABLE_SHORTCUTS {
+        let effective: &'static str = match overrides.get(spec.id) {
+            Some(custom) => intern(custom),
+            None => spec.platform_default(),
+        };
+        if effective.is_empty() {
+            continue;
+        }
+        bound_keys.push(effective);
+        let bind_one = |k: &'static str, out: &mut Vec<KeyBinding>| match spec.id {
+            "new_doc" => out.push(KeyBinding::new(k, NewDocument, Some("MarkVerse"))),
+            "open_doc" => out.push(KeyBinding::new(k, OpenDocument, Some("MarkVerse"))),
+            "save_doc" => out.push(KeyBinding::new(k, SaveDocument, Some("MarkVerse"))),
+            "close_doc" => out.push(KeyBinding::new(k, CloseDocument, Some("MarkVerse"))),
+            "command_palette" => out.push(KeyBinding::new(k, CommandPalette, Some("MarkVerse"))),
+            "folder_search" => out.push(KeyBinding::new(k, FolderSearch, Some("MarkVerse"))),
+            "toggle_sidebar" => out.push(KeyBinding::new(k, ToggleSidebar, Some("MarkVerse"))),
+            "ai_drawer" => out.push(KeyBinding::new(k, ToggleAiDrawer, Some("MarkVerse"))),
+            "find_replace" => out.push(KeyBinding::new(k, Search, Some("MarkVerse"))),
+            "settings" => out.push(KeyBinding::new(k, Appearance, Some("MarkVerse"))),
+            "toggle_source" => out.push(KeyBinding::new(k, ToggleSource, Some("MarkVerse"))),
+            "export_html" => out.push(KeyBinding::new(k, ExportHtml, Some("MarkVerse"))),
+            "paragraph_focus" => {
+                out.push(KeyBinding::new(k, ToggleParagraphFocus, Some("MarkVerse")))
+            }
+            "typewriter" => out.push(KeyBinding::new(k, ToggleTypewriter, Some("MarkVerse"))),
+            "quit" => out.push(KeyBinding::new(k, Quit, Some("MarkVerse"))),
+            _ => {}
+        };
+        bind_one(effective, &mut bindings);
+        // When using default (no user override), keep both cmd/ctrl aliases working cross-platform.
+        if !overrides.contains_key(spec.id) && spec.default_mac != spec.default_win {
+            let alt = if effective == spec.default_win {
+                spec.default_mac
+            } else {
+                spec.default_win
+            };
+            bind_one(alt, &mut bindings);
+            bound_keys.push(alt);
+        }
+    }
+    cx.bind_keys(bindings);
+
+    if let Ok(mut prev) = prev_lock.lock() {
+        *prev = bound_keys;
+    }
+}
 #[cfg(not(target_os = "windows"))]
 pub(super) fn dock_menu_items(lang: crate::preferences::UiLanguage) -> Vec<MenuItem> {
     let t = crate::i18n::t(lang);

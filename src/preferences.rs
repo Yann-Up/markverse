@@ -1,6 +1,172 @@
 //! Versioned, bounded settings; native migration uses a separate settings file.
 use crate::storage::{self, FileSnapshot};
-use std::{io, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, io, path::PathBuf, sync::Arc};
+
+/// Canonical descriptor for a user-customizable workbench shortcut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShortcutSpec {
+    pub id: &'static str,
+    pub default_win: &'static str,
+    pub default_mac: &'static str,
+}
+
+impl ShortcutSpec {
+    pub const fn platform_default(self) -> &'static str {
+        if cfg!(target_os = "macos") {
+            self.default_mac
+        } else {
+            self.default_win
+        }
+    }
+}
+
+/// All workbench shortcuts that users can customize in Settings → Shortcuts.
+pub const CUSTOMIZABLE_SHORTCUTS: &[ShortcutSpec] = &[
+    ShortcutSpec {
+        id: "new_doc",
+        default_win: "ctrl-n",
+        default_mac: "cmd-n",
+    },
+    ShortcutSpec {
+        id: "open_doc",
+        default_win: "ctrl-o",
+        default_mac: "cmd-o",
+    },
+    ShortcutSpec {
+        id: "save_doc",
+        default_win: "ctrl-s",
+        default_mac: "cmd-s",
+    },
+    ShortcutSpec {
+        id: "close_doc",
+        default_win: "ctrl-w",
+        default_mac: "cmd-w",
+    },
+    ShortcutSpec {
+        id: "command_palette",
+        default_win: "ctrl-p",
+        default_mac: "cmd-p",
+    },
+    ShortcutSpec {
+        id: "folder_search",
+        default_win: "ctrl-shift-f",
+        default_mac: "cmd-shift-f",
+    },
+    ShortcutSpec {
+        id: "toggle_sidebar",
+        default_win: "ctrl-\\",
+        default_mac: "cmd-\\",
+    },
+    ShortcutSpec {
+        id: "ai_drawer",
+        default_win: "ctrl-j",
+        default_mac: "cmd-j",
+    },
+    ShortcutSpec {
+        id: "find_replace",
+        default_win: "ctrl-f",
+        default_mac: "cmd-f",
+    },
+    ShortcutSpec {
+        id: "settings",
+        default_win: "ctrl-,",
+        default_mac: "cmd-,",
+    },
+    ShortcutSpec {
+        id: "toggle_source",
+        default_win: "ctrl-shift-m",
+        default_mac: "cmd-shift-m",
+    },
+    ShortcutSpec {
+        id: "export_html",
+        default_win: "ctrl-shift-e",
+        default_mac: "cmd-shift-e",
+    },
+    ShortcutSpec {
+        id: "paragraph_focus",
+        default_win: "f8",
+        default_mac: "f8",
+    },
+    ShortcutSpec {
+        id: "typewriter",
+        default_win: "f9",
+        default_mac: "f9",
+    },
+    ShortcutSpec {
+        id: "quit",
+        default_win: "ctrl-q",
+        default_mac: "cmd-q",
+    },
+];
+
+pub fn default_shortcut_binding(id: &str) -> Option<&'static str> {
+    CUSTOMIZABLE_SHORTCUTS
+        .iter()
+        .find(|s| s.id == id)
+        .map(|s| s.platform_default())
+}
+
+pub fn valid_shortcut_binding(raw: &str) -> bool {
+    let s = raw.trim();
+    !s.is_empty() && s.len() <= 40 && s.bytes().all(|b| b.is_ascii_graphic()) && !s.contains('=')
+}
+
+/// Format a GPUI keystroke string (e.g. `"ctrl-shift-m"`, `"cmd-\\"`, `"f8"`)
+/// into a human-friendly keycap label (`"Ctrl+Shift+M"` or `"⇧⌘M"`).
+pub fn format_shortcut_display(binding: &str) -> String {
+    let is_mac = cfg!(target_os = "macos");
+    let parts: Vec<&str> = binding.split('-').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return binding.to_owned();
+    }
+    // Handle trailing `-` key (e.g. `ctrl--` splits into `["ctrl"]` if filtered blindly).
+    let raw_ends_with_minus = binding.ends_with("--");
+    let mut mods = Vec::new();
+    let mut key_str = if raw_ends_with_minus {
+        "-".to_owned()
+    } else {
+        String::new()
+    };
+    let split_len = if raw_ends_with_minus {
+        parts.len()
+    } else {
+        parts.len().saturating_sub(1)
+    };
+    for &part in &parts[..split_len] {
+        match part {
+            "cmd" => mods.push(if is_mac { "⌘" } else { "Super" }),
+            "ctrl" => mods.push(if is_mac { "⌃" } else { "Ctrl" }),
+            "alt" => mods.push(if is_mac { "⌥" } else { "Alt" }),
+            "shift" => mods.push(if is_mac { "⇧" } else { "Shift" }),
+            _ => {}
+        }
+    }
+    if !raw_ends_with_minus && let Some(&last) = parts.last() {
+        key_str = match last {
+            "space" => "Space".into(),
+            "enter" => "Enter".into(),
+            "tab" => "Tab".into(),
+            "backspace" => "Backspace".into(),
+            "delete" => "Del".into(),
+            "up" => "↑".into(),
+            "down" => "↓".into(),
+            "left" => "←".into(),
+            "right" => "→".into(),
+            other if other.len() == 1 => other.to_ascii_uppercase(),
+            other if other.starts_with('f') && other[1..].chars().all(|c| c.is_ascii_digit()) => {
+                other.to_ascii_uppercase()
+            }
+            other => other.to_owned(),
+        };
+    }
+    if is_mac {
+        format!("{}{key_str}", mods.join(""))
+    } else if mods.is_empty() {
+        key_str
+    } else {
+        format!("{}+{key_str}", mods.join("+"))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppearanceMode {
@@ -526,6 +692,9 @@ pub struct Preferences {
     pub update_auto_check: bool,
     pub update_source: crate::updater::UpdateSource,
     pub update_include_prerelease: bool,
+
+    // ── Custom Keyboard Shortcuts (action_id -> GPUI keystroke string) ──────
+    pub shortcuts: BTreeMap<String, String>,
 }
 
 impl Default for Preferences {
@@ -569,6 +738,7 @@ impl Default for Preferences {
             update_auto_check: true,
             update_source: crate::updater::UpdateSource::GitHub,
             update_include_prerelease: true,
+            shortcuts: BTreeMap::new(),
         }
     }
 }
@@ -879,6 +1049,12 @@ impl Preferences {
                 "update_include_prerelease" => {
                     result.update_include_prerelease = value.parse().map_err(io::Error::other)?;
                 }
+                k if k.starts_with("shortcut.") => {
+                    let id = &k["shortcut.".len()..];
+                    if default_shortcut_binding(id).is_some() && valid_shortcut_binding(value) {
+                        result.shortcuts.insert(id.to_owned(), value.to_owned());
+                    }
+                }
                 _ => {
                     log::warn!("ignoring unknown preference key: {key}");
                 }
@@ -898,7 +1074,7 @@ impl Preferences {
         };
         let serif = prose_font == ProseFont::Serif;
         let system = self.appearance == AppearanceMode::System;
-        format!(
+        let mut out = format!(
             "markverse-appearance-v2\n\
 theme={}\n\
 appearance={}\n\
@@ -1015,8 +1191,17 @@ update_auto_check={}\n",
             self.external_change_policy.as_str(),
             self.multi_tab,
             self.update_auto_check,
-        )
-        .into()
+        );
+        for (id, binding) in &self.shortcuts {
+            if default_shortcut_binding(id).is_some() && valid_shortcut_binding(binding) {
+                out.push_str("shortcut.");
+                out.push_str(id);
+                out.push('=');
+                out.push_str(binding);
+                out.push('\n');
+            }
+        }
+        Arc::from(out)
     }
 }
 
@@ -1312,6 +1497,10 @@ mod tests {
             update_auto_check: false,
             update_source: crate::updater::UpdateSource::Cnb,
             update_include_prerelease: false,
+            shortcuts: BTreeMap::from([
+                ("new_doc".into(), "ctrl-alt-n".into()),
+                ("paragraph_focus".into(), "f10".into()),
+            ]),
         };
         let encoded = full.encode();
         assert_eq!(Preferences::parse(&encoded).unwrap(), full);

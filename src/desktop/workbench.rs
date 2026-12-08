@@ -181,6 +181,8 @@ pub struct Workbench {
     pub(super) update: UpdateUiState,
     pub(super) settings_tab: usize,
     pub(super) settings_scroll: ScrollHandle,
+    pub(super) recording_shortcut: Option<&'static str>,
+    pub(super) shortcut_conflict: Option<String>,
     pub(super) font_picker: Option<FontPickerTarget>,
     pub(super) font_picker_anchors: [std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>; 8],
     pub(super) font_picker_highlight: usize,
@@ -666,6 +668,8 @@ impl Workbench {
             update: UpdateUiState::default(),
             settings_tab: 0,
             settings_scroll: ScrollHandle::new(),
+            recording_shortcut: None,
+            shortcut_conflict: None,
             font_picker: None,
             font_picker_anchors: [
                 std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
@@ -1185,6 +1189,12 @@ impl Workbench {
         c.notify();
     }
     pub(super) fn dismiss(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        if self.recording_shortcut.is_some() {
+            self.recording_shortcut = None;
+            self.shortcut_conflict = None;
+            c.notify();
+            return;
+        }
         if self.font_picker.is_some() {
             self.font_picker = None;
             w.focus(&self.panel_focus, c);
@@ -2102,6 +2112,7 @@ impl Workbench {
             c,
         );
         super::apply_menus(self.prefs.language, c);
+        super::apply_custom_shortcuts(&self.prefs.shortcuts, c);
         self.sync_language_placeholders(w, c);
         self.sync_media_inputs_from_prefs(w, c);
         self.sync_ai_inputs_from_prefs(w, c);
@@ -2677,6 +2688,117 @@ impl Workbench {
 
     pub(super) fn set_update_auto_check(&mut self, on: bool, c: &mut Context<Self>) {
         self.prefs.update_auto_check = on;
+        c.notify();
+        self.persist_preferences(c);
+    }
+
+    pub(super) fn effective_shortcut(&self, id: &str) -> String {
+        self.prefs
+            .shortcuts
+            .get(id)
+            .cloned()
+            .or_else(|| preferences::default_shortcut_binding(id).map(str::to_owned))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn shortcut_label(&self, id: &str) -> &'static str {
+        let t = crate::i18n::t(self.prefs.language);
+        match id {
+            "new_doc" => t.sc_new_doc,
+            "open_doc" => t.sc_open_doc,
+            "save_doc" => t.sc_save_doc,
+            "close_doc" => t.close_doc,
+            "command_palette" => t.sc_command_palette,
+            "folder_search" => t.sc_folder_search,
+            "toggle_sidebar" => t.sc_toggle_sidebar,
+            "ai_drawer" => t.sc_ai_drawer,
+            "find_replace" => t.sc_find_replace,
+            "settings" => t.sc_settings,
+            "toggle_source" => t.sc_toggle_source,
+            "export_html" => t.sc_export_html,
+            "paragraph_focus" => t.sc_paragraph_focus,
+            "typewriter" => t.sc_typewriter,
+            "quit" => t.sc_quit_app,
+            _ => "",
+        }
+    }
+
+    pub(super) fn start_recording_shortcut(
+        &mut self,
+        id: &'static str,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        self.recording_shortcut = Some(id);
+        self.shortcut_conflict = None;
+        w.focus(&self.panel_focus, c);
+        c.notify();
+    }
+
+    pub(super) fn record_shortcut_keystroke(
+        &mut self,
+        ks: &gpui::Keystroke,
+        c: &mut Context<Self>,
+    ) {
+        let Some(target_id) = self.recording_shortcut else {
+            return;
+        };
+        if ks.key.eq_ignore_ascii_case("escape") {
+            self.recording_shortcut = None;
+            self.shortcut_conflict = None;
+            c.notify();
+            return;
+        }
+        let Some(binding) = super::keystroke_to_binding(ks) else {
+            return;
+        };
+        // Check for conflicts against all other customizable shortcuts.
+        for spec in preferences::CUSTOMIZABLE_SHORTCUTS {
+            if spec.id == target_id {
+                continue;
+            }
+            if self
+                .effective_shortcut(spec.id)
+                .eq_ignore_ascii_case(&binding)
+            {
+                let t = crate::i18n::t(self.prefs.language);
+                self.shortcut_conflict = Some(format!(
+                    "{} {}",
+                    t.sc_conflict_prefix,
+                    self.shortcut_label(spec.id)
+                ));
+                c.notify();
+                return;
+            }
+        }
+        if preferences::default_shortcut_binding(target_id)
+            .is_some_and(|def| def.eq_ignore_ascii_case(&binding))
+        {
+            self.prefs.shortcuts.remove(target_id);
+        } else {
+            self.prefs.shortcuts.insert(target_id.to_owned(), binding);
+        }
+        self.recording_shortcut = None;
+        self.shortcut_conflict = None;
+        super::apply_custom_shortcuts(&self.prefs.shortcuts, c);
+        c.notify();
+        self.persist_preferences(c);
+    }
+
+    pub(super) fn reset_shortcut(&mut self, id: &str, c: &mut Context<Self>) {
+        self.prefs.shortcuts.remove(id);
+        self.recording_shortcut = None;
+        self.shortcut_conflict = None;
+        super::apply_custom_shortcuts(&self.prefs.shortcuts, c);
+        c.notify();
+        self.persist_preferences(c);
+    }
+
+    pub(super) fn reset_all_shortcuts(&mut self, c: &mut Context<Self>) {
+        self.prefs.shortcuts.clear();
+        self.recording_shortcut = None;
+        self.shortcut_conflict = None;
+        super::apply_custom_shortcuts(&self.prefs.shortcuts, c);
         c.notify();
         self.persist_preferences(c);
     }

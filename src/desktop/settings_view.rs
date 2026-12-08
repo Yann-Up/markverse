@@ -1,4 +1,4 @@
-use super::assets::icon;
+use super::assets::{icon, language_flag_asset};
 use super::theme::{
     Palette, all_theme_families, curated_code_fonts, curated_prose_fonts, curated_ui_fonts,
     default_mono_font, default_prose_font, default_serif_font, default_ui_font, installed_fonts,
@@ -692,6 +692,8 @@ impl Workbench {
                     .on_click(cx.listener(move |s, _, _, c| {
                         s.settings_tab = idx;
                         s.font_picker = None;
+                        s.recording_shortcut = None;
+                        s.shortcut_conflict = None;
                         s.settings_scroll.set_offset(point(px(0.), px(0.)));
                         if idx == 6
                             && s.update.fetched_source.is_none()
@@ -737,6 +739,7 @@ impl Workbench {
                     self.font_picker_anchors[FontPickerTarget::Language.index()].clone(),
                     fp,
                 )
+                .leading_image(language_flag_asset(self.prefs.language))
                 .width(184.)
                 .on_click(cx.listener(|s, _, w, c| {
                     s.toggle_font_picker(FontPickerTarget::Language, w, c);
@@ -2112,51 +2115,151 @@ impl Workbench {
                 }
             }
             5 => {
-                // ── Tab 5: 快捷键（全局导航、写作编辑与文档操作速查）────────────
-                let mod_key = if cfg!(target_os = "macos") {
-                    "⌘"
-                } else {
-                    "Ctrl+"
-                };
-                let shortcuts: [(&str, String); 15] = [
-                    (t.sc_new_doc, format!("{mod_key}N")),
-                    (t.sc_open_doc, format!("{mod_key}O")),
-                    (t.sc_save_doc, format!("{mod_key}S")),
-                    (t.close_doc, format!("{mod_key}W")),
-                    (t.sc_command_palette, format!("{mod_key}P")),
-                    (t.sc_toggle_sidebar, format!("{mod_key}\\")),
-                    (t.sc_ai_drawer, format!("{mod_key}J")),
-                    (t.sc_inline_ai, format!("{mod_key}Shift+K")),
-                    (t.ghost_next_sentence, "Alt+\\".into()),
-                    (t.sc_find_replace, format!("{mod_key}F")),
-                    (t.sc_settings, format!("{mod_key},")),
-                    (t.sc_toggle_source, format!("{mod_key}Shift+M")),
-                    (t.sc_export_html, format!("{mod_key}Shift+E")),
-                    (t.sc_paragraph_focus, "F8".into()),
-                    (t.sc_typewriter, "F9".into()),
-                ];
-
-                let mut grid = div().flex().flex_wrap().gap(px(8.)).pt(px(8.));
-                for (name, key) in shortcuts {
-                    grid = grid.child(
+                // ── Tab 5: 快捷键（点击录制自定义组合键 · 冲突检测 · 立即生效）──
+                let has_overrides = !self.prefs.shortcuts.is_empty();
+                let top_bar = div()
+                    .w_full()
+                    .pt(px(6.))
+                    .pb(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
                         div()
-                            .w(px(252.))
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .text_color(rgb(fp.muted))
+                            .child(t.sc_record_hint),
+                    )
+                    .when(has_overrides, |d| {
+                        d.child(
+                            UiButton::new("sc-reset-all", t.sc_reset_all, fp)
+                                .scale(ButtonScale::Sm)
+                                .tone(ButtonTone::Ghost)
+                                .icon("refresh")
+                                .on_click(cx.listener(|s, _, _, c| s.reset_all_shortcuts(c))),
+                        )
+                    });
+
+                let mut sc_group = setting_group("set-grp-shortcuts-list", None);
+                let specs = crate::preferences::CUSTOMIZABLE_SHORTCUTS;
+                let total = specs.len();
+                for (idx, spec) in specs.iter().enumerate() {
+                    let id = spec.id;
+                    let name = self.shortcut_label(id);
+                    let effective = self.effective_shortcut(id);
+                    let display = crate::preferences::format_shortcut_display(&effective);
+                    let is_custom = self.prefs.shortcuts.contains_key(id);
+                    let is_recording = self.recording_shortcut == Some(id);
+
+                    let keycap_btn: AnyElement = if is_recording {
+                        div()
+                            .id(("sc-rec", idx))
                             .px(px(10.))
-                            .py(px(7.))
-                            .rounded(px(7.))
-                            .bg(Hsla {
-                                a: if fp.dark { 0.45 } else { 0.65 },
-                                ..rgb(base.rail).into()
+                            .py(px(4.))
+                            .rounded(px(6.))
+                            .bg(fp.accent_soft(if fp.dark { 0.28 } else { 0.16 }))
+                            .border_1()
+                            .border_color(rgb(fp.accent))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(fp.accent))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|s, _, _, c| {
+                                s.recording_shortcut = None;
+                                s.shortcut_conflict = None;
+                                c.notify();
+                            }))
+                            .child(t.sc_recording_prompt)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id(("sc-key", idx))
+                            .px(px(4.))
+                            .py(px(2.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                s.bg(Hsla {
+                                    a: if fp.dark { 0.12 } else { 0.06 },
+                                    ..rgb(fp.ink).into()
+                                })
                             })
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(div().text_size(px(12.)).text_color(rgb(fp.ink)).child(name))
-                            .child(UiKbd::new(key, fp).keycap()),
-                    );
+                            .on_click(cx.listener(move |s, _, w, c| {
+                                s.start_recording_shortcut(id, w, c);
+                            }))
+                            .child(UiKbd::new(display, fp).keycap())
+                            .into_any_element()
+                    };
+
+                    let mut row = div()
+                        .w_full()
+                        .py(px(9.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(rgb(fp.ink))
+                                        .child(name),
+                                )
+                                .when(is_custom, |d| {
+                                    d.child(div().size(px(6.)).rounded_full().bg(rgb(fp.accent)))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .when(is_custom && !is_recording, |d| {
+                                    d.child(
+                                        UiButton::new(("sc-reset-one", idx), t.sc_reset_one, fp)
+                                            .scale(ButtonScale::Sm)
+                                            .tone(ButtonTone::Ghost)
+                                            .on_click(cx.listener(move |s, _, _, c| {
+                                                s.reset_shortcut(id, c);
+                                            })),
+                                    )
+                                })
+                                .child(keycap_btn),
+                        );
+                    if idx + 1 < total {
+                        row = row.border_b_1().border_color(Hsla {
+                            a: 0.45,
+                            ..rgb(fp.edge).into()
+                        });
+                    }
+                    sc_group = sc_group.child(row);
                 }
 
-                body = body.child(grid);
+                body = body.child(top_bar);
+                if let Some(ref conflict) = self.shortcut_conflict {
+                    body = body.child(
+                        div().pb(px(8.)).child(
+                            UiInlineNotice::new(
+                                "sc-conflict-notice",
+                                FeedbackTone::Error,
+                                conflict.clone(),
+                                fp,
+                            )
+                            .on_dismiss(cx.listener(|s, _, _, c| {
+                                s.shortcut_conflict = None;
+                                c.notify();
+                            })),
+                        ),
+                    );
+                }
+                body = body.child(sc_group);
             }
             _ => {
                 // ── Tab 7: 软件更新（更新源切换、下载校验与版本更新日志）────────
@@ -2749,10 +2852,17 @@ impl Workbench {
                     FontMenuRow::Hint(h) => SelectEntry::Hint(h),
                     FontMenuRow::Item(item) => {
                         let weak_item = weak.clone();
+                        let leading_image = match &item.action {
+                            FontOptionAction::Language(lang) => {
+                                Some(language_flag_asset(*lang).into())
+                            }
+                            _ => None,
+                        };
                         let action = item.action;
                         SelectEntry::Item {
                             label: item.label,
                             hint: item.hint,
+                            leading_image,
                             preview_font: item.preview_font,
                             selected: item.selected,
                             on_select: Rc::new(move |w, c| {
@@ -2823,6 +2933,11 @@ impl Workbench {
             .key_context("MarkVerseModal")
             .on_action(cx.listener(|s, _: &super::Dismiss, w, c| s.dismiss(w, c)))
             .on_key_down(cx.listener(|s, event: &KeyDownEvent, w, c| {
+                if s.recording_shortcut.is_some() {
+                    s.record_shortcut_keystroke(&event.keystroke, c);
+                    c.stop_propagation();
+                    return;
+                }
                 if s.font_picker.is_none() {
                     return;
                 }
