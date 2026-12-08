@@ -12,7 +12,39 @@
 //!   untouched in the ProseMirror document.
 
 use super::{theme::Palette, writer::Writer};
-use gpui_kit::{component::ActiveTheme, prelude::*, *};
+use gpui_kit::{
+    component::{ActiveTheme, scroll::ScrollableElement},
+    prelude::*,
+    *,
+};
+
+/// Horizontally scrollable container that renders a native draggable horizontal
+/// scrollbar whenever its content overflows, without hijacking vertical page scroll.
+#[derive(IntoElement)]
+struct MathHorizontalScroll {
+    id: ElementId,
+    content: Div,
+}
+
+impl RenderOnce for MathHorizontalScroll {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let handle = window
+            .use_keyed_state(self.id.clone(), cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
+        div()
+            .relative()
+            .w_full()
+            .child(
+                self.content
+                    .id(self.id)
+                    .w_full()
+                    .overflow_x_scroll()
+                    .track_scroll(&handle),
+            )
+            .horizontal_scrollbar(&handle)
+    }
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // AST
@@ -1716,10 +1748,8 @@ pub(super) fn render_math_block_preview(
     };
 
     let mut body = div()
-        .id(("math-scroll", node_pos))
-        .w_full()
-        .overflow_x_scroll()
-        .py(px(6.))
+        .pt(px(6.))
+        .pb(px(14.))
         .flex()
         .flex_col()
         .items_start()
@@ -1793,7 +1823,10 @@ pub(super) fn render_math_block_preview(
                     }
                 }))
         })
-        .child(body)
+        .child(MathHorizontalScroll {
+            id: ElementId::from(("math-scroll", node_pos)),
+            content: body,
+        })
         .when(!writer.read_only, |d| {
             d.child(
                 div()
@@ -1841,11 +1874,9 @@ pub(super) fn render_math_live_preview(
     };
 
     let mut body = div()
-        .id(("math-live-scroll", node_pos))
-        .w_full()
-        .overflow_x_scroll()
         .px(px(14.))
-        .py(px(10.))
+        .pt(px(10.))
+        .pb(px(14.))
         .bg(rgb(p.paper))
         .border_t_1()
         .border_color(Hsla {
@@ -1886,7 +1917,11 @@ pub(super) fn render_math_live_preview(
         }
     }
 
-    body.into_any_element()
+    MathHorizontalScroll {
+        id: ElementId::from(("math-live-scroll", node_pos)),
+        content: body,
+    }
+    .into_any_element()
 }
 
 /// Render an inline math expression (`$ ... $`) as a compact 2D math box suitable
