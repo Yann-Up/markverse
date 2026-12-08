@@ -364,13 +364,13 @@ pub fn heading_rules(schema: &Schema, levels: &[u64]) -> Vec<InputRule> {
         .collect()
 }
 
-/// `---`, `___ ` or `*** `: a horizontal rule.
+/// `--- `, `___ ` or `*** `: a horizontal rule.
 pub fn horizontal_rule_rules(schema: &Schema) -> Vec<InputRule> {
     schema
         .node_type("horizontalRule")
         .map(|ty| {
             vec![node_input_rule(
-                regex(r"^(?:---|\u{2014}-|___\s|\*\*\*\s)$"),
+                regex(r"^(?:---|\u{2014}-|___|\*\*\*)\s$"),
                 ty,
                 None,
             )]

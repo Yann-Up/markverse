@@ -469,6 +469,16 @@ impl ProseEngine {
     /// Dispatch a ProseMirror key event (e.g. `KeyEvent::new("Enter")`, `Shift+Tab`, etc.).
     pub fn handle_key_event(&mut self, event: &KeyEvent) -> bool {
         self.cancel_preedit();
+        if event.key == "Enter"
+            && !event.shift
+            && !event.ctrl
+            && !event.alt
+            && !event.meta
+            && !event.mod_key
+            && self.try_enter_horizontal_rule()
+        {
+            return true;
+        }
         for plugin in self.state.plugins() {
             let mut produced: Vec<Transaction> = Vec::new();
             let handled = plugin.handle_key_down(&self.state, event, &mut |tr| {
@@ -485,6 +495,69 @@ impl ProseEngine {
             }
         }
         false
+    }
+
+    /// Convert a paragraph containing only a thematic-break marker (`---`, `___`,
+    /// `***`, `—-`, or 3+ repeated `-`/`_`/`*`) into a `horizontalRule` followed
+    /// by a fresh paragraph when the user presses Enter.
+    fn try_enter_horizontal_rule(&mut self) -> bool {
+        let sel = self.state.selection();
+        if !sel.empty() {
+            return false;
+        }
+        let head = sel.head();
+        let Ok(rpos) = self.state.doc().resolve(head) else {
+            return false;
+        };
+        if rpos.depth < 1 || rpos.parent().ty().name() != "paragraph" || head < rpos.end(rpos.depth)
+        {
+            return false;
+        }
+        let text = rpos.parent().text_content();
+        let trimmed = text.trim();
+        let is_rule = trimmed == "\u{2014}-"
+            || (trimmed.len() >= 3
+                && (trimmed.bytes().all(|b| b == b'-')
+                    || trimmed.bytes().all(|b| b == b'_')
+                    || trimmed.bytes().all(|b| b == b'*')));
+        if !is_rule {
+            return false;
+        }
+        let schema = self.state.schema();
+        let (Some(hr_ty), Some(para_ty)) = (
+            schema.node_type("horizontalRule"),
+            schema.node_type("paragraph"),
+        ) else {
+            return false;
+        };
+        let parent_depth = rpos.depth - 1;
+        let idx = rpos.index(parent_depth);
+        if !rpos
+            .node(parent_depth)
+            .can_replace_with(idx, idx + 1, &hr_ty, None)
+        {
+            return false;
+        }
+        let (Ok(hr), Ok(para)) = (
+            hr_ty.create(None, Fragment::empty(), vec![]),
+            para_ty.create(None, Fragment::empty(), vec![]),
+        ) else {
+            return false;
+        };
+        let from = rpos.before(rpos.depth);
+        let to = rpos.after(rpos.depth);
+        let hr_size = hr.node_size();
+        let mut tr = self.state.tr();
+        tr.set_origin(TransactionOrigin::Input);
+        if tr
+            .replace_with(from, to, Fragment::from(vec![hr, para]))
+            .is_err()
+        {
+            return false;
+        }
+        let caret = (from + hr_size + 1).min(tr.doc().content().size());
+        tr.set_selection(TextSelection::create(tr.doc(), caret, None));
+        self.apply(tr)
     }
 
     /// Convenience key dispatcher parsing strings like `"Enter"`, `"Tab"`, `"Shift-Tab"`, `"Backspace"`.
@@ -5159,5 +5232,39 @@ mod tests {
         // Single undo restores the horizontal rule cleanly.
         assert!(eng.undo());
         assert!(eng.to_markdown().contains("---"));
+    }
+
+    #[test]
+    fn horizontal_rule_requires_space_or_enter_and_never_fires_on_bare_dashes() {
+        // Bare `---` stays plain text until Space or Enter confirms it.
+        let mut eng = ProseEngine::from_markdown("");
+        for ch in ["-", "-", "-"] {
+            assert!(eng.insert_text(ch));
+        }
+        assert_eq!(eng.doc().child(0).ty().name(), "paragraph");
+        assert_eq!(eng.doc().child(0).text_content(), "---");
+
+        // Pressing Enter converts `---` into a horizontalRule + fresh paragraph below.
+        assert!(eng.handle_key("Enter"));
+        assert_eq!(eng.doc().child(0).ty().name(), "horizontalRule");
+        assert_eq!(eng.doc().child(1).ty().name(), "paragraph");
+        assert!(eng.insert_text("Next"));
+        assert_eq!(eng.doc().child(1).text_content(), "Next");
+
+        // Typing `--- ` (with trailing space) also converts to horizontalRule.
+        let mut eng_space = ProseEngine::from_markdown("");
+        for ch in ["-", "-", "-", " "] {
+            assert!(eng_space.insert_text(ch));
+        }
+        assert_eq!(eng_space.doc().child(0).ty().name(), "horizontalRule");
+
+        // `___` and `***` with Enter also convert cleanly.
+        let mut eng_stars = ProseEngine::from_markdown("");
+        for ch in ["*", "*", "*"] {
+            assert!(eng_stars.insert_text(ch));
+        }
+        assert_eq!(eng_stars.doc().child(0).ty().name(), "paragraph");
+        assert!(eng_stars.handle_key("Enter"));
+        assert_eq!(eng_stars.doc().child(0).ty().name(), "horizontalRule");
     }
 }
