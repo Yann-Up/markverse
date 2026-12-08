@@ -2,16 +2,16 @@ use super::ui::{FeedbackTone, UiTextField, UiToast};
 use super::workbench::{Panel, UpdateDownloadState};
 use super::*;
 use assets::icon;
-use gpui_kit::base::Selectable;
 use gpui_kit::base::motion::{self, Presence, Transition};
+use gpui_kit::base::Selectable;
 use gpui_kit::{
     component::{
-        ActiveTheme, Sizable, TitleBar,
         button::{Button, ButtonVariants},
         collapsible::Collapsible,
         resize_handle,
         scroll::ScrollableElement,
         spinner::Spinner,
+        ActiveTheme, Sizable, TitleBar,
     },
     prelude::*,
 };
@@ -977,23 +977,7 @@ impl Workbench {
         };
         let writer_ref = writer.read(cx);
         let is_prose = writer_ref.uses_prose_canvas();
-        let headings: Vec<(usize, u8, String)> = if is_prose {
-            writer_ref.prose.headings()
-        } else {
-            let source = writer_ref.editor.document.source();
-            writer_ref
-                .editor
-                .projection()
-                .lines()
-                .iter()
-                .filter(|l| l.heading > 0)
-                .filter_map(|l| {
-                    source
-                        .get(l.content.clone())
-                        .map(|text| (l.content.start, l.heading, text.to_owned()))
-                })
-                .collect()
-        };
+        let headings = writer_ref.cached_headings();
         let head = if is_prose {
             writer_ref.active_prose_pos()
         } else {
@@ -2153,7 +2137,7 @@ impl Workbench {
         let dirty = tab.dirty(cx);
         let source_mode = writer.editor.source_mode();
         let read_only = writer.read_only;
-        let stats = crate::document::count_document_stats(source);
+        let (stats, has_crlf) = writer.document_stats_and_crlf();
         let t = crate::i18n::t(self.prefs.language);
         let words_label = t.words_count(stats.words, stats.cjk_chars == 0 && stats.latin_words > 0);
 
@@ -2211,11 +2195,7 @@ impl Workbench {
                     crate::storage::format_timestamp(modified),
                 ));
             }
-            let eol = if source.contains("\r\n") {
-                "CRLF"
-            } else {
-                "LF"
-            };
+            let eol = if has_crlf { "CRLF" } else { "LF" };
             meta_rows.push((
                 t.doc_info_size.to_owned(),
                 format!(
@@ -3258,7 +3238,10 @@ impl Render for Workbench {
                                         },
                                     ),
                             )
-                            .when(self.search_open, |d| d.child(self.search_view(cx))),
+                            .when(self.search_open, |d| d.child(self.search_view(cx)))
+                            .when(!self.focus_mode, |d| {
+                                d.child(self.footer(chrome_opacity, wide_canvas, has_headings, cx))
+                            }),
                     )
                     .when(ai_drawer_w > 0.5, |d| {
                         d.child(
@@ -3275,9 +3258,6 @@ impl Render for Workbench {
                         )
                     }),
             )
-            .when(!self.focus_mode, |d| {
-                d.child(self.footer(chrome_opacity, wide_canvas, has_headings, cx))
-            })
             .when(
                 self.sidebar && !self.focus_mode && !has_panel && sidebar_w > 0.5,
                 |d| {
@@ -3285,7 +3265,7 @@ impl Render for Workbench {
                         div()
                             .absolute()
                             .top(px(4.))
-                            .bottom(px(26.))
+                            .bottom_0()
                             .left(px(sidebar_w))
                             .w(px(1.))
                             .child(
