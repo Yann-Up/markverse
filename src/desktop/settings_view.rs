@@ -2605,7 +2605,7 @@ impl Workbench {
                         .max_h(px(280.))
                         .overflow_y_scroll()
                         .track_scroll(&self.update_changelog_scroll)
-                        .pr(px(6.))
+                        .pr(px(14.))
                         .flex()
                         .flex_col();
                     for (idx, rel) in visible_releases.into_iter().enumerate() {
@@ -2744,6 +2744,7 @@ impl Workbench {
                         changelog_list = changelog_list.child(
                             div()
                                 .w_full()
+                                .flex_shrink_0()
                                 .when(idx + 1 < rel_count, |d| {
                                     d.border_b_1().border_color(Hsla {
                                         a: 0.45,
@@ -2760,10 +2761,30 @@ impl Workbench {
                                 ),
                         );
                     }
+                    let changelog_scroll = self.update_changelog_scroll.clone();
                     changelog_group = changelog_group.child(
                         div()
                             .relative()
                             .w_full()
+                            .overflow_hidden()
+                            .on_scroll(move |ev, window, cx| {
+                                let max_y = changelog_scroll.max_offset().y;
+                                if max_y <= px(0.) {
+                                    return;
+                                }
+                                let delta_y = ev.delta.pixel_delta(window.line_height()).y;
+                                if delta_y == px(0.) {
+                                    return;
+                                }
+                                let cur_y = changelog_scroll.offset().y;
+                                let at_top_going_up =
+                                    delta_y > px(0.) && cur_y >= delta_y - px(0.5);
+                                let at_bottom_going_down =
+                                    delta_y < px(0.) && cur_y <= -max_y + delta_y + px(0.5);
+                                if !at_top_going_up && !at_bottom_going_down {
+                                    cx.stop_propagation();
+                                }
+                            })
                             .child(changelog_list)
                             .vertical_scrollbar(&self.update_changelog_scroll),
                     );
