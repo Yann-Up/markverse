@@ -2466,13 +2466,12 @@ impl Writer {
             return;
         }
         if self.is_prose_mode() {
-            let pos = self
-                .selected_image
-                .take()
-                .or_else(|| self.prose.active_top_level_block_pos());
-            if let Some(pos) = pos
-                && self.prose.insert_paragraph_before_block(pos)
-            {
+            let ok = if let Some(img_pos) = self.selected_image.take() {
+                self.prose.insert_paragraph_before_block(img_pos)
+            } else {
+                self.prose.insert_paragraph_before_active()
+            };
+            if ok {
                 self.after_prose_edit(window, cx);
             }
             return;
@@ -2494,13 +2493,12 @@ impl Writer {
             return;
         }
         if self.is_prose_mode() {
-            let pos = self
-                .selected_image
-                .take()
-                .or_else(|| self.prose.active_top_level_block_pos());
-            if let Some(pos) = pos
-                && self.prose.continue_after_block(pos)
-            {
+            let ok = if let Some(img_pos) = self.selected_image.take() {
+                self.prose.continue_after_block(img_pos)
+            } else {
+                self.prose.insert_paragraph_after_active()
+            };
+            if ok {
                 self.after_prose_edit(window, cx);
             }
             return;
@@ -2516,52 +2514,85 @@ impl Writer {
         self.changed(window, cx);
     }
 
-    pub(super) fn delete_current_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only {
-            return;
-        }
-        if self.is_prose_mode() {
-            let pos = self
-                .selected_image
-                .take()
-                .or_else(|| self.prose.active_top_level_block_pos());
-            if let Some(pos) = pos
-                && self.prose.delete_block_at(pos)
-            {
-                self.after_prose_edit(window, cx);
-            }
-            return;
-        }
-        let head = self.editor.document.selection().head;
-        let src = self.editor.document.source();
-        let clamped = head.min(src.len());
-        let line_start = src[..clamped].rfind('\n').map(|i| i + 1).unwrap_or(0);
-        let line_end = src[clamped..]
-            .find('\n')
-            .map(|i| clamped + i + 1)
-            .unwrap_or(src.len());
-        let _ = self.editor.document.select(Selection {
-            anchor: line_start,
-            head: line_end,
-        });
-        let _ = self.editor.insert("");
-        self.changed(window, cx);
-    }
-
-    pub(super) fn trigger_paste(
+    pub(super) fn paste_from_clipboard(
         &mut self,
         plain: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        w: &mut Window,
+        c: &mut Context<Self>,
     ) {
         if self.read_only {
             return;
         }
-        window.focus(&self.focus, cx);
+        let Some(item) = c.read_from_clipboard() else {
+            return;
+        };
         if plain {
-            window.dispatch_action(Box::new(PastePlainText), cx);
-        } else {
-            window.dispatch_action(Box::new(Paste), cx);
+            if let Some(text) = item.text() {
+                self.slash = None;
+                if self.is_prose_mode() {
+                    if self.prose.paste_plain_text(&text) {
+                        self.after_prose_edit(w, c);
+                    }
+                } else {
+                    self.caret_placed = true;
+                    let _ = self.editor.insert(&text);
+                    self.changed(w, c);
+                }
+            }
+            return;
+        }
+        // 1. Clipboard bitmap image (e.g. screenshot / copied image)
+        for entry in item.entries() {
+            if let ClipboardEntry::Image(img) = entry
+                && !img.bytes.is_empty()
+                && let Some(format) =
+                    crate::media::MediaFormat::sniff(&img.bytes, None).or(match img.format {
+                        ImageFormat::Png => Some(crate::media::MediaFormat::Png),
+                        ImageFormat::Jpeg => Some(crate::media::MediaFormat::Jpeg),
+                        ImageFormat::Webp => Some(crate::media::MediaFormat::Webp),
+                        ImageFormat::Gif => Some(crate::media::MediaFormat::Gif),
+                        ImageFormat::Svg => Some(crate::media::MediaFormat::Svg),
+                        _ => None,
+                    })
+            {
+                self.slash = None;
+                c.emit(Changed::PasteImage(crate::media::ImagePayload {
+                    bytes: img.bytes.clone(),
+                    format,
+                    alt: String::new(),
+                    original_name: None,
+                }));
+                return;
+            }
+        }
+        // 2. Copied image file(s) from Finder / File Explorer
+        let mut pasted_images = Vec::new();
+        for entry in item.entries() {
+            if let ClipboardEntry::ExternalPaths(ext) = entry {
+                for path in ext.paths() {
+                    if crate::media::is_image_path(path) {
+                        pasted_images.push(path.clone());
+                    }
+                }
+            }
+        }
+        if !pasted_images.is_empty() {
+            self.slash = None;
+            c.emit(Changed::PasteImageFiles(pasted_images));
+            return;
+        }
+        // 3. Standard text / rich Markdown paste
+        if let Some(text) = item.text() {
+            self.slash = None;
+            if self.is_prose_mode() {
+                if self.prose.paste_text(&text) {
+                    self.after_prose_edit(w, c);
+                }
+                return;
+            }
+            self.caret_placed = true;
+            let _ = self.editor.insert(&text);
+            self.changed(w, c);
         }
     }
 
@@ -3309,68 +3340,7 @@ impl Render for Writer {
             }))
             .on_action(cx.listener(|s, _: &Copy, w, c| s.copy(false, w, c)))
             .on_action(cx.listener(|s, _: &Cut, w, c| s.copy(true, w, c)))
-            .on_action(cx.listener(|s, _: &Paste, w, c| {
-                if s.read_only {
-                    return;
-                }
-                let Some(item) = c.read_from_clipboard() else {
-                    return;
-                };
-                // 1. Clipboard bitmap image (e.g. screenshot / copied image)
-                for entry in item.entries() {
-                    if let ClipboardEntry::Image(img) = entry
-                        && !img.bytes.is_empty()
-                        && let Some(format) = crate::media::MediaFormat::sniff(&img.bytes, None).or(
-                            match img.format {
-                                ImageFormat::Png => Some(crate::media::MediaFormat::Png),
-                                ImageFormat::Jpeg => Some(crate::media::MediaFormat::Jpeg),
-                                ImageFormat::Webp => Some(crate::media::MediaFormat::Webp),
-                                ImageFormat::Gif => Some(crate::media::MediaFormat::Gif),
-                                ImageFormat::Svg => Some(crate::media::MediaFormat::Svg),
-                                _ => None,
-                            },
-                        )
-                    {
-                        s.slash = None;
-                        c.emit(Changed::PasteImage(crate::media::ImagePayload {
-                            bytes: img.bytes.clone(),
-                            format,
-                            alt: String::new(),
-                            original_name: None,
-                        }));
-                        return;
-                    }
-                }
-                // 2. Copied image file(s) from Finder / File Explorer
-                let mut pasted_images = Vec::new();
-                for entry in item.entries() {
-                    if let ClipboardEntry::ExternalPaths(ext) = entry {
-                        for path in ext.paths() {
-                            if crate::media::is_image_path(path) {
-                                pasted_images.push(path.clone());
-                            }
-                        }
-                    }
-                }
-                if !pasted_images.is_empty() {
-                    s.slash = None;
-                    c.emit(Changed::PasteImageFiles(pasted_images));
-                    return;
-                }
-                // 3. Standard text / Markdown paste
-                if let Some(text) = item.text() {
-                    s.slash = None;
-                    if s.is_prose_mode() {
-                        if s.prose.paste_text(&text) {
-                            s.after_prose_edit(w, c);
-                        }
-                        return;
-                    }
-                    s.caret_placed = true;
-                    let _ = s.editor.insert(&text);
-                    s.changed(w, c);
-                }
-            }))
+            .on_action(cx.listener(|s, _: &Paste, w, c| s.paste_from_clipboard(false, w, c)))
             .on_action(cx.listener(|s, _: &Undo, w, c| s.history(false, w, c)))
             .on_action(cx.listener(|s, _: &Redo, w, c| s.history(true, w, c)))
             .on_action(cx.listener(|s, _: &Bold, w, c| s.format("**", w, c)))
@@ -3387,23 +3357,9 @@ impl Render for Writer {
             .on_action(cx.listener(|s, _: &HeadingSix, w, c| s.heading_level(6, w, c)))
             .on_action(cx.listener(|s, _: &MoveBlockUp, w, c| s.move_active_block(true, w, c)))
             .on_action(cx.listener(|s, _: &MoveBlockDown, w, c| s.move_active_block(false, w, c)))
-            .on_action(cx.listener(|s, _: &PastePlainText, w, c| {
-                if s.read_only {
-                    return;
-                }
-                if let Some(text) = c.read_from_clipboard().and_then(|item| item.text()) {
-                    s.slash = None;
-                    if s.is_prose_mode() {
-                        if s.prose.paste_plain_text(&text) {
-                            s.after_prose_edit(w, c);
-                        }
-                    } else {
-                        s.caret_placed = true;
-                        let _ = s.editor.insert(&text);
-                        s.changed(w, c);
-                    }
-                }
-            }))
+            .on_action(
+                cx.listener(|s, _: &PastePlainText, w, c| s.paste_from_clipboard(true, w, c)),
+            )
             .on_action(cx.listener(|s, _: &InlineAi, w, c| s.open_inline_ai(None, w, c)))
             .on_action(cx.listener(|s, _: &GhostContinue, w, c| s.trigger_ghost_continue(w, c)));
         let pad_top = if self.typewriter && !self.read_only {

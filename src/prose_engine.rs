@@ -913,8 +913,13 @@ impl ProseEngine {
             return self.selected_text();
         }
         let schema = self.state.schema();
-        // If slice holds inline nodes directly (single-block inline selection), wrap in a paragraph
-        let first_is_inline = slice.content.first_child().is_some_and(|c| c.is_inline());
+        // Wrap partial slices whose top children require a container node
+        // (inline text -> paragraph, listItem -> bulletList/orderedList,
+        // taskItem -> taskList, tableRow -> table) so Markdown serialization
+        // never silently falls back to plain text.
+        let first_child = slice.content.first_child();
+        let first_is_inline = first_child.is_some_and(|c| c.is_inline());
+        let first_name = first_child.map(|c| c.ty().name()).unwrap_or("");
         let fragment = if first_is_inline {
             let Some(para) = schema
                 .node_type("paragraph")
@@ -923,6 +928,41 @@ impl ProseEngine {
                 return self.selected_text();
             };
             Fragment::from(para)
+        } else if first_name == "listItem" {
+            let parent_list_type: &'static str = doc
+                .resolve(sel.from())
+                .ok()
+                .and_then(|r| {
+                    (1..=r.depth).rev().find_map(|d| match r.node(d).ty().name() {
+                        "orderedList" => Some("orderedList"),
+                        "bulletList" => Some("bulletList"),
+                        _ => None,
+                    })
+                })
+                .unwrap_or("bulletList");
+            let Some(list_node) = schema
+                .node_type(parent_list_type)
+                .and_then(|ty| ty.create_checked(None, slice.content.clone(), vec![]).ok())
+            else {
+                return self.selected_text();
+            };
+            Fragment::from(list_node)
+        } else if first_name == "taskItem" {
+            let Some(list_node) = schema
+                .node_type("taskList")
+                .and_then(|ty| ty.create_checked(None, slice.content.clone(), vec![]).ok())
+            else {
+                return self.selected_text();
+            };
+            Fragment::from(list_node)
+        } else if first_name == "tableRow" {
+            let Some(table_node) = schema
+                .node_type("table")
+                .and_then(|ty| ty.create_checked(None, slice.content.clone(), vec![]).ok())
+            else {
+                return self.selected_text();
+            };
+            Fragment::from(table_node)
         } else {
             slice.content.clone()
         };
@@ -1837,6 +1877,80 @@ impl ProseEngine {
         } else {
             None
         }
+    }
+
+    /// Insert an empty paragraph (or sibling list/task item when inside a list)
+    /// directly above the current caret block in a single undoable transaction.
+    pub fn insert_paragraph_before_active(&mut self) -> bool {
+        let head = self.state.selection().head();
+        let Ok(resolved) = self.state.doc().resolve(head) else {
+            return false;
+        };
+        // Inside a list item / task item -> insert a sibling item right above it
+        // instead of jumping to the very top of the whole list.
+        for d in (1..=resolved.depth).rev() {
+            let name = resolved.node(d).ty().name();
+            if name == "listItem" || name == "taskItem" {
+                let item_pos = resolved.before(d);
+                let Some(new_item) = self
+                    .state
+                    .schema()
+                    .node_type(name)
+                    .and_then(|ty| ty.create_and_fill(None, Fragment::empty(), vec![]))
+                else {
+                    return false;
+                };
+                let mut tr = self.state.tr();
+                let _ = tr.insert(item_pos, Fragment::from(new_item));
+                if let Ok(r) = tr
+                    .doc()
+                    .resolve((item_pos + 2).min(tr.doc().content().size()))
+                {
+                    tr.set_selection(Selection::near(&r, 1));
+                }
+                return self.apply(tr);
+            }
+        }
+        let Some(pos) = self.active_top_level_block_pos() else {
+            return false;
+        };
+        self.insert_paragraph_before_block(pos)
+    }
+
+    /// Insert an empty paragraph (or sibling list/task item when inside a list)
+    /// directly below the current caret block in a single undoable transaction.
+    pub fn insert_paragraph_after_active(&mut self) -> bool {
+        let head = self.state.selection().head();
+        let Ok(resolved) = self.state.doc().resolve(head) else {
+            return false;
+        };
+        for d in (1..=resolved.depth).rev() {
+            let name = resolved.node(d).ty().name();
+            if name == "listItem" || name == "taskItem" {
+                let item_after = resolved.after(d);
+                let Some(new_item) = self
+                    .state
+                    .schema()
+                    .node_type(name)
+                    .and_then(|ty| ty.create_and_fill(None, Fragment::empty(), vec![]))
+                else {
+                    return false;
+                };
+                let mut tr = self.state.tr();
+                let _ = tr.insert(item_after, Fragment::from(new_item));
+                if let Ok(r) = tr
+                    .doc()
+                    .resolve((item_after + 2).min(tr.doc().content().size()))
+                {
+                    tr.set_selection(Selection::near(&r, 1));
+                }
+                return self.apply(tr);
+            }
+        }
+        let Some(pos) = self.active_top_level_block_pos() else {
+            return false;
+        };
+        self.continue_after_block(pos)
     }
 
     /// Insert a fresh empty paragraph directly before the block at `node_pos`

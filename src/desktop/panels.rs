@@ -68,7 +68,7 @@ impl Workbench {
                     if has_sel {
                         indices.extend([0, 1]);
                     }
-                    indices.extend([2, 3, 4, 5, 6, 7, 8, 9]);
+                    indices.extend([2, 3, 4, 5, 6, 7, 12, 13, 9]);
                     if self.prefs.ai.enabled && has_sel {
                         indices.push(10);
                     }
@@ -267,12 +267,14 @@ impl Workbench {
                     }
                     2 => {
                         self.panel = None;
-                        writer.update(c, |writer, c| writer.trigger_paste(false, w, c));
+                        writer.update(c, |writer, c| writer.paste_from_clipboard(false, w, c));
+                        self.focus_writer(w, c);
                         c.notify();
                     }
                     3 => {
                         self.panel = None;
-                        writer.update(c, |writer, c| writer.trigger_paste(true, w, c));
+                        writer.update(c, |writer, c| writer.paste_from_clipboard(true, w, c));
+                        self.focus_writer(w, c);
                         c.notify();
                     }
                     4 => {
@@ -297,12 +299,6 @@ impl Workbench {
                         self.panel = None;
                         self.prompt_insert_image(w, c);
                     }
-                    8 => {
-                        self.panel = None;
-                        writer.update(c, |writer, c| writer.delete_current_block(w, c));
-                        self.focus_writer(w, c);
-                        c.notify();
-                    }
                     9 => self.copy_as_html(w, c),
                     10 => {
                         self.panel = None;
@@ -315,6 +311,14 @@ impl Workbench {
                     11 => {
                         self.panel = None;
                         self.set_mode(false, false, w, c);
+                    }
+                    12 => {
+                        self.toggle_paragraph_focus(c);
+                        self.dismiss(w, c);
+                    }
+                    13 => {
+                        self.toggle_typewriter(w, c);
+                        self.dismiss(w, c);
                     }
                     _ => {}
                 }
@@ -1545,9 +1549,10 @@ impl Workbench {
                                     s.panel = None;
                                     if let Some(writer) = s.active_writer() {
                                         writer.update(c, |writer, c| {
-                                            writer.trigger_paste(false, w, c)
+                                            writer.paste_from_clipboard(false, w, c)
                                         });
                                     }
+                                    s.focus_writer(w, c);
                                     c.notify();
                                 })),
                         )
@@ -1562,9 +1567,10 @@ impl Workbench {
                                     s.panel = None;
                                     if let Some(writer) = s.active_writer() {
                                         writer.update(c, |writer, c| {
-                                            writer.trigger_paste(true, w, c)
+                                            writer.paste_from_clipboard(true, w, c)
                                         });
                                     }
+                                    s.focus_writer(w, c);
                                     c.notify();
                                 })),
                         )
@@ -1632,25 +1638,34 @@ impl Workbench {
                                     s.prompt_insert_image(w, c);
                                 })),
                         )
+                        // Group 3: Writing focus & export
+                        .separator(p)
                         .child(
-                            UiMenuRow::new("ctx-delete-block", t.ctx_delete_block, p)
+                            UiMenuRow::new("ctx-focus", t.menu_paragraph_focus, p)
                                 .compact()
-                                .icon("trash")
-                                .danger(true)
-                                .highlighted(highlighted == Some(8))
-                                .on_hover(hover_sync(8))
+                                .icon("focus")
+                                .shortcut("F8")
+                                .checked(self.paragraph_focus)
+                                .highlighted(highlighted == Some(12))
+                                .on_hover(hover_sync(12))
                                 .on_click(cx.listener(|s, _, w, c| {
-                                    s.panel = None;
-                                    if let Some(writer) = s.active_writer() {
-                                        writer.update(c, |writer, c| {
-                                            writer.delete_current_block(w, c)
-                                        });
-                                    }
-                                    s.focus_writer(w, c);
-                                    c.notify();
+                                    s.toggle_paragraph_focus(c);
+                                    s.dismiss(w, c);
                                 })),
                         )
-                        // Group 3: Export & contextual AI
+                        .child(
+                            UiMenuRow::new("ctx-typewriter", t.menu_typewriter, p)
+                                .compact()
+                                .icon("edit")
+                                .shortcut("F9")
+                                .checked(self.typewriter)
+                                .highlighted(highlighted == Some(13))
+                                .on_hover(hover_sync(13))
+                                .on_click(cx.listener(|s, _, w, c| {
+                                    s.toggle_typewriter(w, c);
+                                    s.dismiss(w, c);
+                                })),
+                        )
                         .separator(p)
                         .child(
                             UiMenuRow::new("ctx-copy-html", t.copy_as_html, p)
