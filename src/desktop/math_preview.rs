@@ -1722,13 +1722,16 @@ pub(super) fn render_math_block_preview(
         .py(px(6.))
         .flex()
         .flex_col()
-        .items_center()
+        .items_start()
         .gap(px(10.));
 
     let selected = writer.prose.is_block_selected(node_pos);
     if lines.is_empty() {
         body = body.child(
             div()
+                .w_full()
+                .flex()
+                .justify_center()
                 .text_size(px(12.5))
                 .text_color(rgb(p.muted))
                 .child(crate::i18n::current().math_empty_placeholder),
@@ -1741,11 +1744,11 @@ pub(super) fn render_math_block_preview(
                     .px(px(6.))
                     .flex()
                     .flex_row()
-                    .justify_center()
                     .items_center()
                     .child(
                         div()
                             .flex_shrink_0()
+                            .mx_auto()
                             .when(selected, |d| {
                                 d.px(px(4.)).py(px(1.)).rounded(px(3.)).bg(p.selection_bg())
                             })
@@ -1851,12 +1854,15 @@ pub(super) fn render_math_live_preview(
         })
         .flex()
         .flex_col()
-        .items_center()
+        .items_start()
         .gap(px(8.));
 
     if lines.is_empty() {
         body = body.child(
             div()
+                .w_full()
+                .flex()
+                .justify_center()
                 .text_size(px(12.))
                 .text_color(rgb(p.muted))
                 .child(crate::i18n::current().math_empty_placeholder),
@@ -1869,9 +1875,13 @@ pub(super) fn render_math_live_preview(
                     .px(px(6.))
                     .flex()
                     .flex_row()
-                    .justify_center()
                     .items_center()
-                    .child(render_node(line, &ctx)),
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .mx_auto()
+                            .child(render_node(line, &ctx)),
+                    ),
             );
         }
     }
