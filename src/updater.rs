@@ -974,6 +974,8 @@ pub fn apply_downloaded_update(path: &std::path::Path) -> Result<InstallOutcome,
             );
             std::fs::write(&script_path, script)
                 .map_err(|e| format!("Failed writing updater helper: {e}"))?;
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             std::process::Command::new("powershell")
                 .args([
                     "-NoProfile",
@@ -984,6 +986,7 @@ pub fn apply_downloaded_update(path: &std::path::Path) -> Result<InstallOutcome,
                     "-File",
                 ])
                 .arg(&script_path)
+                .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
                 .map_err(|e| format!("Failed launching updater helper: {e}"))?;
             return Ok(InstallOutcome::Restarting);
