@@ -1398,12 +1398,20 @@ impl Workbench {
         .detach();
     }
     pub(super) fn open_path(&mut self, path: PathBuf, w: &mut Window, c: &mut Context<Self>) {
-        self.open_path_with_mode(path, self.prefs.open_in_preview, w, c);
+        self.open_path_with_mode(path, false, w, c);
+    }
+    pub(super) fn open_external_path(
+        &mut self,
+        path: PathBuf,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        self.open_path_with_mode(path, true, w, c);
     }
     pub(super) fn open_path_with_mode(
         &mut self,
         path: PathBuf,
-        preview: bool,
+        external_open: bool,
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
@@ -1462,9 +1470,10 @@ impl Workbench {
                         s.tabs.remove(s.active);
                     }
                     s.add_tab(name, source, Some(file), w, c);
-                    // Re-read `s.prefs.open_in_preview` after async disk read so
-                    // startup CLI opens honor persisted preferences reliably.
-                    if (preview || s.prefs.open_in_preview)
+                    // Only external opens (Explorer/Finder double-click or drag-drop)
+                    // honor `open_in_preview`; in-app sidebar/workspace opens stay editable.
+                    if external_open
+                        && s.prefs.open_in_preview
                         && let Some(writer) = s.active_writer()
                     {
                         writer.update(c, |writer, c| writer.mode(false, true, w, c));

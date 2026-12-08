@@ -151,7 +151,7 @@ impl Workbench {
                     } else if crate::media::is_image_path(&path) {
                         s.insert_image_file(path, w, c);
                     } else {
-                        s.open_path(path, w, c);
+                        s.open_external_path(path, w, c);
                     }
                 }
             });
