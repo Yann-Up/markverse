@@ -465,11 +465,17 @@ impl ChatConversation {
     }
 }
 
-/// Remove any inline `<think>...</think>` or `<thinking>...</thinking>` blocks
-/// (case-insensitive, including unclosed trailing `<think>` during streaming).
+/// Remove any inline `<think>...</think>`, `<thinking>...</thinking>`,
+/// `<thought>...</thought>`, or `<reasoning>...</reasoning>` blocks
+/// (case-insensitive, including unclosed trailing blocks during streaming).
 pub fn strip_think_blocks(raw: &str) -> String {
     let mut out = raw.to_owned();
-    for (open, close) in [("<think>", "</think>"), ("<thinking>", "</thinking>")] {
+    for (open, close) in [
+        ("<think>", "</think>"),
+        ("<thinking>", "</thinking>"),
+        ("<thought>", "</thought>"),
+        ("<reasoning>", "</reasoning>"),
+    ] {
         loop {
             let lower = out.to_ascii_lowercase();
             let Some(start) = lower.find(open) else {
@@ -482,6 +488,20 @@ pub fn strip_think_blocks(raw: &str) -> String {
             } else {
                 out.truncate(start);
                 break;
+            }
+        }
+    }
+    // Also hide a partial streaming opening think tag at the very start/tail (e.g. `<thin`).
+    let trimmed_end = out.trim_end();
+    if let Some(lt) = trimmed_end.rfind('<') {
+        let tail = &trimmed_end[lt..];
+        if !tail.contains('>') {
+            let tail_lower = tail.to_ascii_lowercase();
+            if ["<think>", "<thinking>", "<thought>", "<reasoning>"]
+                .iter()
+                .any(|tag| tag.starts_with(&tail_lower))
+            {
+                out.truncate(lt);
             }
         }
     }
@@ -661,7 +681,8 @@ pub fn parse_assistant_reply(reply: &str, streaming: bool) -> ParsedAssistantRep
         (rest, String::new(), !streaming)
     };
 
-    let unfenced = strip_accidental_markdown_fence(raw_md).trim();
+    let no_leaked = super::prompt::strip_leaked_protocol_tags(raw_md);
+    let unfenced = strip_accidental_markdown_fence(&no_leaked).trim();
     let markdown = if complete {
         strip_chat_commentary_sections(unfenced)
     } else {
@@ -687,7 +708,7 @@ pub fn extract_insertable_markdown(reply: &str) -> String {
     if let Some(proposal) = parsed.proposal {
         return proposal.markdown;
     }
-    let cleaned = strip_think_blocks(reply);
+    let cleaned = super::prompt::strip_leaked_protocol_tags(&strip_think_blocks(reply));
     let unfenced = strip_accidental_markdown_fence(&cleaned);
     strip_chat_commentary_sections(unfenced)
 }

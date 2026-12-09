@@ -954,8 +954,19 @@ impl Element for TextBlockElement {
             }
         }
 
-        // 2. Paint selection highlights intersecting this textblock (shared selection geometry)
+        // 2. Paint selection highlights intersecting this textblock (shared selection geometry).
+        // Suppress jagged per-line selection pink during inline AI Thinking/Streaming/Reviewing
+        // so the unified calm thinking container & left flowing rail own the visual focus.
+        let suppress_selection_for_ai = writer.inline_ai.as_ref().is_some_and(|s| {
+            matches!(
+                s.phase,
+                crate::ai::InlineAiPhase::Thinking { .. }
+                    | crate::ai::InlineAiPhase::Streaming { .. }
+                    | crate::ai::InlineAiPhase::Reviewing
+            )
+        });
         if !is_cell_selection
+            && !suppress_selection_for_ai
             && sel_from < sel_to
             && sel_to > self.content_start
             && sel_from < self.content_end
@@ -2472,16 +2483,35 @@ pub(super) fn render_prose_canvas(writer: &Writer, cx: &mut Context<Writer>) -> 
                         },
                     )
                     .when_some(
-                        ai_target_state
-                            .and_then(|(start_b, end_b, target_u, thinking_t, _)| {
-                                let matched = match target_u {
-                                    Some(u) => unit_idx == u,
-                                    None => block_index >= start_b && block_index <= end_b,
-                                };
-                                matched.then_some(thinking_t)
-                            })
-                            .flatten(),
-                        |d, elapsed| d.child(render_soft_paper_shimmer(p, elapsed, reduced_motion)),
+                        ai_target_state.and_then(|(start_b, end_b, target_u, thinking_t, _)| {
+                            let elapsed = thinking_t?;
+                            let (matched, has_prev, has_next, offset, total) = match target_u {
+                                Some(u) => (unit_idx == u, false, false, 0usize, 1usize),
+                                None => {
+                                    let m = block_index >= start_b && block_index <= end_b;
+                                    let total = end_b.saturating_sub(start_b) + 1;
+                                    (
+                                        m,
+                                        block_index > start_b,
+                                        block_index < end_b,
+                                        block_index.saturating_sub(start_b),
+                                        total,
+                                    )
+                                }
+                            };
+                            matched.then_some((elapsed, has_prev, has_next, offset, total))
+                        }),
+                        |d, (elapsed, has_prev, has_next, offset, total)| {
+                            d.child(render_soft_paper_shimmer(
+                                p,
+                                elapsed,
+                                has_prev,
+                                has_next,
+                                offset,
+                                total,
+                                reduced_motion,
+                            ))
+                        },
                     )
                     .when(is_grabbed, |d| {
                         d.child(
@@ -2695,6 +2725,7 @@ pub(super) fn render_prose_canvas(writer: &Writer, cx: &mut Context<Writer>) -> 
         // seamlessly transform the targeted block range directly on the paper instead
         // of stacking a dimmed original block above a duplicate preview card.
         if let Some(session) = writer.inline_ai.as_ref().filter(|s| {
+            let (eff_start, eff_end) = s.effective_block_range();
             !s.is_draft()
                 && s.target_unit_index.is_none()
                 && matches!(
@@ -2702,10 +2733,11 @@ pub(super) fn render_prose_canvas(writer: &Writer, cx: &mut Context<Writer>) -> 
                     InlineAiPhase::Streaming { .. } | InlineAiPhase::Reviewing
                 )
                 && !s.proposal.trim().is_empty()
-                && child_index >= s.start_block_index
-                && child_index <= s.block_index
+                && child_index >= eff_start
+                && child_index <= eff_end
         }) {
-            if child_index == session.block_index {
+            let (_, eff_end) = session.effective_block_range();
+            if child_index == eff_end {
                 column = column.child(render_inline_ai_panel(writer, session, p, cx));
             }
             unit_idx += drag_units_for_block(&child);
@@ -2834,11 +2866,9 @@ pub(super) fn render_prose_canvas(writer: &Writer, cx: &mut Context<Writer>) -> 
                 unit_idx += 1;
                 item_pos += item_sz;
             }
-            if let Some(session) = writer
-                .inline_ai
-                .as_ref()
-                .filter(|s| s.target_unit_index.is_none() && s.block_index == child_index)
-            {
+            if let Some(session) = writer.inline_ai.as_ref().filter(|s| {
+                s.target_unit_index.is_none() && s.effective_block_range().1 == child_index
+            }) {
                 column = column.child(render_inline_ai_panel(writer, session, p, cx));
             }
             if let Some(ghost) = writer
@@ -2988,11 +3018,9 @@ pub(super) fn render_prose_canvas(writer: &Writer, cx: &mut Context<Writer>) -> 
                 unit_idx += 1;
                 item_pos += item_sz;
             }
-            if let Some(session) = writer
-                .inline_ai
-                .as_ref()
-                .filter(|s| s.target_unit_index.is_none() && s.block_index == child_index)
-            {
+            if let Some(session) = writer.inline_ai.as_ref().filter(|s| {
+                s.target_unit_index.is_none() && s.effective_block_range().1 == child_index
+            }) {
                 column = column.child(render_inline_ai_panel(writer, session, p, cx));
             }
             if let Some(ghost) = writer
@@ -3105,9 +3133,14 @@ pub(super) fn render_prose_canvas(writer: &Writer, cx: &mut Context<Writer>) -> 
         if let Some(session) = writer
             .inline_ai
             .as_ref()
-            .filter(|s| s.block_index == child_index)
+            .filter(|s| s.effective_block_range().1 == child_index)
         {
             column = column.child(render_inline_ai_panel(writer, session, p, cx));
+        } else if let Some((anchor_b, started)) = writer.ai_settled_capsule
+            && anchor_b == child_index
+            && writer.inline_ai.is_none()
+        {
+            column = column.child(render_ai_settled_capsule(started, p, cx));
         }
         if let Some(ghost) = writer
             .ghost_ink
@@ -6487,89 +6520,341 @@ pub(super) fn render_slash_preview_card(
         .into_any_element()
 }
 
-/// Stage 1 · Thinking Veil + Soft Paper Shimmer: overlays a calm frosted paper
-/// veil over the original block while a luminous GPU accent wave sweeps across it.
-fn render_soft_paper_shimmer(p: Palette, elapsed_secs: f32, reduced_motion: bool) -> AnyElement {
-    let veil_a = if p.dark { 0.34 } else { 0.42 };
+/// Brief in-place settled capsule anchored below the last edited block after
+/// accepting an inline AI rewrite: `✓ 已应用 · 撤销 Ctrl+Z` with a subtle
+/// draining progress hairline. Yields immediately to any new edit.
+fn render_ai_settled_capsule(
+    started: std::time::Instant,
+    p: Palette,
+    cx: &mut Context<Writer>,
+) -> AnyElement {
+    let elapsed = cx
+        .background_executor()
+        .now()
+        .saturating_duration_since(started)
+        .as_secs_f32();
+    let total = 3.6_f32;
+    let remaining = (1.0 - elapsed / total).clamp(0.0, 1.0);
+    let fade = if elapsed > total - 0.35 {
+        ((total - elapsed) / 0.35).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let fp = p.floating();
+    let t = crate::i18n::current();
+    let ok_rgb = if fp.dark { 0x4ade80 } else { 0x15803d };
+    let undo_kbd = if cfg!(target_os = "macos") {
+        "⌘Z"
+    } else {
+        "Ctrl+Z"
+    };
+
+    div()
+        .w_full()
+        .mt(px(4.))
+        .mb(px(4.))
+        .flex()
+        .items_center()
+        .opacity(fade)
+        .child(
+            div()
+                .id("inline-ai-settled-capsule")
+                .relative()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(32.))
+                .pl(px(11.))
+                .pr(px(8.))
+                .rounded_full()
+                .bg(rgb(fp.paper))
+                .border_1()
+                .border_color(Hsla {
+                    a: 0.72,
+                    ..rgb(fp.edge).into()
+                })
+                .shadow_md()
+                .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(fp.ink))
+                        .child(
+                            div()
+                                .text_color(rgb(ok_rgb))
+                                .child(icon("check").with_size(px(13.))),
+                        )
+                        .child(t.ai_proposal_applied),
+                )
+                .child(div().w(px(1.)).h(px(14.)).bg(Hsla {
+                    a: 0.65,
+                    ..rgb(fp.edge).into()
+                }))
+                .child(
+                    div()
+                        .id("inline-ai-settled-undo")
+                        .cursor_pointer()
+                        .px(px(6.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .hover(move |s| s.bg(rgb(fp.hover)))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(px(12.))
+                        .text_color(rgb(fp.muted))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|w, _, window, cx| {
+                                cx.stop_propagation();
+                                w.ai_settled_capsule = None;
+                                if w.prose.undo() {
+                                    w.after_prose_edit(window, cx);
+                                } else {
+                                    cx.notify();
+                                }
+                                w.focus(window, cx);
+                            }),
+                        )
+                        .child(t.ai_proposal_undo)
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(Hsla {
+                                    a: 0.72,
+                                    ..rgb(fp.muted).into()
+                                })
+                                .child(undo_kbd),
+                        ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom(px(0.))
+                        .left(px(0.))
+                        .h(px(1.5))
+                        .w(relative(remaining))
+                        .bg(fp.accent_soft(if fp.dark { 0.72 } else { 0.55 })),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Stage 1 · Unified Breathing Container + Continuous Left Flowing Rail +
+/// GPU Linear-Gradient Silk Shimmer (zero per-line jaggedness, zero vertical slice banding).
+fn render_soft_paper_shimmer(
+    p: Palette,
+    elapsed_secs: f32,
+    has_prev: bool,
+    has_next: bool,
+    block_offset: usize,
+    total_blocks: usize,
+    reduced_motion: bool,
+) -> AnyElement {
+    let veil_a = if p.dark { 0.36 } else { 0.44 };
+    let wash_a = if p.dark { 0.055 } else { 0.036 };
+    let top_off = if has_prev { -5. } else { -4. };
+    let bot_off = if has_next { -5. } else { -4. };
+
     if reduced_motion {
-        return div()
+        let mut box_el = div()
             .absolute()
-            .top(px(-3.))
-            .bottom(px(-3.))
-            .left(px(-8.))
-            .right(px(-8.))
-            .rounded(px(8.))
+            .top(px(top_off))
+            .bottom(px(bot_off))
+            .left(px(-10.))
+            .right(px(-10.))
             .bg(Hsla {
                 a: veil_a,
                 ..rgb(p.paper).into()
             })
-            .border_1()
-            .border_color(p.accent_soft(0.28))
-            .into_any_element();
+            .child(div().absolute().inset_0().bg(p.accent_soft(wash_a)))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(if has_prev { -4. } else { 3. }))
+                    .bottom(px(if has_next { -4. } else { 3. }))
+                    .left(px(0.))
+                    .w(px(2.5))
+                    .bg(p.accent_soft(if p.dark { 0.70 } else { 0.55 })),
+            );
+        if !has_prev {
+            box_el = box_el.rounded_t(px(8.));
+        }
+        if !has_next {
+            box_el = box_el.rounded_b(px(8.));
+        }
+        return box_el.into_any_element();
     }
-    let phase = (elapsed_secs % 1.45) / 1.45;
-    let breath = 0.55 + 0.45 * (elapsed_secs * std::f32::consts::TAU / 1.45).sin();
+
+    // Smooth 1.85s cycle with gentle sine-eased glide.
+    let raw_phase = (elapsed_secs % 1.85) / 1.85;
+    let phase = 0.5 - 0.5 * (raw_phase * std::f32::consts::PI).cos();
+    let rail_phase = (elapsed_secs % 1.85) / 1.85;
     let accent = p.accent;
     let paper = p.paper;
-    let peak = if p.dark { 0.18 } else { 0.12 };
-    let rail_a = (if p.dark { 0.78 } else { 0.65 }) * (0.45 + 0.55 * breath);
-    canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            // Soft frosted paper veil so the original text recedes calmly while AI reads it.
-            window.paint_quad(fill(
-                bounds,
-                Hsla {
-                    a: veil_a,
-                    ..rgb(paper).into()
-                },
-            ));
-            // Subtle breathing accent filament along the left edge.
-            let rail = Bounds::new(
-                point(bounds.origin.x, bounds.origin.y + px(3.)),
-                size(px(2.5), (bounds.size.height - px(6.)).max(px(4.))),
-            );
-            window.paint_quad(fill(
-                rail,
-                Hsla {
-                    a: rail_a,
-                    ..rgb(accent).into()
-                },
-            ));
-            // Smooth 14-slice luminous scanning wave.
-            let w = f32::from(bounds.size.width).max(1.0);
-            let band_w = 180.0_f32.min(w * 0.72);
-            let center = -band_w * 0.5 + (w + band_w) * phase;
-            let slices = 14usize;
-            let slice_w = band_w / (slices as f32);
-            for i in 0..slices {
-                let u = ((i as f32 + 0.5) / (slices as f32)) * std::f32::consts::PI;
-                let a = peak * u.sin().powi(2);
-                let x0 = (center - band_w * 0.5 + (i as f32) * slice_w).max(0.0);
-                let x1 = (x0 + slice_w + 0.5).min(w);
-                if x1 > x0 {
-                    let rect = Bounds::new(
-                        point(bounds.origin.x + px(x0), bounds.origin.y),
-                        size(px(x1 - x0), bounds.size.height),
-                    );
+    let sheen_peak = if p.dark { 0.095 } else { 0.068 };
+    let rail_base_a = if p.dark { 0.24 } else { 0.18 };
+    let rail_glow_a = if p.dark { 0.90 } else { 0.78 };
+    let total_f = (total_blocks.max(1)) as f32;
+    let blk_start = (block_offset as f32) / total_f;
+    let blk_end = ((block_offset + 1) as f32) / total_f;
+
+    let mut container = div()
+        .absolute()
+        .top(px(top_off))
+        .bottom(px(bot_off))
+        .left(px(-10.))
+        .right(px(-10.))
+        .overflow_hidden()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    // 1. Calm frosted paper veil (recedes original text to ~55% while AI reads).
                     window.paint_quad(fill(
-                        rect,
+                        bounds,
                         Hsla {
-                            a,
+                            a: veil_a,
+                            ..rgb(paper).into()
+                        },
+                    ));
+                    // 2. Whisper-light unified warm tint across the entire bounding box.
+                    window.paint_quad(fill(
+                        bounds,
+                        Hsla {
+                            a: wash_a,
                             ..rgb(accent).into()
                         },
                     ));
-                }
-            }
-        },
-    )
-    .absolute()
-    .top(px(-3.))
-    .bottom(px(-3.))
-    .left(px(-8.))
-    .right(px(-8.))
-    .rounded(px(8.))
-    .into_any_element()
+                    // 3. Seamless GPU-interpolated diagonal silk sheen (2 adjacent linear_gradient quads).
+                    let w = f32::from(bounds.size.width).max(1.0);
+                    let band_w = (w * 0.48).clamp(160.0, 320.0);
+                    let half_w = band_w * 0.5;
+                    let center = -half_w + (w + band_w) * phase;
+                    let clear = Hsla {
+                        a: 0.0,
+                        ..rgb(accent).into()
+                    };
+                    let peak = Hsla {
+                        a: sheen_peak,
+                        ..rgb(accent).into()
+                    };
+                    let lx0 = (center - half_w).max(0.0);
+                    let lx1 = center.clamp(0.0, w);
+                    if lx1 > lx0 {
+                        let left_rect = Bounds::new(
+                            point(bounds.origin.x + px(lx0), bounds.origin.y),
+                            size(px(lx1 - lx0), bounds.size.height),
+                        );
+                        window.paint_quad(fill(
+                            left_rect,
+                            linear_gradient(
+                                108.0,
+                                linear_color_stop(clear, 0.0),
+                                linear_color_stop(peak, 1.0),
+                            ),
+                        ));
+                    }
+                    let rx0 = center.clamp(0.0, w);
+                    let rx1 = (center + half_w).min(w);
+                    if rx1 > rx0 {
+                        let right_rect = Bounds::new(
+                            point(bounds.origin.x + px(rx0), bounds.origin.y),
+                            size(px(rx1 - rx0), bounds.size.height),
+                        );
+                        window.paint_quad(fill(
+                            right_rect,
+                            linear_gradient(
+                                108.0,
+                                linear_color_stop(peak, 0.0),
+                                linear_color_stop(clear, 1.0),
+                            ),
+                        ));
+                    }
+                    // 4. Continuous left vertical filament + traveling GPU light pulse across all blocks.
+                    let rail_y0 = if has_prev { 0.0 } else { 4.0 };
+                    let rail_y1 = f32::from(bounds.size.height) - if has_next { 0.0 } else { 4.0 };
+                    let rail_h = (rail_y1 - rail_y0).max(2.0);
+                    let rail_rect = Bounds::new(
+                        point(bounds.origin.x, bounds.origin.y + px(rail_y0)),
+                        size(px(2.5), px(rail_h)),
+                    );
+                    window.paint_quad(fill(
+                        rail_rect,
+                        Hsla {
+                            a: rail_base_a,
+                            ..rgb(accent).into()
+                        },
+                    ));
+                    // Traveling luminous highlight segment along the continuous vertical rail.
+                    let pulse_span = 0.34_f32;
+                    let pulse_center = -pulse_span * 0.5 + (1.0 + pulse_span) * rail_phase;
+                    let p0 = pulse_center - pulse_span * 0.5;
+                    let p1 = pulse_center + pulse_span * 0.5;
+                    let overlap_lo = p0.max(blk_start);
+                    let overlap_hi = p1.min(blk_end);
+                    if overlap_hi > overlap_lo {
+                        let blk_span = (blk_end - blk_start).max(0.001);
+                        let local_lo = ((overlap_lo - blk_start) / blk_span).clamp(0.0, 1.0);
+                        let local_hi = ((overlap_hi - blk_start) / blk_span).clamp(0.0, 1.0);
+                        let local_mid =
+                            ((pulse_center - blk_start) / blk_span).clamp(local_lo, local_hi);
+                        let y_top = rail_y0 + rail_h * local_lo;
+                        let y_mid = rail_y0 + rail_h * local_mid;
+                        let y_bot = rail_y0 + rail_h * local_hi;
+                        let glow = Hsla {
+                            a: rail_glow_a,
+                            ..rgb(accent).into()
+                        };
+                        let rail_clear = Hsla {
+                            a: 0.0,
+                            ..rgb(accent).into()
+                        };
+                        if y_mid > y_top + 0.5 {
+                            let top_seg = Bounds::new(
+                                point(bounds.origin.x, bounds.origin.y + px(y_top)),
+                                size(px(2.5), px(y_mid - y_top)),
+                            );
+                            window.paint_quad(fill(
+                                top_seg,
+                                linear_gradient(
+                                    180.0,
+                                    linear_color_stop(rail_clear, 0.0),
+                                    linear_color_stop(glow, 1.0),
+                                ),
+                            ));
+                        }
+                        if y_bot > y_mid + 0.5 {
+                            let bot_seg = Bounds::new(
+                                point(bounds.origin.x, bounds.origin.y + px(y_mid)),
+                                size(px(2.5), px(y_bot - y_mid)),
+                            );
+                            window.paint_quad(fill(
+                                bot_seg,
+                                linear_gradient(
+                                    180.0,
+                                    linear_color_stop(glow, 0.0),
+                                    linear_color_stop(rail_clear, 1.0),
+                                ),
+                            ));
+                        }
+                    }
+                },
+            )
+            .size_full(),
+        );
+    if !has_prev {
+        container = container.rounded_t(px(8.));
+    }
+    if !has_next {
+        container = container.rounded_b(px(8.));
+    }
+    container.into_any_element()
 }
 
 /// One-shot GPU luminous sweep that glides left-to-right across newly rewritten
@@ -6584,51 +6869,72 @@ fn render_settle_sweep_once(
         return None;
     }
     let t = (elapsed_secs / duration_secs).clamp(0.0, 1.0);
-    // Ease-out cubic travel + smooth fade-out tail.
     let progress = 1.0 - (1.0 - t).powi(3);
     let fade = (1.0 - t).powf(0.8);
     let accent = p.accent;
-    let peak = (if p.dark { 0.16 } else { 0.11 }) * fade;
+    let peak_a = (if p.dark { 0.11 } else { 0.075 }) * fade;
     Some(
-        canvas(
-            |_, _, _| {},
-            move |bounds, _, window, _| {
-                let w = f32::from(bounds.size.width).max(1.0);
-                let band_w = 160.0_f32.min(w * 0.65);
-                let center = -band_w * 0.4 + (w + band_w * 0.8) * progress;
-                let slices = 32usize;
-                let slice_w = band_w / (slices as f32);
-                let start_x = center - band_w * 0.5;
-                for i in 0..slices {
-                    let u = ((i as f32 + 0.5) / (slices as f32)) * std::f32::consts::PI;
-                    let a = peak * u.sin().powi(2);
-                    let raw_x0 = start_x + (i as f32) * slice_w;
-                    let raw_x1 = start_x + ((i + 1) as f32) * slice_w;
-                    let x0 = raw_x0.max(0.0);
-                    let x1 = raw_x1.min(w);
-                    if x1 > x0 {
-                        let rect = Bounds::new(
-                            point(bounds.origin.x + px(x0), bounds.origin.y),
-                            size(px(x1 - x0), bounds.size.height),
-                        );
-                        window.paint_quad(fill(
-                            rect,
-                            Hsla {
-                                a,
-                                ..rgb(accent).into()
-                            },
-                        ));
-                    }
-                }
-            },
-        )
-        .absolute()
-        .top(px(-2.))
-        .bottom(px(-2.))
-        .left(px(-6.))
-        .right(px(-6.))
-        .rounded(px(6.))
-        .into_any_element(),
+        div()
+            .absolute()
+            .top(px(-2.))
+            .bottom(px(-2.))
+            .left(px(-6.))
+            .right(px(-6.))
+            .rounded(px(6.))
+            .overflow_hidden()
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let w = f32::from(bounds.size.width).max(1.0);
+                        let band_w = (w * 0.45).clamp(140.0, 260.0);
+                        let half_w = band_w * 0.5;
+                        let center = -half_w + (w + band_w) * progress;
+                        let clear = Hsla {
+                            a: 0.0,
+                            ..rgb(accent).into()
+                        };
+                        let peak = Hsla {
+                            a: peak_a,
+                            ..rgb(accent).into()
+                        };
+                        let lx0 = (center - half_w).max(0.0);
+                        let lx1 = center.clamp(0.0, w);
+                        if lx1 > lx0 {
+                            let rect = Bounds::new(
+                                point(bounds.origin.x + px(lx0), bounds.origin.y),
+                                size(px(lx1 - lx0), bounds.size.height),
+                            );
+                            window.paint_quad(fill(
+                                rect,
+                                linear_gradient(
+                                    108.0,
+                                    linear_color_stop(clear, 0.0),
+                                    linear_color_stop(peak, 1.0),
+                                ),
+                            ));
+                        }
+                        let rx0 = center.clamp(0.0, w);
+                        let rx1 = (center + half_w).min(w);
+                        if rx1 > rx0 {
+                            let rect = Bounds::new(
+                                point(bounds.origin.x + px(rx0), bounds.origin.y),
+                                size(px(rx1 - rx0), bounds.size.height),
+                            );
+                            window.paint_quad(fill(
+                                rect,
+                                linear_gradient(
+                                    108.0,
+                                    linear_color_stop(peak, 0.0),
+                                    linear_color_stop(clear, 1.0),
+                                ),
+                            ));
+                        }
+                    },
+                )
+                .size_full(),
+            )
+            .into_any_element(),
     )
 }
 
@@ -7036,7 +7342,8 @@ fn render_inline_ai_panel(
             && matches!(session.phase, InlineAiPhase::Reviewing)
         {
             // On-demand Compare mode: in-place inline red-strike / green-add diff.
-            let segs = crate::ai::compute_inline_diff(&session.original_text, &commit_text);
+            let diff_orig = session.diff_original_text();
+            let segs = crate::ai::compute_inline_diff(&diff_orig, &commit_text);
             let mut full_text = String::new();
             let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
             if !inline_prefix.is_empty() {
@@ -7582,6 +7889,7 @@ fn render_inline_ai_panel(
                     div()
                         .relative()
                         .overflow_hidden()
+                        .w(px(348.))
                         .flex()
                         .items_center()
                         .gap(px(8.))
@@ -7593,16 +7901,24 @@ fn render_inline_ai_panel(
                         .border_1()
                         .border_color(fp.accent_soft(0.26 + 0.36 * dot_alpha))
                         .shadow_md()
-                        .child(render_ink_pulse_indicator(
+                        .child(div().flex_shrink_0().child(render_ink_pulse_indicator(
                             fp,
                             elapsed,
                             !is_thinking,
                             reduced,
-                        ))
-                        .child(render_shimmer_text(status_text, fp, elapsed, reduced))
+                        )))
                         .child(
                             div()
-                                .min_w(px(28.))
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(render_shimmer_text(status_text, fp, elapsed, reduced)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(36.))
+                                .text_right()
                                 .text_size(px(11.))
                                 .text_color(Hsla {
                                     a: 0.72,
@@ -7610,7 +7926,7 @@ fn render_inline_ai_panel(
                                 })
                                 .child(timer_text),
                         )
-                        .child(hairline())
+                        .child(div().flex_shrink_0().child(hairline()))
                         .child(
                             div()
                                 .id("inline-ai-stop")
@@ -7638,7 +7954,7 @@ fn render_inline_ai_panel(
             let rt = writer.inline_ai_refine_morph_t(cx);
             let pulse = (rt * std::f32::consts::PI).sin();
             let is_morphing = rt > 0.001 && rt < 0.999;
-            let actions_w: f32 = if session.is_draft() { 260.0 } else { 354.0 };
+            let actions_w: f32 = if session.is_draft() { 296.0 } else { 392.0 };
             let refine_w: f32 = 456.0;
             let capsule_w = actions_w + (refine_w - actions_w) * rt;
             let act_stage_w = actions_w - 14.0;
@@ -7818,15 +8134,19 @@ fn render_inline_ai_panel(
                             .child(
                                 div()
                                     .id("inline-ai-discard")
-                                    .size(px(26.))
+                                    .h(px(28.))
+                                    .px(px(9.))
                                     .flex_shrink_0()
                                     .rounded_full()
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
-                                    .justify_center()
+                                    .gap(px(4.))
+                                    .text_size(px(12.))
                                     .text_color(rgb(fp.muted))
-                                    .hover(move |s| s.bg(rgb(fp.hover)).text_color(rgb(fp.ink)))
+                                    .hover(move |s| {
+                                        s.bg(rgb(fp.hover)).text_color(rgb(fp.danger()))
+                                    })
                                     .tooltip(|w, c| {
                                         gpui_kit::component::tooltip::Tooltip::new(
                                             crate::i18n::current().inline_ai_discard_tip,
@@ -7837,7 +8157,8 @@ fn render_inline_ai_panel(
                                         c.stop_propagation()
                                     })
                                     .on_click(cx.listener(|s, _, w, c| s.dismiss_inline_ai(w, c)))
-                                    .child(icon("close").with_size(px(11.5))),
+                                    .child(icon("close").with_size(px(11.)))
+                                    .child(crate::i18n::current().ai_proposal_reject),
                             ),
                     )
             };

@@ -428,6 +428,60 @@ impl InlineAiSession {
         self.phase = InlineAiPhase::Failed(message);
     }
 
+    /// Effective top-level block range `(start, end)` actually touched by this
+    /// session's surgical MVE-1 ops (or streaming `<replace blocks="...">` tag).
+    /// Untouched boundary blocks (such as a heading the model chose to preserve)
+    /// remain visibly rendered on paper instead of disappearing during preview.
+    pub fn effective_block_range(&self) -> (usize, usize) {
+        if !self.edit_ops.is_empty() {
+            let mut min_b = usize::MAX;
+            let mut max_b = 0usize;
+            let mut found = false;
+            for op in &self.edit_ops {
+                match *op {
+                    EditOp::ReplaceBlocks { start, end, .. }
+                    | EditOp::DeleteBlocks { start, end } => {
+                        min_b = min_b.min(start.min(end));
+                        max_b = max_b.max(start.max(end));
+                        found = true;
+                    }
+                    _ => {}
+                }
+            }
+            if found {
+                return (min_b, max_b);
+            }
+        }
+        if matches!(self.phase, InlineAiPhase::Streaming { .. })
+            && let Some((s, e)) = parse_streaming_replace_range(&self.proposal)
+        {
+            return (
+                s.clamp(self.start_block_index, self.block_index),
+                e.clamp(self.start_block_index, self.block_index),
+            );
+        }
+        (self.start_block_index, self.block_index)
+    }
+
+    /// Original Markdown scoped to [`Self::effective_block_range`] so Compare Diff
+    /// never falsely marks preserved boundary blocks (like an untouched heading)
+    /// as deleted.
+    pub fn diff_original_text(&self) -> String {
+        let (eff_start, eff_end) = self.effective_block_range();
+        if eff_start != self.start_block_index || eff_end != self.block_index {
+            let parts: Vec<&str> = self
+                .block_specs
+                .iter()
+                .filter(|b| b.index >= eff_start && b.index <= eff_end)
+                .map(|b| b.markdown.as_str())
+                .collect();
+            if !parts.is_empty() {
+                return parts.join("\n\n");
+            }
+        }
+        self.original_text.clone()
+    }
+
     /// Clean, commit-ready Markdown text (sanitized per target kind).
     pub fn commit_markdown(&self) -> String {
         sanitize_inline_output(&self.proposal, self.meta.target_kind, &self.original_text)
@@ -543,6 +597,29 @@ impl GhostInkSession {
         after_caret: &str,
     ) -> (String, Vec<ChatMessage>) {
         build_ghost_continuation_prompt(meta, before_caret, after_caret)
+    }
+}
+
+/// Best-effort extraction of `blocks="bX..bY"` from a streaming MVE-1 `<replace>`
+/// header so untouched leading/trailing blocks stay visible while streaming.
+fn parse_streaming_replace_range(raw: &str) -> Option<(usize, usize)> {
+    let no_think = super::chat::strip_think_blocks(raw);
+    let idx = no_think.find("<replace ")?;
+    let after = &no_think[idx..];
+    let gt = after.find('>')?;
+    let header = &after[..gt];
+    let key = "blocks=\"";
+    let k_idx = header.find(key)?;
+    let val_start = &header[k_idx + key.len()..];
+    let end_q = val_start.find('"')?;
+    let val = val_start[..end_q].trim();
+    if let Some((a, b)) = val.split_once("..") {
+        let sa: usize = a.trim().strip_prefix('b')?.parse().ok()?;
+        let sb: usize = b.trim().strip_prefix('b')?.parse().ok()?;
+        Some((sa.min(sb), sa.max(sb)))
+    } else {
+        let single: usize = val.strip_prefix('b')?.parse().ok()?;
+        Some((single, single))
     }
 }
 

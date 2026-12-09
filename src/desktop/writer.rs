@@ -368,6 +368,10 @@ pub struct Writer {
     /// Brief calm settle highlight over `(start_block, end_block)` after an AI
     /// edit or chat proposal is applied to the document.
     pub(super) ai_settle_flash: Option<(usize, usize, std::time::Instant)>,
+    /// Brief in-place settled capsule anchored below `end_block` after accepting
+    /// an inline AI edit (`(anchor_block, started_at)`). Yields immediately to
+    /// any subsequent user edit and auto-dismisses after 3.6s.
+    pub(super) ai_settled_capsule: Option<(usize, std::time::Instant)>,
     pub(super) prose_overlay_dirty: bool,
     bounds: Bounds<Pixels>,
     pub(super) dragging: bool,
@@ -745,6 +749,7 @@ impl Writer {
             ghost_ink: None,
             ai_generation: 0,
             ai_settle_flash: None,
+            ai_settled_capsule: None,
             prose_overlay_dirty: false,
             bounds: Bounds::default(),
             dragging: false,
@@ -876,6 +881,7 @@ impl Writer {
     }
     pub(super) fn after_prose_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.caret_placed = true;
+        self.ai_settled_capsule = None;
         self.sync_prose_to_editor();
         if !self.prose.selection().empty() || self.slash.is_some() {
             self.prose_overlay_dirty = true;
@@ -1467,8 +1473,10 @@ impl Writer {
                 .top_block_index_at(self.prose.selection().head())
                 .unwrap_or(b_idx)
                 .max(b_idx);
-            self.ai_settle_flash = Some((start_b, end_b, cx.background_executor().now()));
+            let now = cx.background_executor().now();
+            self.ai_settle_flash = Some((start_b, end_b, now));
             self.after_prose_edit(window, cx);
+            self.ai_settled_capsule = Some((end_b, now));
         } else {
             cx.notify();
         }
@@ -3234,6 +3242,18 @@ impl Render for Writer {
                 window.request_animation_frame();
             } else {
                 self.ai_settle_flash = None;
+            }
+        }
+        if let Some((_, started)) = self.ai_settled_capsule {
+            let elapsed = cx
+                .background_executor()
+                .now()
+                .saturating_duration_since(started)
+                .as_secs_f32();
+            if elapsed < 3.6 {
+                window.request_animation_frame();
+            } else {
+                self.ai_settled_capsule = None;
             }
         }
         if let Some((started, _, _)) = self.inline_ai_morph {

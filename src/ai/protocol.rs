@@ -135,8 +135,11 @@ pub fn encode_document_envelope(
 /// (`<meta>`, `<replace blocks="...">`, `</replace>`, or partial `<repl`)
 /// NEVER flash onto the user's paper.
 pub fn streaming_preview_text(raw: &str) -> String {
+    // Strip any inline `<think>...</think>` / `<thinking>...</thinking>` blocks first
+    // so reasoning tokens never leak onto the paper or block MVE-1 tag detection.
+    let no_think = super::chat::strip_think_blocks(raw);
     // Handle legacy `<!-- markverse-agent: ... -->` comment if emitted.
-    let (_, after_comment) = extract_agent_rationale(raw);
+    let (_, after_comment) = extract_agent_rationale(&no_think);
     let trimmed = after_comment.trim_start();
     if trimmed.is_empty() {
         return String::new();
@@ -151,7 +154,7 @@ pub fn streaming_preview_text(raw: &str) -> String {
             || is_partial_protocol_prefix(trimmed));
 
     if !looks_protocol {
-        return after_comment;
+        return super::prompt::strip_leaked_protocol_tags(&after_comment);
     }
 
     let mut chunks: Vec<String> = Vec::new();
@@ -220,7 +223,8 @@ pub fn parse_edit_stream(
     target_kind: TargetKind,
     original_text: &str,
 ) -> ParsedEditPlan {
-    let (legacy_rationale, after_comment) = extract_agent_rationale(raw);
+    let no_think = super::chat::strip_think_blocks(raw);
+    let (legacy_rationale, after_comment) = extract_agent_rationale(&no_think);
     let trimmed = after_comment.trim();
     if trimmed.is_empty() {
         return ParsedEditPlan {
@@ -548,5 +552,38 @@ mod tests {
                 markdown: "这是一段直接输出的纯 Markdown。".into()
             }]
         );
+    }
+
+    #[test]
+    fn strips_inline_think_blocks_and_leaked_wrapper_tags() {
+        // Streaming unclosed <think> must never leak onto paper.
+        assert_eq!(streaming_preview_text("<think>先分析一下这段话"), "");
+        assert_eq!(streaming_preview_text("<thi"), "");
+
+        // <think> followed by MVE-1 protocol tags.
+        let with_protocol = "<think>先思考如何润色</think>\n<meta>精简措辞</meta>\n<replace blocks=\"b2\">干净正文。</replace>";
+        assert_eq!(streaming_preview_text(with_protocol), "干净正文。");
+        let plan = parse_edit_stream(
+            with_protocol,
+            DefaultTarget::Blocks { start: 2, end: 2 },
+            TargetKind::Paragraph,
+            "原文",
+        );
+        assert_eq!(plan.rationale.as_deref(), Some("精简措辞"));
+        assert_eq!(plan.preview_markdown(), "干净正文。");
+
+        // <think> + hallucinated <mark_text> wrapper in fallback mode.
+        let with_mark_text = "<think>推理中</think>\n<mark_text>润色后的内容。</mark_text>";
+        assert_eq!(
+            streaming_preview_text(with_mark_text).trim(),
+            "润色后的内容。"
+        );
+        let fallback_plan = parse_edit_stream(
+            with_mark_text,
+            DefaultTarget::Blocks { start: 0, end: 0 },
+            TargetKind::Paragraph,
+            "原文",
+        );
+        assert_eq!(fallback_plan.preview_markdown(), "润色后的内容。");
     }
 }

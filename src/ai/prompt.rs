@@ -467,9 +467,123 @@ pub fn extract_agent_rationale(raw: &str) -> (Option<String>, String) {
     (None, raw.to_owned())
 }
 
+/// Strip leaked prompt/protocol wrapper XML tags (such as `<mark_text>`,
+/// `<target_text>`, `<meta>...</meta>`, `<replace ...>`, `<mv_doc ...>`, `<doc>`,
+/// `<block ...>`) outside fenced code blocks while preserving inner prose.
+pub fn strip_leaked_protocol_tags(raw: &str) -> String {
+    const DROP_WITH_BODY: &[&str] = &["meta"];
+    const UNWRAP_TAGS: &[&str] = &[
+        "mark_text",
+        "target_text",
+        "span_target",
+        "context_before",
+        "context_after",
+        "document_meta",
+        "doc",
+        "block",
+        "replace",
+        "replace_span",
+        "insert",
+        "delete",
+        "mv_doc",
+        "prefix",
+        "suffix",
+        "cursor",
+    ];
+
+    let mut out = String::with_capacity(raw.len());
+    let mut in_fence = false;
+
+    // First pass: collect non-fenced chunks and strip leaked tags only outside code fences.
+    let mut plain_buf = String::new();
+    let flush_plain = |buf: &mut String, dest: &mut String| {
+        if buf.is_empty() {
+            return;
+        }
+        let mut s = std::mem::take(buf);
+        // 1. Remove diagnostic `<meta>...</meta>` blocks completely.
+        for tag in DROP_WITH_BODY {
+            let open_prefix = format!("<{tag}");
+            let close_tag = format!("</{tag}>");
+            loop {
+                let lower = s.to_ascii_lowercase();
+                let Some(start) = lower.find(&open_prefix) else {
+                    break;
+                };
+                let after = start + open_prefix.len();
+                let next_ch = lower.as_bytes().get(after).copied();
+                if !matches!(next_ch, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+                    break;
+                }
+                let Some(gt_rel) = lower[after..].find('>') else {
+                    s.truncate(start);
+                    break;
+                };
+                let body_start = after + gt_rel + 1;
+                if let Some(close_rel) = lower[body_start..].find(&close_tag) {
+                    let end = body_start + close_rel + close_tag.len();
+                    s.replace_range(start..end, "");
+                } else {
+                    s.truncate(start);
+                    break;
+                }
+            }
+        }
+        // 2. Unwrap stray prompt/protocol opening & closing tags while keeping inner text.
+        let mut cleaned = String::with_capacity(s.len());
+        let mut rest = s.as_str();
+        while let Some(lt) = rest.find('<') {
+            cleaned.push_str(&rest[..lt]);
+            let cand = &rest[lt..];
+            let Some(gt) = cand.find('>') else {
+                cleaned.push_str(cand);
+                rest = "";
+                break;
+            };
+            let inner = cand[1..gt].trim();
+            let name_raw = inner.strip_prefix('/').unwrap_or(inner).trim_start();
+            let tag_name = name_raw
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if UNWRAP_TAGS.contains(&tag_name.as_str()) {
+                rest = &cand[gt + 1..];
+            } else {
+                cleaned.push_str(&cand[..=gt]);
+                rest = &cand[gt + 1..];
+            }
+        }
+        cleaned.push_str(rest);
+        dest.push_str(&cleaned);
+    };
+
+    for line in raw.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let is_fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
+        if is_fence {
+            if !in_fence {
+                flush_plain(&mut plain_buf, &mut out);
+                in_fence = true;
+                out.push_str(line);
+            } else {
+                in_fence = false;
+                out.push_str(line);
+            }
+        } else if in_fence {
+            out.push_str(line);
+        } else {
+            plain_buf.push_str(line);
+        }
+    }
+    flush_plain(&mut plain_buf, &mut out);
+    out
+}
+
 /// L4: Sanitize inline AI output against common LLM formatting leaks.
 pub fn sanitize_inline_output(raw: &str, kind: TargetKind, original: &str) -> String {
-    let mut text = raw.trim().to_owned();
+    let no_think = super::chat::strip_think_blocks(raw);
+    let mut text = strip_leaked_protocol_tags(&no_think).trim().to_owned();
 
     // 1. Strip conversational preamble lines (only if followed by actual content).
     text = strip_conversational_preamble(&text);
@@ -515,12 +629,9 @@ pub fn sanitize_inline_output(raw: &str, kind: TargetKind, original: &str) -> St
 /// L4: Sanitize Ghost Ink continuation by removing accidental wrappers and
 /// deduplicating any overlap with the end of `before_caret` or start of `after_caret`.
 pub fn sanitize_ghost_continuation(raw: &str, before_caret: &str, after_caret: &str) -> String {
-    let mut text = strip_outer_markdown_fence(raw)
-        .replace("<cursor/>", "")
-        .replace("<prefix>", "")
-        .replace("</prefix>", "")
-        .replace("<suffix>", "")
-        .replace("</suffix>", "");
+    let no_think = super::chat::strip_think_blocks(raw);
+    let no_tags = strip_leaked_protocol_tags(&no_think);
+    let mut text = strip_outer_markdown_fence(&no_tags).to_owned();
 
     // Strip leading newline if before_caret didn't end with one and we're mid-sentence.
     if !before_caret.ends_with('\n') && text.starts_with('\n') {
