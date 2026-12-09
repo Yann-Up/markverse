@@ -1391,10 +1391,8 @@ impl Workbench {
                                 .quiet()
                                 .on_click(cx.listener(
                                     move |s, _, _, c| {
-                                        if index < s.recent.len() {
-                                            s.recent.remove(index);
-                                            s.session_changed();
-                                            c.notify();
+                                        if let Some(raw) = s.recent.get(index).cloned() {
+                                            s.forget_recent(std::path::Path::new(&raw), c);
                                         }
                                     },
                                 )),

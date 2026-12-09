@@ -1038,18 +1038,25 @@ pub fn apply_downloaded_update(path: &std::path::Path) -> Result<InstallOutcome,
                 "'/SP-'".to_owned(),
                 "'/CLOSEAPPLICATIONS'".to_owned(),
             ];
+            let mut target_dir_ps = String::new();
+            let mut fallback_scope = "/CURRENTUSER";
             if let Ok(cur_exe) = std::env::current_exe()
                 && let Some(target_dir) = windows_inno_target_dir(&cur_exe)
             {
                 let dir_str = crate::storage::display_path(&target_dir);
                 inno_args.push(format!("'/DIR=\"{}\"'", esc_ps(&dir_str)));
-                if is_dir_writable(&target_dir) {
-                    inno_args.push("'/CURRENTUSER'".to_owned());
+                target_dir_ps = esc_ps(&dir_str);
+                fallback_scope = if is_dir_writable(&target_dir) {
+                    "/CURRENTUSER"
                 } else {
-                    inno_args.push("'/ALLUSERS'".to_owned());
-                }
+                    "/ALLUSERS"
+                };
             }
             let arg_list = inno_args.join(", ");
+            // Preserve the existing Inno Setup install scope (HKLM vs HKCU) so
+            // upgrading an All-Users install on a writable custom drive (e.g. D:\)
+            // never flips to /CURRENTUSER and creates a second Desktop shortcut
+            // alongside C:\Users\Public\Desktop\MarkVerse.lnk.
             let script = format!(
                 "\u{FEFF}$ErrorActionPreference = 'Stop'\n\
                  $pidToWait = {pid}\n\
@@ -1061,8 +1068,36 @@ pub fn apply_downloaded_update(path: &std::path::Path) -> Result<InstallOutcome,
                      Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n\
                      exit 1\n\
                  }}\n\
+                 $args = @({arg_list})\n\
+                 $targetDir = '{target_dir_ps}'.TrimEnd('\\', '/')\n\
+                 $uKey = 'Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{{7B6F4A1E-4C2B-4E91-9A7D-2F6C8D3E1A45}}_is1'\n\
+                 $hklmPath = 'HKLM:\\' + $uKey\n\
+                 $hkcuPath = 'HKCU:\\' + $uKey\n\
+                 $hasHklm = Test-Path -LiteralPath $hklmPath\n\
+                 $hasHkcu = Test-Path -LiteralPath $hkcuPath\n\
+                 $scope = '{fallback_scope}'\n\
+                 if ($hasHklm -and -not $hasHkcu) {{\n\
+                     $scope = '/ALLUSERS'\n\
+                 }} elseif ($hasHkcu -and -not $hasHklm) {{\n\
+                     $scope = '/CURRENTUSER'\n\
+                 }} elseif ($hasHklm -and $hasHkcu) {{\n\
+                     $lmLoc = ((Get-ItemProperty -LiteralPath $hklmPath -Name InstallLocation -ErrorAction SilentlyContinue).InstallLocation + '').TrimEnd('\\', '/')\n\
+                     if ($targetDir -and $lmLoc -and ($lmLoc.Equals($targetDir, [System.StringComparison]::OrdinalIgnoreCase))) {{\n\
+                         $scope = '/ALLUSERS'\n\
+                     }} else {{\n\
+                         $scope = '/CURRENTUSER'\n\
+                     }}\n\
+                 }}\n\
+                 $args += $scope\n\
                  try {{\n\
-                     Start-Process -FilePath '{installer}' -ArgumentList @({arg_list})\n\
+                     Start-Process -FilePath '{installer}' -ArgumentList $args -Wait\n\
+                     if ($scope -eq '/ALLUSERS') {{\n\
+                         $pubLink = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'MarkVerse.lnk'\n\
+                         $usrLink = Join-Path ([Environment]::GetFolderPath('Desktop')) 'MarkVerse.lnk'\n\
+                         if ((Test-Path -LiteralPath $pubLink) -and (Test-Path -LiteralPath $usrLink)) {{\n\
+                             Remove-Item -LiteralPath $usrLink -Force -ErrorAction SilentlyContinue\n\
+                         }}\n\
+                     }}\n\
                  }} finally {{\n\
                      Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n\
                  }}\n",

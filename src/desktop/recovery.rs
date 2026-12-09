@@ -43,6 +43,20 @@ impl Workbench {
             super::sync_os_jump_list(&self.recent, self.prefs.language, c);
         }
     }
+    pub(super) fn forget_recent(&mut self, path: &Path, c: &mut Context<Self>) {
+        let clean = super::normalize_recent_path(&path.to_string_lossy());
+        let target_key = super::recent_path_key(&clean);
+        let before = self.recent.len();
+        self.recent
+            .retain(|p| super::recent_path_key(p) != target_key);
+        if self.recent.len() != before {
+            self.session_changed();
+            if !self.ephemeral {
+                super::sync_os_jump_list(&self.recent, self.prefs.language, c);
+            }
+            c.notify();
+        }
+    }
     pub(super) fn load_session(&mut self, w: &mut Window, c: &mut Context<Self>) {
         let Some(path) = session::path() else {
             self.session_loading = false;

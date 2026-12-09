@@ -1978,46 +1978,84 @@ impl Workbench {
                 ),
             );
             let mut recent_list = div().w_full().flex().flex_col().gap(px(2.));
+            let rm_tip = crate::i18n::t(self.prefs.language).remove_recent_item;
             for (r_idx, raw_path) in recent_unopened.into_iter().enumerate() {
                 let pb = std::path::PathBuf::from(&raw_path);
+                let rm_pb = pb.clone();
                 let raw_name = pb
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| raw_path.clone());
                 let label = display_note_name(&raw_name, self.prefs.hide_md_ext);
+                let grp: SharedString = format!("sidebar-recent-grp-{r_idx}").into();
                 recent_list = recent_list.child(
-                    Button::new(("sidebar-recent", r_idx))
-                        .ghost()
-                        .h(px(27.))
+                    div()
+                        .group(grp.clone())
+                        .relative()
                         .w_full()
-                        .pl(px(27.))
-                        .pr(px(8.))
-                        .rounded(px(6.5))
-                        .justify_start()
-                        .text_color(rgb(p.muted))
-                        .accessibility_label(raw_name.clone())
-                        .tooltip(crate::storage::display_path(&pb))
+                        .flex()
+                        .items_center()
                         .child(
-                            div()
+                            Button::new(("sidebar-recent", r_idx))
+                                .ghost()
+                                .h(px(27.))
                                 .w_full()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(7.))
-                                .text_size(px(ui - 0.5))
-                                .font_weight(FontWeight::NORMAL)
+                                .pl(px(27.))
+                                .pr(px(26.))
+                                .rounded(px(6.5))
+                                .justify_start()
                                 .text_color(rgb(p.muted))
+                                .accessibility_label(raw_name.clone())
+                                .tooltip(crate::storage::display_path(&pb))
                                 .child(
                                     div()
-                                        .flex_shrink_0()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.))
+                                        .text_size(px(ui - 0.5))
+                                        .font_weight(FontWeight::NORMAL)
                                         .text_color(rgb(p.muted))
-                                        .child(icon("file").with_size(px(13.5))),
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_color(rgb(p.muted))
+                                                .child(icon("file").with_size(px(13.5))),
+                                        )
+                                        .child(
+                                            div().flex_1().min_w_0().text_ellipsis().child(label),
+                                        ),
                                 )
-                                .child(div().flex_1().min_w_0().text_ellipsis().child(label)),
+                                .on_click(cx.listener(move |s, _, w, c| {
+                                    s.open_path(pb.clone(), w, c);
+                                })),
                         )
-                        .on_click(cx.listener(move |s, _, w, c| {
-                            s.open_path(pb.clone(), w, c);
-                        })),
+                        .child(
+                            div()
+                                .id(("sidebar-recent-rm", r_idx))
+                                .absolute()
+                                .right(px(4.))
+                                .size(px(20.))
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(rgb(p.muted))
+                                .opacity(0.)
+                                .group_hover(grp, |s| s.opacity(1.))
+                                .hover(move |s| s.bg(rgb(p.pressed)).text_color(rgb(p.ink)))
+                                .tooltip(move |w, c| {
+                                    gpui_kit::component::tooltip::Tooltip::new(rm_tip).build(w, c)
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+                                .on_click(cx.listener(move |s, _, _, c| {
+                                    c.stop_propagation();
+                                    s.forget_recent(&rm_pb, c);
+                                }))
+                                .child(icon("close").with_size(px(11.))),
+                        ),
                 );
             }
             entries = entries.child(
@@ -2687,6 +2725,7 @@ impl Workbench {
                     .child(section_header(
                         crate::i18n::t(self.prefs.language).recent_opened,
                     ));
+            let rm_tip = crate::i18n::t(self.prefs.language).remove_recent_item;
             for (idx, raw) in self.recent.iter().take(5).enumerate() {
                 let path = std::path::PathBuf::from(raw);
                 let name = path
@@ -2699,9 +2738,12 @@ impl Workbench {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let open_path = path.clone();
+                let rm_path = path.clone();
+                let grp: SharedString = format!("empty-recent-grp-{idx}").into();
                 recent_list = recent_list.child(
                     div()
                         .id(("empty-recent", idx))
+                        .group(grp.clone())
                         .w_full()
                         .h(px(34.))
                         .px(px(8.))
@@ -2732,15 +2774,47 @@ impl Workbench {
                                 )
                                 .child(div().truncate().child(name)),
                         )
-                        .when(!parent_hint.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(p.muted))
-                                    .child(parent_hint),
-                            )
-                        }),
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .when(!parent_hint.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(p.muted))
+                                            .child(parent_hint),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id(("empty-recent-rm", idx))
+                                        .size(px(22.))
+                                        .rounded(px(5.))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_color(rgb(p.muted))
+                                        .opacity(0.)
+                                        .group_hover(grp, |s| s.opacity(1.))
+                                        .hover(move |s| s.bg(rgb(p.pressed)).text_color(rgb(p.ink)))
+                                        .tooltip(move |w, c| {
+                                            gpui_kit::component::tooltip::Tooltip::new(rm_tip)
+                                                .build(w, c)
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, c| {
+                                            c.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |s, _, _, c| {
+                                            c.stop_propagation();
+                                            s.forget_recent(&rm_path, c);
+                                        }))
+                                        .child(icon("close").with_size(px(11.5))),
+                                ),
+                        ),
                 );
             }
             col = col.child(recent_list);

@@ -1537,6 +1537,7 @@ impl Workbench {
         if self.ephemeral {
             return;
         }
+        let requested_path = path.clone();
         let worker = c
             .background_executor()
             .spawn(async move { storage::open(&path) });
@@ -1606,13 +1607,18 @@ impl Workbench {
                         s.collapse_sidebar();
                     }
                 }
-                Err(error) => s.show_panel(
-                    Panel::Error(
-                        crate::i18n::t(s.prefs.language).open_doc_error(&error.to_string()),
-                    ),
-                    w,
-                    c,
-                ),
+                Err(error) => {
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        s.forget_recent(&requested_path, c);
+                    }
+                    s.show_panel(
+                        Panel::Error(
+                            crate::i18n::t(s.prefs.language).open_doc_error(&error.to_string()),
+                        ),
+                        w,
+                        c,
+                    );
+                }
             });
         })
         .detach();
