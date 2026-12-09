@@ -75,13 +75,12 @@ pub(crate) fn open_bounded(path: &Path, limit: u64) -> io::Result<FileSnapshot> 
     if metadata.len() > limit {
         return Err(io::Error::other("文件超过 32 MB，未打开，原文件没有改动"));
     }
-    let mut source = String::new();
-    File::open(path)?
-        .take(limit + 1)
-        .read_to_string(&mut source)?;
-    if source.len() as u64 > limit {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
         return Err(io::Error::other("文件读取时超过 32 MB"));
     }
+    let source = decode_text_bytes(&bytes)?;
     Ok(FileSnapshot {
         path: fs::canonicalize(path)?,
         source: source.into(),
@@ -90,6 +89,57 @@ pub(crate) fn open_bounded(path: &Path, limit: u64) -> io::Result<FileSnapshot> 
         permissions: metadata.permissions(),
         read_limit: limit,
     })
+}
+
+/// Decode a Markdown file's raw bytes into UTF-8 text.
+///
+/// Supports:
+/// - UTF-8 (with or without leading BOM)
+/// - UTF-16 LE / UTF-16 BE (with BOM)
+/// - GB18030 / GBK / GB2312 (common Chinese Windows ANSI encoding)
+///
+/// Rejects binary files (NUL bytes without UTF-16 BOM) and undecodable byte streams.
+fn decode_text_bytes(bytes: &[u8]) -> io::Result<String> {
+    // 1. UTF-16 LE / UTF-16 BE with BOM (must precede NUL-byte binary check
+    //    because UTF-16 naturally contains 0x00 bytes for ASCII characters).
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        if let Some(decoded) =
+            encoding_rs::UTF_16LE.decode_without_bom_handling_and_without_replacement(rest)
+        {
+            return Ok(decoded.into_owned());
+        }
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF])
+        && let Some(decoded) =
+            encoding_rs::UTF_16BE.decode_without_bom_handling_and_without_replacement(rest)
+    {
+        return Ok(decoded.into_owned());
+    }
+
+    // 2. Reject binary files (NUL bytes in the leading 8 KiB).
+    let probe_len = bytes.len().min(8192);
+    if bytes[..probe_len].contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "文件包含二进制数据，无法作为 Markdown 文档打开",
+        ));
+    }
+
+    // 3. Fast path: valid UTF-8 (preserved byte-for-byte, including any leading BOM).
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Ok(text.to_owned());
+    }
+
+    // 4. Strict GB18030 (superset of GBK / GB2312).
+    if let Some(decoded) =
+        encoding_rs::GB18030.decode_without_bom_handling_and_without_replacement(bytes)
+    {
+        return Ok(decoded.into_owned());
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "文件编码不受支持或包含无法解析的二进制数据（支持 UTF-8 / UTF-16 / GBK / GB18030）",
+    ))
 }
 
 fn check(snapshot: &FileSnapshot) -> io::Result<()> {
@@ -437,5 +487,42 @@ mod tests {
         assert!(!entries[2].directory);
         assert_eq!(entries[2].name, "alpha.md");
         assert_eq!(entries[2].depth, 0);
+    }
+
+    #[test]
+    fn decodes_utf8_bom_utf16_and_gbk_while_rejecting_binary() {
+        // UTF-8 with BOM is preserved byte-for-byte.
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice("# 标题\n正文".as_bytes());
+        assert_eq!(
+            decode_text_bytes(&utf8_bom).unwrap(),
+            "\u{FEFF}# 标题\n正文"
+        );
+
+        // UTF-16 LE with BOM (common Windows Notepad / PowerShell output).
+        let mut utf16_le = vec![0xFF, 0xFE];
+        for u in "# 你好\r\n世界".encode_utf16() {
+            utf16_le.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode_text_bytes(&utf16_le).unwrap(), "# 你好\r\n世界");
+
+        // UTF-16 BE with BOM.
+        let mut utf16_be = vec![0xFE, 0xFF];
+        for u in "# Hello".encode_utf16() {
+            utf16_be.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(decode_text_bytes(&utf16_be).unwrap(), "# Hello");
+
+        // GBK / GB18030 Chinese Markdown.
+        let (gbk_bytes, _, had_err) = encoding_rs::GB18030.encode("# 中文文档\r\n这是 GBK 编码。");
+        assert!(!had_err);
+        assert_eq!(
+            decode_text_bytes(&gbk_bytes).unwrap(),
+            "# 中文文档\r\n这是 GBK 编码。"
+        );
+
+        // Binary / invalid bytes are cleanly rejected.
+        assert!(decode_text_bytes(&[0xFF]).is_err());
+        assert!(decode_text_bytes(b"PNG\x00\x01\x02binary").is_err());
     }
 }
