@@ -365,7 +365,9 @@ pub struct Writer {
     _color_picker_subs: Vec<Subscription>,
     pub(super) ghost_ink: Option<crate::ai::GhostInkSession>,
     pub(super) ai_generation: u64,
-    pub(super) ai_settle_flash: Option<(usize, std::time::Instant)>,
+    /// Brief calm settle highlight over `(start_block, end_block)` after an AI
+    /// edit or chat proposal is applied to the document.
+    pub(super) ai_settle_flash: Option<(usize, usize, std::time::Instant)>,
     pub(super) prose_overlay_dirty: bool,
     bounds: Bounds<Pixels>,
     pub(super) dragging: bool,
@@ -1459,7 +1461,13 @@ impl Writer {
             None
         };
         if let Some(b_idx) = settled_block {
-            self.ai_settle_flash = Some((b_idx, cx.background_executor().now()));
+            let start_b = session.start_block_index.min(b_idx);
+            let end_b = self
+                .prose
+                .top_block_index_at(self.prose.selection().head())
+                .unwrap_or(b_idx)
+                .max(b_idx);
+            self.ai_settle_flash = Some((start_b, end_b, cx.background_executor().now()));
             self.after_prose_edit(window, cx);
         } else {
             cx.notify();
@@ -1600,8 +1608,13 @@ impl Writer {
         if !chunk.is_empty() {
             let pos = self.prose.selection().head();
             if self.prose.insert_ghost_ink_at(pos, &chunk) {
-                let b_idx = self.prose.top_block_index_at(pos).unwrap_or(0);
-                self.ai_settle_flash = Some((b_idx, cx.background_executor().now()));
+                let start_b = self.prose.top_block_index_at(pos).unwrap_or(0);
+                let end_b = self
+                    .prose
+                    .top_block_index_at(self.prose.selection().head())
+                    .unwrap_or(start_b)
+                    .max(start_b);
+                self.ai_settle_flash = Some((start_b, end_b, cx.background_executor().now()));
                 self.after_prose_edit(window, cx);
                 return;
             }
@@ -3211,13 +3224,13 @@ impl Render for Writer {
                 self.heading_flash = None;
             }
         }
-        if let Some((_, started)) = self.ai_settle_flash {
+        if let Some((_, _, started)) = self.ai_settle_flash {
             let elapsed = cx
                 .background_executor()
                 .now()
                 .saturating_duration_since(started)
                 .as_secs_f32();
-            if elapsed < 0.68 && !cx.reduce_motion() {
+            if elapsed < 0.78 && !cx.reduce_motion() {
                 window.request_animation_frame();
             } else {
                 self.ai_settle_flash = None;

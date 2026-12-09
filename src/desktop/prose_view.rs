@@ -2081,19 +2081,16 @@ pub(super) fn render_prose_canvas(writer: &Writer, cx: &mut Context<Writer>) -> 
             Some((fpos, peak * factor))
         }
     });
-    let ai_settle_flash = writer.ai_settle_flash.and_then(|(b_idx, started)| {
-        let elapsed = cx
-            .background_executor()
-            .now()
-            .saturating_duration_since(started)
-            .as_secs_f32();
-        if elapsed >= 0.68 {
-            None
-        } else {
-            let t = 1.0 - (elapsed / 0.68);
-            Some((b_idx, elapsed, t * t * if p.dark { 0.16 } else { 0.095 }))
-        }
-    });
+    let ai_settle_flash = writer
+        .ai_settle_flash
+        .and_then(|(start_b, end_b, started)| {
+            let elapsed = cx
+                .background_executor()
+                .now()
+                .saturating_duration_since(started)
+                .as_secs_f32();
+            (elapsed < 0.78).then_some((start_b, end_b, elapsed))
+        });
     let ai_target_state = writer.inline_ai.as_ref().map(|s| {
         let now = cx.background_executor().now();
         let thinking_t = match s.phase {
@@ -2384,26 +2381,60 @@ pub(super) fn render_prose_canvas(writer: &Writer, cx: &mut Context<Writer>) -> 
                         },
                     )
                     .when_some(
-                        ai_settle_flash.and_then(|(b_idx, elapsed, alpha)| {
-                            (b_idx == block_index && alpha > 0.002).then_some((elapsed, alpha))
-                        }),
-                        |d, (elapsed, alpha)| {
-                            let mut d = d.child(
-                                div()
-                                    .absolute()
-                                    .top(px(-3.))
-                                    .bottom(px(-3.))
-                                    .left(px(-8.))
-                                    .right(px(-8.))
-                                    .rounded(px(8.))
-                                    .bg(p.accent_soft(alpha)),
-                            );
-                            if let Some(sweep) =
-                                render_settle_sweep_once(p, elapsed, 0.68, reduced_motion)
-                            {
-                                d = d.child(sweep);
+                        ai_settle_flash.and_then(|(start_b, end_b, elapsed)| {
+                            if block_index < start_b || block_index > end_b {
+                                return None;
                             }
-                            d
+                            // Peak on frame 0 simultaneously with the text change,
+                            // then dissolve smoothly top-to-bottom like ink settling.
+                            let tail_extra = if reduced_motion {
+                                0.0
+                            } else {
+                                (block_index.saturating_sub(start_b) as f32 * 0.018).min(0.14)
+                            };
+                            let dur = 0.62 + tail_extra;
+                            let t = (elapsed / dur).clamp(0.0, 1.0);
+                            let env = if reduced_motion {
+                                1.0 - t
+                            } else {
+                                (1.0 - t).powi(3)
+                            };
+                            (env > 0.004).then_some((
+                                env,
+                                block_index > start_b,
+                                block_index < end_b,
+                            ))
+                        }),
+                        |d, (env, has_prev, has_next)| {
+                            let wash_a = env * if p.dark { 0.12 } else { 0.065 };
+                            let rail_a = env * if p.dark { 0.72 } else { 0.56 };
+                            let mut wash = div()
+                                .absolute()
+                                .top(px(if has_prev { -4. } else { -2. }))
+                                .bottom(px(if has_next { -4. } else { -2. }))
+                                .left(px(-8.))
+                                .right(px(-8.))
+                                .bg(p.accent_soft(wash_a));
+                            if !has_prev {
+                                wash = wash.rounded_t(px(6.));
+                            }
+                            if !has_next {
+                                wash = wash.rounded_b(px(6.));
+                            }
+                            let mut rail = div()
+                                .absolute()
+                                .top(px(if has_prev { -8. } else { 1. }))
+                                .bottom(px(if has_next { -8. } else { 1. }))
+                                .left(px(-10.))
+                                .w(px(2.5))
+                                .bg(p.accent_soft(rail_a));
+                            if !has_prev {
+                                rail = rail.rounded_t(px(2.));
+                            }
+                            if !has_next {
+                                rail = rail.rounded_b(px(2.));
+                            }
+                            d.child(wash).child(rail)
                         },
                     )
                     .when_some(
@@ -6565,13 +6596,16 @@ fn render_settle_sweep_once(
                 let w = f32::from(bounds.size.width).max(1.0);
                 let band_w = 160.0_f32.min(w * 0.65);
                 let center = -band_w * 0.4 + (w + band_w * 0.8) * progress;
-                let slices = 12usize;
+                let slices = 32usize;
                 let slice_w = band_w / (slices as f32);
+                let start_x = center - band_w * 0.5;
                 for i in 0..slices {
                     let u = ((i as f32 + 0.5) / (slices as f32)) * std::f32::consts::PI;
                     let a = peak * u.sin().powi(2);
-                    let x0 = (center - band_w * 0.5 + (i as f32) * slice_w).max(0.0);
-                    let x1 = (x0 + slice_w + 0.5).min(w);
+                    let raw_x0 = start_x + (i as f32) * slice_w;
+                    let raw_x1 = start_x + ((i + 1) as f32) * slice_w;
+                    let x0 = raw_x0.max(0.0);
+                    let x1 = raw_x1.min(w);
                     if x1 > x0 {
                         let rect = Bounds::new(
                             point(bounds.origin.x + px(x0), bounds.origin.y),

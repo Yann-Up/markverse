@@ -1792,7 +1792,7 @@ impl Workbench {
                                     .tone(ButtonTone::Primary)
                                     .scale(ButtonScale::Md)
                                     .icon("refresh")
-                                    .disabled(self.s3_probe_busy)
+                                    .loading(self.s3_probe_busy)
                                     .on_click(
                                         cx.listener(|s, _, w, c| s.probe_s3_connection(w, c)),
                                     ),
@@ -1957,7 +1957,9 @@ impl Workbench {
                                         .flex_shrink_0()
                                         .accessibility_label(t.set_ai_fetch_models)
                                         .tooltip(t.set_ai_fetch_models)
-                                        .child(icon("refresh").with_size(px(14.)))
+                                        .when(!self.ai_models_busy, |b| {
+                                            b.child(icon("refresh").with_size(px(14.)))
+                                        })
                                         .on_click(cx.listener(|s, _, _, c| {
                                             s.fetch_ai_models(c);
                                         })),
@@ -2096,23 +2098,16 @@ impl Workbench {
                                     UiButton::new(
                                         "ai-probe-btn",
                                         if self.ai_probe_busy {
-                                            t.stop
+                                            t.set_ai_testing
                                         } else {
                                             t.set_ai_test_btn
                                         },
                                         fp,
                                     )
-                                    .tone(if self.ai_probe_busy {
-                                        ButtonTone::Secondary
-                                    } else {
-                                        ButtonTone::Primary
-                                    })
+                                    .tone(ButtonTone::Primary)
                                     .scale(ButtonScale::Md)
-                                    .icon(if self.ai_probe_busy {
-                                        "close"
-                                    } else {
-                                        "sparkles"
-                                    })
+                                    .icon("sparkles")
+                                    .loading(self.ai_probe_busy)
                                     .on_click(cx.listener(
                                         |s, _, _, c| {
                                             s.probe_ai_connection(c);

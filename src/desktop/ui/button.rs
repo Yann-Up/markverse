@@ -37,6 +37,7 @@ pub(crate) struct UiButton {
     scale: ButtonScale,
     palette: Palette,
     disabled: bool,
+    loading: bool,
     active: bool,
     full_width: bool,
     tooltip: Option<SharedString>,
@@ -53,6 +54,7 @@ impl UiButton {
             scale: ButtonScale::Md,
             palette,
             disabled: false,
+            loading: false,
             active: false,
             full_width: false,
             tooltip: None,
@@ -77,6 +79,11 @@ impl UiButton {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    pub fn loading(mut self, loading: bool) -> Self {
+        self.loading = loading;
         self
     }
 
@@ -118,6 +125,7 @@ impl RenderOnce for UiButton {
             .px(px(pad_x))
             .rounded(px(radius))
             .disabled(self.disabled)
+            .loading(self.loading)
             .selected(self.active)
             .accessibility_label(self.label.clone())
             .when(self.full_width, |b| b.w_full())
@@ -147,8 +155,10 @@ impl RenderOnce for UiButton {
                 .gap(px(5.5))
                 .text_size(px(font_sz))
                 .font_weight(FontWeight::NORMAL)
-                .when_some(self.leading_icon, |d, name| {
-                    d.child(icon(name).with_size(px(icon_sz)).flex_shrink_0())
+                .when(!self.loading, |d| {
+                    d.when_some(self.leading_icon, |d, name| {
+                        d.child(icon(name).with_size(px(icon_sz)).flex_shrink_0())
+                    })
                 })
                 .child(self.label),
         );

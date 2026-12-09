@@ -23,6 +23,7 @@ use gpui_kit::{
         Sizable,
         button::{Button, ButtonVariants},
         scroll::ScrollableElement,
+        spinner::Spinner,
     },
     prelude::*,
     *,
@@ -449,6 +450,13 @@ impl Workbench {
             return;
         }
         let applied = writer.update(c, |wr, c| {
+            let pre_prose = wr.is_prose_mode().then(|| {
+                let sel = wr.prose.selection();
+                let start_block = wr.prose.top_block_index_at(sel.from()).unwrap_or(0);
+                let prev_count = wr.prose.doc().child_count();
+                let was_empty = wr.editor.document.source().trim().is_empty();
+                (start_block, prev_count, was_empty)
+            });
             let ok = if wr.is_prose_mode() {
                 let sel = wr.prose.selection();
                 match mode {
@@ -499,13 +507,39 @@ impl Workbench {
             };
             if ok {
                 if wr.is_prose_mode() {
-                    let b_idx = wr
-                        .prose
-                        .top_block_index_at(wr.prose.selection().head())
-                        .unwrap_or(0);
-                    wr.ai_settle_flash = Some((b_idx, c.background_executor().now()));
+                    let last_block = wr.prose.doc().child_count().saturating_sub(1);
+                    let (start_b, end_b) = match (mode, pre_prose) {
+                        (ChatApplyMode::ReplaceDocument, _) => (0, last_block),
+                        (ChatApplyMode::AppendToDocument, Some((_, prev_count, was_empty))) => {
+                            let start = if was_empty {
+                                0
+                            } else {
+                                prev_count.min(last_block)
+                            };
+                            (start, last_block)
+                        }
+                        (_, Some((start_block, _, _))) => {
+                            let head_block = wr
+                                .prose
+                                .top_block_index_at(wr.prose.selection().head())
+                                .unwrap_or(start_block);
+                            (start_block.min(head_block), head_block.max(start_block))
+                        }
+                        _ => (0, last_block),
+                    };
+                    wr.ai_settle_flash = Some((start_b, end_b, c.background_executor().now()));
+                    if mode == ChatApplyMode::ReplaceDocument {
+                        wr.prose.set_text_selection(0, 0);
+                        wr.scroll.set_offset(point(px(0.), px(0.)));
+                    }
                     wr.after_prose_edit(w, c);
                 } else {
+                    if mode == ChatApplyMode::ReplaceDocument {
+                        let _ = wr
+                            .editor
+                            .select(crate::document::Selection { anchor: 0, head: 0 });
+                        wr.scroll.set_offset(point(px(0.), px(0.)));
+                    }
                     wr.caret_placed = true;
                     wr.changed(w, c);
                 }
@@ -906,33 +940,28 @@ impl Workbench {
                         let mut card = div().w_full().flex().flex_col().gap(px(8.));
 
                         // 1. Collapsible reasoning trace (DeepSeek R1 / Qwen / Claude thinking)
+                        // Borderless inline header matching the pre-token thinking row so
+                        // waiting → reasoning → answer transitions without a card jump.
                         if !turn.reasoning.trim().is_empty() {
                             let is_still_thinking =
                                 turn.streaming && turn.content.trim().is_empty();
                             card = card.child(
                                 div()
                                     .w_full()
-                                    .rounded(px(8.))
-                                    .bg(rgb(p.paper))
-                                    .border_1()
-                                    .border_color(Hsla {
-                                        a: 0.55,
-                                        ..rgb(p.edge).into()
-                                    })
-                                    .px(px(9.))
-                                    .py(px(6.))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(5.))
+                                    .gap(px(6.))
                                     .child(
                                         div()
                                             .id(("chat-reason-toggle", turn_id))
                                             .cursor_pointer()
+                                            .px(px(2.))
                                             .flex()
                                             .items_center()
-                                            .gap(px(5.))
-                                            .text_size(px(11.))
+                                            .gap(px(6.))
+                                            .text_size(px(12.))
                                             .text_color(rgb(p.muted))
+                                            .hover(move |s| s.text_color(rgb(p.ink)))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |s, _, _, c| {
@@ -940,31 +969,44 @@ impl Workbench {
                                                     c.notify();
                                                 }),
                                             )
-                                            .child(
-                                                icon(if turn.show_reasoning {
-                                                    "chevron"
-                                                } else {
-                                                    "chevron-right"
-                                                })
-                                                .with_size(px(11.)),
-                                            )
+                                            .when(is_still_thinking, |d| {
+                                                d.child(
+                                                    Spinner::new()
+                                                        .with_size(px(13.))
+                                                        .color(rgb(p.accent).into()),
+                                                )
+                                            })
                                             .child(if is_still_thinking {
                                                 t.ai_reasoning_thinking
                                             } else if turn.show_reasoning {
                                                 t.ai_reasoning_hide
                                             } else {
                                                 t.ai_reasoning_show
-                                            }),
+                                            })
+                                            .child(
+                                                icon(if turn.show_reasoning {
+                                                    "chevron"
+                                                } else {
+                                                    "chevron-right"
+                                                })
+                                                .with_size(px(11.5)),
+                                            ),
                                     )
                                     .when(turn.show_reasoning, |d| {
                                         d.child(
                                             div()
                                                 .id(("chat-reason-body", turn_id))
+                                                .ml(px(6.))
+                                                .pl(px(10.))
+                                                .border_l_2()
+                                                .border_color(Hsla {
+                                                    a: 0.6,
+                                                    ..rgb(p.edge).into()
+                                                })
                                                 .max_h(px(220.))
                                                 .overflow_y_scroll()
-                                                .pt(px(2.))
                                                 .text_size(px(11.5))
-                                                .line_height(relative(1.5))
+                                                .line_height(relative(1.55))
                                                 .text_color(rgb(p.muted))
                                                 .child(turn.reasoning.trim().to_owned()),
                                         )
@@ -1121,7 +1163,12 @@ impl Workbench {
                                                     } else {
                                                         p.accent
                                                     }))
-                                                    .child(
+                                                    .child(if !proposal.complete {
+                                                        Spinner::new()
+                                                            .with_size(px(13.))
+                                                            .color(rgb(p.accent).into())
+                                                            .into_any_element()
+                                                    } else {
                                                         icon(if is_applied {
                                                             "check"
                                                         } else if is_rejected {
@@ -1129,8 +1176,9 @@ impl Workbench {
                                                         } else {
                                                             "edit"
                                                         })
-                                                        .with_size(px(13.)),
-                                                    ),
+                                                        .with_size(px(13.))
+                                                        .into_any_element()
+                                                    }),
                                             )
                                             .child(
                                                 div()
@@ -1550,7 +1598,11 @@ impl Workbench {
                                     .px(px(2.))
                                     .text_size(px(12.))
                                     .text_color(rgb(p.muted))
-                                    .child(icon("sparkles").with_size(px(13.)))
+                                    .child(
+                                        Spinner::new()
+                                            .with_size(px(13.))
+                                            .color(rgb(p.accent).into()),
+                                    )
                                     .child(t.ai_streaming_placeholder),
                             );
                         }
@@ -1874,11 +1926,15 @@ impl Workbench {
             if self.ai_models_busy {
                 list = list.child(
                     div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
                         .px(px(8.))
                         .py(px(5.))
                         .text_size(px(11.))
                         .text_color(rgb(fp.muted))
-                        .child(t.ai_streaming_placeholder),
+                        .child(Spinner::new().xsmall().color(rgb(fp.accent).into()))
+                        .child(t.set_ai_fetching),
                 );
             }
 
@@ -2115,6 +2171,8 @@ impl Workbench {
                         cx.listener(|s, _, _, c| {
                             s.prefs.ai.enter_to_send = true;
                             s.ai_send_picker_open = false;
+                            s.ai_chat_input
+                                .update(c, |st, c| st.set_submit_on_enter(true, c));
                             c.notify();
                             s.persist_preferences(c);
                         }),
@@ -2132,6 +2190,8 @@ impl Workbench {
                         cx.listener(|s, _, _, c| {
                             s.prefs.ai.enter_to_send = false;
                             s.ai_send_picker_open = false;
+                            s.ai_chat_input
+                                .update(c, |st, c| st.set_submit_on_enter(false, c));
                             c.notify();
                             s.persist_preferences(c);
                         }),
@@ -2180,7 +2240,7 @@ impl Workbench {
                     .when(!self.ai_chat.attachments.is_empty(), |d| d.child(chips_bar))
                     .child(
                         div()
-                            .capture_key_down(cx.listener(|s, ev: &KeyDownEvent, w, c| {
+                            .capture_key_down(cx.listener(|s, ev: &KeyDownEvent, _w, c| {
                                 if ev.keystroke.key == "escape"
                                     && (s.ai_model_picker_open
                                         || s.ai_context_picker_open
@@ -2191,17 +2251,6 @@ impl Workbench {
                                     s.ai_context_picker_open = false;
                                     s.ai_send_picker_open = false;
                                     c.notify();
-                                    return;
-                                }
-                                if ev.keystroke.key == "enter" {
-                                    let mods = &ev.keystroke.modifiers;
-                                    let mod_pressed = mods.control || mods.platform;
-                                    let bare_enter =
-                                        !mods.shift && !mods.control && !mods.platform && !mods.alt;
-                                    if mod_pressed || (s.prefs.ai.enter_to_send && bare_enter) {
-                                        c.stop_propagation();
-                                        s.send_ai_chat_message(None, w, c);
-                                    }
                                 }
                             }))
                             .child(

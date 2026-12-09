@@ -463,8 +463,11 @@ impl Workbench {
         });
         let ai_system_prompt =
             cx.new(|c| TextareaState::new(window, c).placeholder(t.ph_ai_system_prompt));
-        let ai_chat_input =
-            cx.new(|c| TextareaState::new(window, c).placeholder(t.ph_ai_chat_input));
+        let ai_chat_input = cx.new(|c| {
+            TextareaState::new(window, c)
+                .placeholder(t.ph_ai_chat_input)
+                .submit_on_enter(Preferences::default().ai.enter_to_send)
+        });
         let secrets = crate::secrets::default_store(preview);
         let image_cache = crate::media::RemoteImageCache::new(preview);
         let subscriptions = vec![
@@ -652,16 +655,26 @@ impl Workbench {
                     }
                 }
             }),
-            cx.subscribe(&ai_chat_input, |s, state, event: &InputEvent, c| {
-                if matches!(event, InputEvent::Change) {
-                    let val = state.read(c).value();
-                    if val.ends_with('@') && !s.ai_context_picker_open {
-                        s.ai_context_picker_open = true;
-                        s.ai_model_picker_open = false;
+            cx.subscribe_in(
+                &ai_chat_input,
+                window,
+                |s, state, event: &InputEvent, w, c| match event {
+                    InputEvent::Change => {
+                        let val = state.read(c).value();
+                        if val.ends_with('@') && !s.ai_context_picker_open {
+                            s.ai_context_picker_open = true;
+                            s.ai_model_picker_open = false;
+                        }
+                        c.notify();
                     }
-                    c.notify();
-                }
-            }),
+                    InputEvent::PressEnter { secondary, shift }
+                        if *secondary || (s.prefs.ai.enter_to_send && !*shift) =>
+                    {
+                        s.send_ai_chat_message(None, w, c);
+                    }
+                    _ => {}
+                },
+            ),
         ];
         let mut s = Self {
             tabs: vec![],
@@ -2265,7 +2278,10 @@ impl Workbench {
         self.focus_mode = prefs.focus_mode;
         self.typewriter = prefs.typewriter;
         self.toc_pinned = prefs.toc_auto_open;
+        let enter_to_send = prefs.ai.enter_to_send;
         self.prefs = prefs;
+        self.ai_chat_input
+            .update(c, |st, c| st.set_submit_on_enter(enter_to_send, c));
         let p = self.p();
         p.apply_with_typography(
             Some(w),
