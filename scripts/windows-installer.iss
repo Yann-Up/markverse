@@ -6,7 +6,7 @@
 ;   iscc /DAppVersion=0.1.0 /DOutputBaseFilename=MarkVerse-v0.1.0-windows-x64-setup scripts/windows-installer.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.1.4"
+  #define AppVersion "0.1.5"
 #endif
 
 #ifndef OutputBaseFilename
