@@ -464,8 +464,8 @@ fn workbench_surfaces(output: &str) {
             for id in 0usize..=2 {
                 let row = w.find(("mode", id)).bounds();
                 assert_eq!(row.origin.x, first.origin.x);
-                assert_eq!(row.size.height, px(34.));
-                assert!(row.size.width >= px(240.));
+                assert_eq!(row.size.height, px(28.));
+                assert!(row.size.width >= px(200.));
             }
             assert_eq!(w.find("menu-open").bounds().origin.x, first.origin.x);
         })

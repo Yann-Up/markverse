@@ -202,42 +202,57 @@ fn run_chromium_print_to_pdf(
         crate::storage::display_path(profile_dir)
     );
 
+    #[cfg(all(unix, not(target_os = "macos")))]
+    const SANDBOX_MODES: &[bool] = &[false, true];
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    const SANDBOX_MODES: &[bool] = &[false];
+
+    let mut last_stderr = String::new();
     for headless_flag in ["--headless=new", "--headless"] {
-        let _ = fs::remove_file(pdf_path);
-        let mut cmd = Command::new(browser);
-        cmd.args([
-            headless_flag,
-            "--disable-gpu",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-extensions",
-            "--allow-file-access-from-files",
-            "--no-pdf-header-footer",
-            "--generate-pdf-document-outline",
-            &profile_arg,
-            &pdf_arg,
-            &html_url,
-        ]);
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let output = cmd.output()?;
-        if pdf_path.is_file() && fs::metadata(pdf_path).is_ok_and(|m| m.len() >= 8) {
-            return Ok(());
-        }
-        if headless_flag == "--headless" {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            return Err(io::Error::other(if stderr.is_empty() {
-                "浏览器无头打印未生成 PDF 文件".to_owned()
-            } else {
-                stderr
-            }));
+        for &no_sandbox in SANDBOX_MODES {
+            let _ = fs::remove_file(pdf_path);
+            let mut cmd = Command::new(browser);
+            cmd.arg(headless_flag);
+            if no_sandbox {
+                cmd.arg("--no-sandbox");
+            }
+            cmd.args([
+                "--disable-gpu",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-extensions",
+                "--allow-file-access-from-files",
+                "--no-pdf-header-footer",
+                "--generate-pdf-document-outline",
+                &profile_arg,
+                &pdf_arg,
+                &html_url,
+            ]);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let output = cmd.output()?;
+            if pdf_path.is_file() && fs::metadata(pdf_path).is_ok_and(|m| m.len() >= 8) {
+                return Ok(());
+            }
+            last_stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            if !no_sandbox
+                && !last_stderr.contains("No usable sandbox")
+                && !last_stderr.contains("SUID sandbox")
+                && !last_stderr.contains("user namespaces")
+            {
+                break;
+            }
         }
     }
-    Err(io::Error::other("PDF 导出失败"))
+    Err(io::Error::other(if last_stderr.is_empty() {
+        "浏览器无头打印未生成 PDF 文件".to_owned()
+    } else {
+        last_stderr
+    }))
 }
 
 #[cfg(target_os = "macos")]
