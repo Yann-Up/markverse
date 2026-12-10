@@ -33,9 +33,9 @@
 
 <p>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/design/images/showcase/markverse-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/design/images/showcase/markverse-light.png" />
-    <img src="docs/design/images/showcase/markverse-light.png" alt="MarkVerse 写作界面" width="900" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/design/images/showcase/markverse-dark.jpg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/design/images/showcase/markverse-light.jpg" />
+    <img src="docs/design/images/showcase/markverse-light.jpg" alt="MarkVerse 写作界面" width="900" />
   </picture>
 </p>
 
@@ -71,26 +71,38 @@
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/design/images/showcase/markverse-light.png" alt="MarkVerse 素白浅色界面" />
+      <img src="docs/design/images/showcase/markverse-light.jpg" alt="MarkVerse 素白浅色界面" />
       <br />
-      <sub><strong>素白 · 浅色模式</strong> — 纯白中性画布与朱红签名色，融合画布大纲、提示块与原地表格</sub>
+      <sub><strong>素白 · 浅色模式</strong> — 纯白中性画布与朱红签名色，融合侧边大纲、提示块与待办清单</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/design/images/showcase/markverse-dark.png" alt="MarkVerse 素白深色界面" />
+      <img src="docs/design/images/showcase/markverse-dark.jpg" alt="MarkVerse 素白深色界面" />
       <br />
       <sub><strong>素白 · 深色模式</strong> — 低眩光分层深灰工作台，适合夜间长文写作</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/design/images/showcase/markverse-settings.png" alt="MarkVerse 设置与 16 套主题" />
+      <img src="docs/design/images/showcase/markverse-ai-diff.jpg" alt="MarkVerse AI 伴写与双行号 Diff 审阅抽屉" />
       <br />
-      <sub><strong>外观与 8 组日夜主题</strong> — 浅色 / 深色 / 跟随系统独立切换与三槽字体选择器</sub>
+      <sub><strong>AI 伴写与双行号 Diff 审阅</strong> — 思考过程可折叠、<code>+N / -M</code> 提案卡片与独立审阅抽屉</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/design/images/showcase/markverse-palette.png" alt="MarkVerse 全局命令面板" />
+      <img src="docs/design/images/showcase/markverse-settings.png" alt="MarkVerse 设置与 16 套主题" />
       <br />
-      <sub><strong>全局命令面板</strong> — <code>Ctrl+P</code> / <code>⌘P</code> 统一搜索文档、大纲、主题与常用命令</sub>
+      <sub><strong>外观与 8 组日夜主题</strong> — 浅色 / 深色 / 跟随系统独立切换，支持自定义 <code>.toml</code> 主题</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/design/images/showcase/markverse-slash.jpg" alt="MarkVerse 双栏斜杠菜单" />
+      <br />
+      <sub><strong>双栏斜杠菜单</strong> — 空行输入 <code>/</code> 快速检索块类型，右侧实时展示块级结构预览</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/design/images/showcase/markverse-shortcuts.jpg" alt="MarkVerse 快捷键速查弹窗" />
+      <br />
+      <sub><strong>双栏快捷键速查</strong> — <code>⌘/</code> / <code>Ctrl+/</code> 一屏查阅按系统定制的全套零冲突快捷键</sub>
     </td>
   </tr>
 </table>
@@ -100,7 +112,7 @@
 - **完整富文本块支持**：标题、嵌套列表、待办清单、引用、GitHub Callouts（`[!NOTE]` / `[!TIP]` / `[!IMPORTANT]` / `[!WARNING]` / `[!CAUTION]`）、行内 GFM 表格（`Tab` 格间流转）、`syntect` 语法高亮代码卡片、**LaTeX 2D 数学公式**、**Mermaid 图表**以及 **S3 / Cloudflare R2 / 阿里云 OSS** 图床上传。
 - **零摩擦写作交互**：空行输入 `/` 唤起双栏斜杠菜单与块级预览、选区浮动格式条、粘贴链接自动成链、完整中文输入法（IME）支持、`F8` 段落聚焦与 `F9` 打字机模式。
 - **透明可控的 AI 协作**：模型思考过程自动折叠隔离、修改提案卡片展示 `+N / -M` 行级统计、最右侧双行号 Diff 审阅抽屉支持应用 / 拒绝 / 单步撤销、输入栏底部一键切模型与 `Enter` / `Ctrl+Enter` 发送方式。
-- **本地优先与安全保护**：外部双击 `.md` 默认以只读预览打开防误改；修订校验安全写入、崩溃恢复检查点、带主题与目录的独立 HTML 导出（`Ctrl+Shift+E`）以及官方源 / CNB 双通道应用内更新。
+- **本地优先、导出与系统集成**：外部双击 `.md` 默认以只读预览打开防误改；修订校验安全写入、崩溃恢复检查点、带书签目录的 **PDF 与主题化 HTML 导出**、**macOS 访达空格快速预览（Quick Look 扩展）**以及官方源 / CNB 双通道应用内更新。
 
 ## 下载安装
 
@@ -123,6 +135,7 @@
 | 切换左侧文件栏 | `⌘\` | `Ctrl+\` |
 | 查找与替换 | `⌘F` | `Ctrl+F` |
 | 导出主题化 HTML | `⇧⌘E` | `Ctrl+Shift+E` |
+| 快捷键速查弹窗 | `⌘/` | `Ctrl+/` |
 | 段落聚焦 / 打字机模式 | `F8` / `F9` | `F8` / `F9` |
 | 打开设置 | `⌘,` | `Ctrl+,` |
 

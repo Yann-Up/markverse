@@ -33,9 +33,9 @@
 
 <p>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/design/images/showcase/markverse-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/design/images/showcase/markverse-light.png" />
-    <img src="docs/design/images/showcase/markverse-light.png" alt="MarkVerse writing workbench" width="900" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/design/images/showcase/markverse-dark.jpg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/design/images/showcase/markverse-light.jpg" />
+    <img src="docs/design/images/showcase/markverse-light.jpg" alt="MarkVerse writing workbench" width="900" />
   </picture>
 </p>
 
@@ -71,26 +71,38 @@
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/design/images/showcase/markverse-light.png" alt="MarkVerse Paper Light" />
+      <img src="docs/design/images/showcase/markverse-light.jpg" alt="MarkVerse Paper Light" />
       <br />
-      <sub><strong>Paper Light</strong> — Pure neutral canvas with vermilion accent, Callouts, tables &amp; live TOC</sub>
+      <sub><strong>Paper Light</strong> — Pure neutral canvas with vermilion accent, Callouts, task lists &amp; live outline</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/design/images/showcase/markverse-dark.png" alt="MarkVerse Paper Dark" />
+      <img src="docs/design/images/showcase/markverse-dark.jpg" alt="MarkVerse Paper Dark" />
       <br />
       <sub><strong>Paper Dark</strong> — Low-glare elevated dark workspace crafted for long writing sessions</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/design/images/showcase/markverse-settings.png" alt="MarkVerse Settings & Themes" />
+      <img src="docs/design/images/showcase/markverse-ai-diff.jpg" alt="MarkVerse AI Studio & Diff Review Drawer" />
       <br />
-      <sub><strong>Settings &amp; 16 Palettes</strong> — Decoupled Light/Dark/System mode, 8 theme families &amp; 3-slot fonts</sub>
+      <sub><strong>AI Studio &amp; Diff Review Drawer</strong> — Collapsible reasoning, <code>+N / -M</code> proposal cards &amp; dual-line-number Diff</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/design/images/showcase/markverse-palette.png" alt="MarkVerse Command Palette" />
+      <img src="docs/design/images/showcase/markverse-settings.png" alt="MarkVerse Settings & 16 Themes" />
       <br />
-      <sub><strong>Command Palette</strong> — Jump across files, outline headings, themes &amp; actions (<code>Ctrl+P</code> / <code>⌘P</code>)</sub>
+      <sub><strong>Settings &amp; 16 Palettes</strong> — Decoupled Light/Dark/System mode, 8 theme families &amp; custom <code>.toml</code> themes</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/design/images/showcase/markverse-slash.jpg" alt="MarkVerse Two-Column Slash Menu" />
+      <br />
+      <sub><strong>Two-Column Slash Menu</strong> — Type <code>/</code> on an empty line for instant block search with live visual preview</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/design/images/showcase/markverse-shortcuts.jpg" alt="MarkVerse Keyboard Shortcuts Cheat Sheet" />
+      <br />
+      <sub><strong>Shortcuts Cheat Sheet</strong> — Press <code>⌘/</code> / <code>Ctrl+/</code> for a single-screen, OS-specific zero-conflict reference</sub>
     </td>
   </tr>
 </table>
@@ -100,7 +112,7 @@
 - **Rich Structured Editing** — Headings, nested lists, interactive task checkboxes, blockquotes, GitHub Callouts (`[!NOTE]` / `[!TIP]` / `[!IMPORTANT]` / `[!WARNING]` / `[!CAUTION]`), inline-editable GFM tables (`Tab` navigation), `syntect` syntax-highlighted code cards, **LaTeX 2D math**, **Mermaid diagrams**, and **S3 / Cloudflare R2 / Aliyun OSS** image hosting.
 - **Zero-Friction Authoring** — Two-column `/` slash menu with keyboard search & live preview, floating selection bubble bar, paste-URL-to-link, full CJK IME composition, `F8` paragraph focus, and `F9` typewriter mode.
 - **AI Companion & Inline Rewrite** — Collapsible model reasoning, structured document proposal cards (`+N / -M` stats), side-by-side Diff Review Drawer with one-click Apply / Reject / single-step Undo, bottom model pill switcher, and `Enter` / `Ctrl+Enter` send-key toggle.
-- **Local-First Safety & Export** — External `.md` double-clicks open read-only by default to prevent accidental edits; revision-guarded saves, bounded crash-recovery checkpoints, standalone themed HTML export (`Ctrl+Shift+E`), and dual-source in-app updates.
+- **Local-First Safety, Export & Native Integration** — External `.md` double-clicks open read-only by default to prevent accidental edits; revision-guarded saves, bounded crash-recovery checkpoints, **PDF & standalone themed HTML export**, **macOS Finder Spacebar Quick Look extension**, and dual-source in-app updates.
 
 ## Download
 
@@ -123,6 +135,7 @@ Prebuilt packages are published on [GitHub Releases](https://github.com/markvers
 | Toggle File Shelf | `⌘\` | `Ctrl+\` |
 | Search & Replace | `⌘F` | `Ctrl+F` |
 | Export Themed HTML | `⇧⌘E` | `Ctrl+Shift+E` |
+| Keyboard Shortcuts Cheat Sheet | `⌘/` | `Ctrl+/` |
 | Focus / Typewriter Mode | `F8` / `F9` | `F8` / `F9` |
 | Settings | `⌘,` | `Ctrl+,` |
 
