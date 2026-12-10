@@ -55,6 +55,7 @@ pub(super) fn build_export_html(
         theme,
         ExportRenderHooks {
             base_dir,
+            inline_local_images: false,
             highlight_code: Some(&hl),
             render_mermaid: Some(&mermaid),
             pdf,

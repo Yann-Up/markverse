@@ -57,6 +57,7 @@ pub type MermaidRenderHook<'a> = &'a dyn Fn(&str) -> Option<String>;
 #[derive(Default)]
 pub struct ExportRenderHooks<'a> {
     pub base_dir: Option<&'a Path>,
+    pub inline_local_images: bool,
     pub highlight_code: Option<CodeHighlightHook<'a>>,
     pub render_mermaid: Option<MermaidRenderHook<'a>>,
     pub pdf: Option<PdfExportConfig>,
@@ -194,11 +195,29 @@ pub fn to_html_with_options(
                     } else {
                         alt_buf.as_str()
                     };
-                    body.push_str(&format!(
-                        "<figure><img src=\"{}\" alt=\"{}\" /></figure>",
-                        escape_html(src),
-                        escape_html(alt)
-                    ));
+                    if hooks.inline_local_images && !src.starts_with("data:image/") {
+                        let label = if !alt.trim().is_empty() {
+                            alt.trim()
+                        } else {
+                            src.rsplit('/').next().unwrap_or(src)
+                        };
+                        let hint = if src.starts_with("http://") || src.starts_with("https://") {
+                            "网络图片在空格预览中受沙盒限制无法加载，点击右上角「通过 MarkVerse 打开」查看"
+                        } else {
+                            "本地关联图片在空格预览沙盒中暂不可读，点击右上角「通过 MarkVerse 打开」查看"
+                        };
+                        body.push_str(&format!(
+                            "<figure class=\"ql-img-placeholder\"><span class=\"ql-img-badge\">IMG</span><span class=\"ql-img-text\"><strong>{}</strong><small>{}</small></span></figure>",
+                            escape_html(label),
+                            escape_html(hint)
+                        ));
+                    } else {
+                        body.push_str(&format!(
+                            "<figure><img src=\"{}\" alt=\"{}\" /></figure>",
+                            escape_html(src),
+                            escape_html(alt)
+                        ));
+                    }
                     in_image = None;
                 }
                 _ => {}
@@ -282,7 +301,11 @@ pub fn to_html_with_options(
                 Tag::Image {
                     dest_url, title, ..
                 } => {
-                    let safe = resolve_image_src(dest_url.as_ref(), hooks.base_dir);
+                    let safe = resolve_image_src(
+                        dest_url.as_ref(),
+                        hooks.base_dir,
+                        hooks.inline_local_images,
+                    );
                     in_image = Some((safe, title.into_string(), String::new()));
                 }
                 _ => {}
@@ -342,9 +365,9 @@ pub fn to_html_with_options(
             Event::Rule => body.push_str("<hr />\n"),
             Event::TaskListMarker(checked) => {
                 body.push_str(if checked {
-                    "<input type=\"checkbox\" checked disabled /> "
+                    "<span class=\"task-box checked\" aria-checked=\"true\"><svg viewBox=\"0 0 12 12\" width=\"10\" height=\"10\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M2.2 6.3 4.8 8.9 9.8 3.4\"/></svg></span>"
                 } else {
-                    "<input type=\"checkbox\" disabled /> "
+                    "<span class=\"task-box\" aria-checked=\"false\"></span>"
                 });
             }
             _ => {}
@@ -478,13 +501,38 @@ h1 {{ font-size: 2em; margin: 0 0 0.7em; }}
 h2 {{ font-size: 1.48em; margin: 1.8em 0 0.55em; }}
 h3 {{ font-size: 1.24em; margin: 1.5em 0 0.45em; }}
 p {{ margin: 0 0 1.05em; }}
-a {{ color: var(--accent); text-underline-offset: 3px; }}
+a {{ color: var(--accent); text-underline-offset: 3px; overflow-wrap: anywhere; }}
 hr {{ border: 0; border-top: 1px solid var(--edge); margin: 2em 0; }}
 blockquote {{
   margin: 1.2em 0;
-  padding: 0.2em 0 0.2em 16px;
+  padding: 0.15em 0 0.15em 14px;
   border-left: 3px solid var(--accent);
   color: var(--muted);
+}}
+blockquote p {{ margin: 0 0 0.65em; }}
+blockquote p:last-child {{ margin-bottom: 0; }}
+li {{ margin: 0.28em 0; }}
+li:has(> .task-box), li:has(> p > .task-box) {{
+  list-style: none;
+  margin-left: -1.35em;
+}}
+.task-box {{
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  margin-right: 8px;
+  vertical-align: -2.5px;
+  border-radius: 4px;
+  border: 1.5px solid var(--edge);
+  background: var(--paper);
+  color: #ffffff;
+  box-sizing: border-box;
+}}
+.task-box.checked {{
+  background: var(--accent);
+  border-color: var(--accent);
 }}
 code {{
   font-family: ui-monospace, "Cascadia Code", "SFMono-Regular", Consolas, monospace;
@@ -493,6 +541,7 @@ code {{
   color: var(--accent);
   padding: 2px 6px;
   border-radius: 5px;
+  overflow-wrap: anywhere;
 }}
 .code-card {{
   margin: 1.25em 0;
@@ -510,23 +559,29 @@ code {{
 }}
 .code-card pre {{
   margin: 0;
-  padding: 14px 16px;
+  padding: 12px 16px;
   overflow-x: auto;
+  white-space: pre;
   line-height: 1.6;
+  -webkit-overflow-scrolling: touch;
 }}
 .code-card code {{
   background: none;
   color: var(--ink);
   padding: 0;
+  white-space: pre;
+  overflow-wrap: normal;
 }}
 .table-wrap {{
   margin: 1.3em 0;
   border: 1px solid var(--edge);
   border-radius: 10px;
-  overflow: hidden;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
 }}
 table {{
   width: 100%;
+  min-width: max-content;
   border-collapse: collapse;
   font-size: 0.92em;
 }}
@@ -548,11 +603,11 @@ figure img {{ max-width: 100%; height: auto; border-radius: 10px; border: 1px so
   background: var(--paper);
   border: 1px solid var(--edge);
   border-radius: 10px;
-  text-align: center;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
 }}
 .mermaid-card svg {{
-  max-width: 100%;
+  max-width: none;
   height: auto;
   display: block;
   margin: 0 auto;
@@ -562,9 +617,15 @@ figure img {{ max-width: 100%; height: auto; border-radius: 10px; border: 1px so
 }}
 .math-block {{
   margin: 1.2em 0;
-  padding: 8px 0;
-  text-align: center;
+  padding: 8px 4px;
   overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+}}
+.math-block math {{
+  display: block;
+  width: max-content;
+  margin: 0 auto;
 }}
 math {{
   font-size: 1.05em;
@@ -613,6 +674,9 @@ thead {{ display: table-header-group; }}
   h1, h2, h3, h4 {{ break-after: avoid; page-break-after: avoid; }}
   .code-card, .mermaid-card, .math-block, .callout, blockquote, figure, img, tr {{ break-inside: avoid; page-break-inside: avoid; }}
   .code-card pre {{ white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: visible; }}
+  .mermaid-card svg {{ max-width: 100%; }}
+  .table-wrap {{ overflow: visible; }}
+  table {{ min-width: 0; }}
 }}
 </style>
 </head>
@@ -728,7 +792,7 @@ fn sanitize_image_url(raw: &str) -> &str {
     }
 }
 
-fn resolve_image_src(raw: &str, base_dir: Option<&Path>) -> String {
+fn resolve_image_src(raw: &str, base_dir: Option<&Path>, inline_local: bool) -> String {
     let safe = sanitize_image_url(raw);
     if safe.is_empty() {
         return String::new();
@@ -750,7 +814,60 @@ fn resolve_image_src(raw: &str, base_dir: Option<&Path>) -> String {
         base.join(candidate)
     };
     let final_path = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    if inline_local && let Some(data_uri) = inline_local_image_data_uri(&final_path) {
+        return data_uri;
+    }
     path_to_file_url(&final_path)
+}
+
+fn inline_local_image_data_uri(path: &Path) -> Option<String> {
+    const MAX_INLINE_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_INLINE_IMAGE_BYTES {
+        return None;
+    }
+    let mime = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("bmp") => "image/bmp",
+        Some("avif") => "image/avif",
+        _ => return None,
+    };
+    let bytes = std::fs::read(path).ok()?;
+    let b64 = encode_base64(&bytes);
+    Some(format!("data:{mime};base64,{b64}"))
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 /// Convert a local filesystem path into a properly percent-encoded `file:///` URL.
@@ -1132,6 +1249,7 @@ mod tests {
             ExportTheme::default(),
             ExportRenderHooks {
                 base_dir: None,
+                inline_local_images: false,
                 highlight_code: None,
                 render_mermaid: Some(&|_| Some("<svg><rect/></svg>".into())),
                 pdf: Some(PdfExportConfig {

@@ -11,7 +11,8 @@ use markverse::{
     preferences::UiLanguage,
 };
 use mermaid_rs_renderer::{
-    LayoutConfig, Theme as MermaidTheme, compute_layout, parse_mermaid_strict, render_svg,
+    Direction, LayoutConfig, Theme as MermaidTheme, compute_layout, parse_mermaid_strict,
+    render_svg,
 };
 use std::{path::Path, slice, sync::LazyLock};
 use syntect::{
@@ -96,8 +97,8 @@ fn render_mermaid_svg_html(code: &str, dark: bool) -> Option<String> {
     theme.font_family =
         "\"PingFang SC\", \"Hiragino Sans GB\", -apple-system, \"Helvetica Neue\", sans-serif"
             .to_owned();
+    theme.background = "transparent".to_owned();
     if dark {
-        theme.background = hex_rgb(0x1f1f24);
         theme.primary_color = hex_rgb(0x27272e);
         theme.primary_border_color = hex_rgb(0x464652);
         theme.primary_text_color = hex_rgb(0xe4e4e7);
@@ -105,7 +106,6 @@ fn render_mermaid_svg_html(code: &str, dark: bool) -> Option<String> {
         theme.secondary_color = hex_rgb(0x232329);
         theme.tertiary_color = hex_rgb(0x2a2a32);
     } else {
-        theme.background = hex_rgb(0xf9f7f3);
         theme.primary_color = hex_rgb(0xf5f3ef);
         theme.primary_border_color = hex_rgb(0xd4cfc5);
         theme.primary_text_color = hex_rgb(0x1e1d1a);
@@ -113,7 +113,29 @@ fn render_mermaid_svg_html(code: &str, dark: bool) -> Option<String> {
         theme.secondary_color = hex_rgb(0xfdfcfa);
         theme.tertiary_color = hex_rgb(0xefece6);
     }
-    let layout = compute_layout(&parsed.graph, &theme, &LayoutConfig::default());
+    let mut layout = compute_layout(&parsed.graph, &theme, &LayoutConfig::default());
+    // Polish LR flowchart edges so arrows attach cleanly to the vertical center
+    // of target boxes instead of grazing top/bottom corners.
+    if matches!(parsed.graph.direction, Direction::LeftRight) {
+        let nodes = layout.nodes.clone();
+        for edge in &mut layout.edges {
+            if let (Some(src), Some(dst)) = (nodes.get(&edge.from), nodes.get(&edge.to))
+                && src.x + src.width <= dst.x + 2.0
+                && edge.points.len() >= 2
+            {
+                let sx = src.x + src.width;
+                let sy = src.y + src.height * 0.5;
+                let tx = dst.x;
+                let ty = dst.y + dst.height * 0.5;
+                let mid_x = (sx + tx) * 0.5;
+                edge.points = if (sy - ty).abs() < 2.0 {
+                    vec![(sx, sy), (tx, ty)]
+                } else {
+                    vec![(sx, sy), (mid_x, sy), (mid_x, ty), (tx, ty)]
+                };
+            }
+        }
+    }
     Some(render_svg(&layout, &theme, &LayoutConfig::default()))
 }
 
@@ -174,20 +196,41 @@ pub fn render_quicklook_html(
         theme,
         ExportRenderHooks {
             base_dir,
+            inline_local_images: true,
             highlight_code: Some(&hl),
             render_mermaid: Some(&mermaid),
             pdf: None,
         },
     );
 
-    // Quick Look popup polish: hide side TOC inside compact preview windows and
-    // ensure comfortable margins with smooth native scrolling.
+    // Quick Look popup polish: refined compact typography scale for Finder's
+    // preview window (crisp 14.5px prose, tighter headings/cards, hidden TOC).
     const QL_CSS: &str = "\n<style>\n\
         .toc { display: none !important; }\n\
-        .page { max-width: 780px; margin: 0 auto; padding: 28px 36px 48px; }\n\
-        body { -webkit-font-smoothing: antialiased; }\n\
-        pre { overflow-x: auto; }\n\
-        .mermaid svg { max-width: 100%; height: auto; }\n\
+        body { font-size: 14.5px; line-height: 1.72; -webkit-font-smoothing: antialiased; }\n\
+        .page { max-width: 760px; margin: 0 auto; padding: 24px 32px 42px; }\n\
+        h1 { font-size: 1.72em; margin: 0 0 0.6em; letter-spacing: -0.015em; }\n\
+        h2 { font-size: 1.32em; margin: 1.5em 0 0.5em; letter-spacing: -0.01em; }\n\
+        h3 { font-size: 1.12em; margin: 1.3em 0 0.4em; }\n\
+        p { margin: 0 0 0.9em; }\n\
+        hr { margin: 1.5em 0; }\n\
+        blockquote { margin: 1em 0; padding: 0.1em 0 0.1em 13px; }\n\
+        code { font-size: 0.86em; padding: 1.5px 5px; }\n\
+        .code-card { margin: 1em 0; border-radius: 8px; }\n\
+        .code-lang { font-size: 11px; padding: 6px 12px; }\n\
+        .code-card pre { padding: 10px 14px; font-size: 12.5px; line-height: 1.58; overflow-x: auto; }\n\
+        .callout { margin: 1em 0; padding: 10px 14px; border-radius: 8px; }\n\
+        .mermaid-card { margin: 1.1em 0; padding: 12px 14px; border-radius: 8px; }\n\
+        .math-block { margin: 1em 0; padding: 6px 4px; }\n\
+        math { font-size: 1em; }\n\
+        .table-wrap { margin: 1.1em 0; border-radius: 8px; }\n\
+        th, td { padding: 7px 12px; font-size: 0.9em; }\n\
+        .task-box { width: 14px; height: 14px; margin-right: 7px; vertical-align: -2px; }\n\
+        .ql-img-placeholder { display: flex; align-items: center; gap: 10px; margin: 0.95em 0; padding: 9px 12px; border-radius: 8px; background: var(--rail); border: 1px dashed var(--edge); color: var(--muted); }\n\
+        .ql-img-badge { flex-shrink: 0; font-size: 10px; font-weight: 600; letter-spacing: 0.04em; padding: 2px 6px; border-radius: 4px; background: var(--paper); border: 1px solid var(--edge); color: var(--muted); }\n\
+        .ql-img-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-size: 12px; line-height: 1.4; }\n\
+        .ql-img-text strong { color: var(--ink); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n\
+        .ql-img-text small { color: var(--muted); font-size: 11px; }\n\
     </style>\n";
     if let Some(idx) = html.rfind("</head>") {
         html.insert_str(idx, QL_CSS);
