@@ -67,19 +67,19 @@
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/design/images/showcase/markverse-light.jpg" alt="MarkVerse Paper Light" />
+      <img src="docs/design/images/showcase/markverse-light.png" alt="MarkVerse Paper Light" />
       <br />
       <sub><strong>Paper Light</strong> — Pure neutral canvas with vermilion accent, Callouts, task lists &amp; live outline</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/design/images/showcase/markverse-dark.jpg" alt="MarkVerse Paper Dark" />
+      <img src="docs/design/images/showcase/markverse-dark.png" alt="MarkVerse Paper Dark" />
       <br />
       <sub><strong>Paper Dark</strong> — Low-glare elevated dark workspace crafted for long writing sessions</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/design/images/showcase/markverse-ai-diff.jpg" alt="MarkVerse AI Studio & Diff Review Drawer" />
+      <img src="docs/design/images/showcase/markverse-ai-diff.png" alt="MarkVerse AI Studio & Diff Review Drawer" />
       <br />
       <sub><strong>AI Studio &amp; Diff Review Drawer</strong> — Collapsible reasoning, <code>+N / -M</code> proposal cards &amp; dual-line-number Diff</sub>
     </td>
@@ -91,12 +91,12 @@
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/design/images/showcase/markverse-slash.jpg" alt="MarkVerse Two-Column Slash Menu" />
+      <img src="docs/design/images/showcase/markverse-slash.png" alt="MarkVerse Two-Column Slash Menu" />
       <br />
       <sub><strong>Two-Column Slash Menu</strong> — Type <code>/</code> on an empty line for instant block search with live visual preview</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/design/images/showcase/markverse-shortcuts.jpg" alt="MarkVerse Keyboard Shortcuts Cheat Sheet" />
+      <img src="docs/design/images/showcase/markverse-shortcuts.png" alt="MarkVerse Keyboard Shortcuts Cheat Sheet" />
       <br />
       <sub><strong>Shortcuts Cheat Sheet</strong> — Press <code>⌘/</code> / <code>Ctrl+/</code> for a single-screen, OS-specific zero-conflict reference</sub>
     </td>

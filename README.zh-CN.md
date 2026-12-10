@@ -67,19 +67,19 @@
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/design/images/showcase/markverse-light.jpg" alt="MarkVerse 素白浅色界面" />
+      <img src="docs/design/images/showcase/markverse-light.png" alt="MarkVerse 素白浅色界面" />
       <br />
       <sub><strong>素白 · 浅色模式</strong> — 纯白中性画布与朱红签名色，融合侧边大纲、提示块与待办清单</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/design/images/showcase/markverse-dark.jpg" alt="MarkVerse 素白深色界面" />
+      <img src="docs/design/images/showcase/markverse-dark.png" alt="MarkVerse 素白深色界面" />
       <br />
       <sub><strong>素白 · 深色模式</strong> — 低眩光分层深灰工作台，适合夜间长文写作</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/design/images/showcase/markverse-ai-diff.jpg" alt="MarkVerse AI 伴写与双行号 Diff 审阅抽屉" />
+      <img src="docs/design/images/showcase/markverse-ai-diff.png" alt="MarkVerse AI 伴写与双行号 Diff 审阅抽屉" />
       <br />
       <sub><strong>AI 伴写与双行号 Diff 审阅</strong> — 思考过程可折叠、<code>+N / -M</code> 提案卡片与独立审阅抽屉</sub>
     </td>
@@ -91,12 +91,12 @@
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/design/images/showcase/markverse-slash.jpg" alt="MarkVerse 双栏斜杠菜单" />
+      <img src="docs/design/images/showcase/markverse-slash.png" alt="MarkVerse 双栏斜杠菜单" />
       <br />
       <sub><strong>双栏斜杠菜单</strong> — 空行输入 <code>/</code> 快速检索块类型，右侧实时展示块级结构预览</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/design/images/showcase/markverse-shortcuts.jpg" alt="MarkVerse 快捷键速查弹窗" />
+      <img src="docs/design/images/showcase/markverse-shortcuts.png" alt="MarkVerse 快捷键速查弹窗" />
       <br />
       <sub><strong>双栏快捷键速查</strong> — <code>⌘/</code> / <code>Ctrl+/</code> 一屏查阅按系统定制的全套零冲突快捷键</sub>
     </td>
