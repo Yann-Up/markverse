@@ -694,27 +694,13 @@ pub(super) fn render_html_block_preview(
         return body;
     }
 
+    let selected = writer.prose.is_block_selected(node_pos);
     let group_id = SharedString::from(format!("raw-html-{node_pos}"));
     div()
         .id(("html-preview", node_pos))
         .group(group_id.clone())
         .relative()
         .mx(px(-10.))
-        .px(px(10.))
-        .py(px(6.))
-        .rounded(px(9.))
-        .border_1()
-        .border_color(gpui::transparent_black())
-        .hover(move |s| {
-            s.border_color(Hsla {
-                a: 0.42,
-                ..rgb(p.edge).into()
-            })
-            .bg(Hsla {
-                a: 0.14,
-                ..rgb(p.rail).into()
-            })
-        })
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
         .on_click(cx.listener(move |s, _, w, c| {
@@ -724,7 +710,36 @@ pub(super) fn render_html_block_preview(
                 s.focus(w, c);
             }
         }))
-        .child(body)
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(9.))
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .group_hover(group_id.clone(), move |s| {
+                    s.border_color(Hsla {
+                        a: 0.42,
+                        ..rgb(p.edge).into()
+                    })
+                    .bg(Hsla {
+                        a: 0.14,
+                        ..rgb(p.rail).into()
+                    })
+                })
+                .child(body)
+                .when(selected, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(4.))
+                            .bg(p.selection_bg()),
+                    )
+                }),
+        )
         .child(
             div()
                 .absolute()

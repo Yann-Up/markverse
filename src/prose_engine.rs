@@ -1068,6 +1068,26 @@ impl ProseEngine {
         self.apply(tr)
     }
 
+    /// Progressive Select All (MarkText / Typora style):
+    /// 1. First press selects the current non-empty textblock (heading, paragraph,
+    ///    code block, table cell, etc.).
+    /// 2. Second press (or when the current block is already fully selected or
+    ///    empty) selects the entire document (`AllSelection`).
+    pub fn select_all_progressive(&mut self) -> bool {
+        let sel = self.state.selection();
+        if let Ok(rpos) = self.state.doc().resolve(sel.head()) {
+            let parent = rpos.parent();
+            if parent.is_textblock() && parent.content().size() > 0 {
+                let block_start = rpos.start(rpos.depth);
+                let block_end = rpos.end(rpos.depth);
+                if sel.from() != block_start || sel.to() != block_end {
+                    return self.set_text_selection(block_start, block_end);
+                }
+            }
+        }
+        self.select_all()
+    }
+
     /// Close the current undo group so the next edit starts a fresh undo step.
     pub fn close_history(&mut self) {
         let mut tr = self.state.tr();
@@ -3918,6 +3938,24 @@ impl ProseEngine {
         self.apply(tr)
     }
 
+    pub fn insert_mermaid_block(&mut self) -> bool {
+        let schema = self.state.schema().clone();
+        let Some(code_ty) = schema.node_type("codeBlock") else {
+            return false;
+        };
+        let sel = self.state.selection();
+        let mut attrs = Attrs::new();
+        attrs.insert("language".into(), Value::String("mermaid".into()));
+        let mut tr = self.state.tr();
+        if tr
+            .set_block_type(sel.from(), sel.to(), &code_ty, Some(attrs))
+            .is_err()
+        {
+            return false;
+        }
+        self.apply(tr)
+    }
+
     /// Whether a mark (`"bold"`, `"italic"`, `"strike"`, `"code"`, `"highlight"`, `"link"`) is active.
     pub fn is_mark_active(&self, mark_name: &str) -> bool {
         let Some(ty) = self.state.schema().mark_type(mark_name) else {
@@ -5266,5 +5304,27 @@ mod tests {
         assert_eq!(eng_stars.doc().child(0).ty().name(), "paragraph");
         assert!(eng_stars.handle_key("Enter"));
         assert_eq!(eng_stars.doc().child(0).ty().name(), "horizontalRule");
+    }
+
+    #[test]
+    fn select_all_progressive_selects_block_first_then_whole_doc_including_diagrams() {
+        let md = "# 标题\n\n```mermaid\nflowchart TD\n  A --> B\n```\n\n正文段落\n";
+        let mut eng = ProseEngine::from_markdown(md);
+        // Place caret inside heading (pos 2).
+        eng.set_text_selection(2, 2);
+        let mermaid_pos = eng.doc().child(0).node_size();
+        assert!(!eng.is_block_selected(mermaid_pos));
+
+        // 1st Ctrl+A selects only the current heading block.
+        assert!(eng.select_all_progressive());
+        assert_eq!(eng.selected_markdown().trim(), "标题");
+        assert!(!eng.is_block_selected(mermaid_pos));
+
+        // 2nd Ctrl+A expands to the entire document, covering the Mermaid diagram.
+        assert!(eng.select_all_progressive());
+        assert!(eng.is_block_selected(mermaid_pos));
+        let all_md = eng.selected_markdown();
+        assert!(all_md.contains("```mermaid"));
+        assert!(all_md.contains("正文段落"));
     }
 }

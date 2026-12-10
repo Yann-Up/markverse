@@ -431,6 +431,8 @@ define_strings!(
     block_ai_desc,
     block_math_title,
     block_math_desc,
+    block_mermaid_title,
+    block_mermaid_desc,
     table_op_row_below,
     table_op_row_above,
     table_op_row_delete,

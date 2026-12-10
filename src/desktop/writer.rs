@@ -425,7 +425,7 @@ pub struct BlockEntry {
     pub suffix: &'static str,
 }
 
-pub const BLOCKS: [BlockEntry; 14] = [
+pub const BLOCKS: [BlockEntry; 15] = [
     BlockEntry {
         group: "基础块",
         icon: "paragraph",
@@ -585,11 +585,21 @@ pub const BLOCKS: [BlockEntry; 14] = [
         prefix: "$$\n",
         suffix: "\n$$",
     },
+    BlockEntry {
+        group: "插入",
+        icon: "diagram",
+        title: "Mermaid 图表",
+        description: "流程图、时序图、状态图、类图等原生矢量图表",
+        keywords: "mermaid 图表 流程图 时序图 状态图 类图 diagram flowchart sequence state chart",
+        hint: "mmd",
+        prefix: "```mermaid\n",
+        suffix: "\n```",
+    },
 ];
 
 /// Display order for the grouped `/` Slash Menu (Pinned AI -> Style -> Lists -> Insert),
 /// preserving `BLOCKS` indices and top Style muscle-memory positions.
-const SLASH_ORDER: [usize; 14] = [12, 0, 1, 2, 3, 6, 4, 5, 8, 11, 7, 13, 10, 9];
+const SLASH_ORDER: [usize; 15] = [12, 0, 1, 2, 3, 6, 4, 5, 8, 11, 7, 13, 14, 10, 9];
 
 pub fn localized_block_group(index: usize, lang: crate::preferences::UiLanguage) -> &'static str {
     let t = crate::i18n::t(lang);
@@ -618,6 +628,7 @@ pub fn localized_block_title(index: usize, lang: crate::preferences::UiLanguage)
         11 => t.block_image_title,
         12 => t.block_ai_title,
         13 => t.block_math_title,
+        14 => t.block_mermaid_title,
         _ => BLOCKS.get(index).map(|b| b.title).unwrap_or(""),
     }
 }
@@ -639,6 +650,7 @@ pub fn localized_block_desc(index: usize, lang: crate::preferences::UiLanguage) 
         11 => t.block_image_desc,
         12 => t.block_ai_desc,
         13 => t.block_math_desc,
+        14 => t.block_mermaid_desc,
         _ => BLOCKS.get(index).map(|b| b.description).unwrap_or(""),
     }
 }
@@ -1903,7 +1915,7 @@ impl Writer {
             if self.is_prose_mode() {
                 if self.slash.is_some() || (index == 10 && self.table_picker) {
                     self.prose.delete_slash_prefix();
-                    if matches!(index, 0 | 1 | 2 | 3 | 6 | 7 | 9 | 10 | 13) {
+                    if matches!(index, 0 | 1 | 2 | 3 | 6 | 7 | 9 | 10 | 13 | 14) {
                         self.prose.lift_out_of_list();
                     }
                 }
@@ -1962,6 +1974,7 @@ impl Writer {
                         return;
                     }
                     13 => self.prose.insert_math_block(),
+                    14 => self.prose.insert_mermaid_block(),
                     op if op >= BLOCKS.len() => match op - BLOCKS.len() {
                         0 => self
                             .prose
@@ -3331,7 +3344,7 @@ impl Render for Writer {
             .on_action(cx.listener(|s, _: &SelectAll, w, c| {
                 s.selected_image = None;
                 if s.uses_prose_canvas() {
-                    s.prose.select_all();
+                    s.prose.select_all_progressive();
                     s.prose_overlay_dirty = true;
                     s.changed(w, c);
                     return;
@@ -4564,9 +4577,11 @@ impl Render for Writer {
             let active_choice = choices.get(selected).or_else(|| choices.first()).copied();
             let mut menu = div()
                 .id("slash-menu")
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .when(slash_open, |d| {
+                    d.occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                })
                 .absolute()
                 .left(left)
                 .top(top)
@@ -4601,7 +4616,7 @@ impl Render for Writer {
                             ..rgb(sp.edge).into()
                         })
                         .on_hover(cx.listener(|s, hovered: &bool, _, c| {
-                            if *hovered && s.slash != Some(0) {
+                            if *hovered && s.slash.is_some() && s.slash != Some(0) {
                                 s.slash = Some(0);
                                 c.notify();
                             }
@@ -4649,7 +4664,11 @@ impl Render for Writer {
                                                 .active(is_selected),
                                         ),
                                 )
-                                .on_click(cx.listener(|s, _, w, c| s.block(12, w, c))),
+                                .on_click(cx.listener(|s, _, w, c| {
+                                    if s.slash.is_some() {
+                                        s.block(12, w, c);
+                                    }
+                                })),
                         ),
                 );
             }
@@ -4702,7 +4721,7 @@ impl Render for Writer {
                     div()
                         .id(("slash-row", index))
                         .on_hover(cx.listener(move |s, hovered: &bool, _, c| {
-                            if *hovered && s.slash != Some(position) {
+                            if *hovered && s.slash.is_some() && s.slash != Some(position) {
                                 s.slash = Some(position);
                                 c.notify();
                             }
@@ -4756,7 +4775,11 @@ impl Render for Writer {
                                             )
                                         }),
                                 )
-                                .on_click(cx.listener(move |s, _, w, c| s.block(index, w, c))),
+                                .on_click(cx.listener(move |s, _, w, c| {
+                                    if s.slash.is_some() {
+                                        s.block(index, w, c);
+                                    }
+                                })),
                         ),
                 );
             }

@@ -4319,14 +4319,19 @@ fn render_block_node(
                 )
                 .into_any_element()
         }
-        "horizontalRule" => div()
-            .w_full()
-            .py(px(14.))
-            .child(div().w_full().h(px(1.)).bg(Hsla {
-                a: 0.58,
-                ..rgb(p.edge).into()
-            }))
-            .into_any_element(),
+        "horizontalRule" => {
+            let selected = writer.prose.is_block_selected(node_pos);
+            div()
+                .w_full()
+                .py(px(14.))
+                .rounded(px(3.))
+                .when(selected, |d| d.bg(p.selection_bg()))
+                .child(div().w_full().h(px(1.)).bg(Hsla {
+                    a: 0.58,
+                    ..rgb(p.edge).into()
+                }))
+                .into_any_element()
+        }
         "image" => render_image_card(writer, node, node_pos, Some(node_pos), p, cx),
         _ => {
             // Generic container fallback
@@ -6361,6 +6366,60 @@ pub(super) fn render_slash_preview_card(
                     .text_size(px(17.))
                     .text_color(rgb(sp.accent))
                     .child("∑"),
+            )
+            .into_any_element(),
+        // 14: Mermaid diagram
+        14 => div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(5.))
+            .child(
+                div()
+                    .w(px(52.))
+                    .h(px(16.))
+                    .rounded(px(4.))
+                    .bg(rgb(sp.rail))
+                    .border_1()
+                    .border_color(rgb(sp.edge))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(ink_bar(28., 4., 0.45)),
+            )
+            .child(div().w(px(1.5)).h(px(7.)).bg(rgb(sp.accent)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .w(px(44.))
+                            .h(px(16.))
+                            .rounded(px(4.))
+                            .bg(rgb(sp.rail))
+                            .border_1()
+                            .border_color(rgb(sp.edge))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(ink_bar(22., 4., 0.38)),
+                    )
+                    .child(
+                        div()
+                            .w(px(44.))
+                            .h(px(16.))
+                            .rounded(px(4.))
+                            .bg(rgb(sp.rail))
+                            .border_1()
+                            .border_color(rgb(sp.edge))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(ink_bar(22., 4., 0.38)),
+                    ),
             )
             .into_any_element(),
         // 10: Table
@@ -8547,7 +8606,7 @@ pub(super) fn render_markdown_preview_blocks(
     cx: &App,
 ) -> AnyElement {
     let mono = cx.theme().mono_font_family.clone();
-    let mut col = div().w_full().flex().flex_col().gap(px(6.));
+    let mut col = div().w_full().flex().flex_col().gap(px(8.));
     for i in 0..doc.child_count() {
         col = col.child(render_preview_node(
             doc.child(i),
@@ -8555,9 +8614,93 @@ pub(super) fn render_markdown_preview_blocks(
             prose_size,
             lh_ratio,
             &mono,
+            0,
         ));
     }
     col.into_any_element()
+}
+
+/// Render inline rich text (`bold`, `italic`, `code`, `strike`, `underline`, `link`,
+/// `highlight`, `math`, custom text/bg colors) from a ProseMirror textblock using the
+/// exact same [`collect_inline_spans`] + [`Palette`] tokens as the main editor.
+fn render_preview_inline_text(
+    node: &Node,
+    skip_bytes: usize,
+    p: Palette,
+    is_heading: bool,
+) -> StyledText {
+    let (mut text, mut spans) = collect_inline_spans(node);
+    if skip_bytes > 0 {
+        trim_leading_spans(&mut text, &mut spans, skip_bytes);
+    }
+    let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
+    let mut cursor = 0usize;
+    for sp in spans {
+        let end = (cursor + sp.len).min(text.len());
+        if end > cursor {
+            let mut hs = HighlightStyle::default();
+            let mut any = false;
+            if sp.bold {
+                hs.font_weight = Some(FontWeight::BOLD);
+                any = true;
+            }
+            if sp.italic {
+                hs.font_style = Some(FontStyle::Italic);
+                any = true;
+            }
+            if sp.strike {
+                hs.strikethrough = Some(StrikethroughStyle {
+                    thickness: px(1.),
+                    color: None,
+                });
+                any = true;
+            }
+            if sp.underline || sp.link {
+                hs.underline = Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: None,
+                    wavy: false,
+                });
+                any = true;
+            }
+            if sp.link {
+                hs.color = Some(rgb(p.accent).into());
+                any = true;
+            }
+            if sp.code {
+                hs.background_color = Some(p.code_bg(false));
+                if !is_heading {
+                    hs.color = Some(rgb(p.ink).into());
+                }
+                any = true;
+            }
+            if sp.math {
+                hs.background_color = Some(p.accent_soft(if p.dark { 0.16 } else { 0.09 }));
+                hs.color = Some(rgb(p.accent).into());
+                any = true;
+            }
+            if sp.highlight {
+                hs.background_color = Some(p.highlight_bg(false));
+                any = true;
+            }
+            if let Some(hex) = sp.color_override {
+                hs.color = Some(rgb(hex).into());
+                any = true;
+            }
+            if let Some(hex) = sp.bg_override {
+                hs.background_color = Some(Hsla {
+                    a: if p.dark { 0.42 } else { 0.72 },
+                    ..rgb(hex).into()
+                });
+                any = true;
+            }
+            if any {
+                highlights.push((cursor..end, hs));
+            }
+        }
+        cursor = end;
+    }
+    StyledText::new(text).with_highlights(highlights)
 }
 
 fn render_preview_node(
@@ -8566,6 +8709,7 @@ fn render_preview_node(
     prose_size: f32,
     lh_ratio: f32,
     mono: &SharedString,
+    skip_prefix_bytes: usize,
 ) -> AnyElement {
     match node.ty().name() {
         "heading" => {
@@ -8574,22 +8718,20 @@ fn render_preview_node(
                 .get("level")
                 .and_then(Value::as_u64)
                 .unwrap_or(2) as u8;
-            let scale = match level {
-                1 => 1.45,
-                2 => 1.24,
-                3 => 1.12,
-                _ => 1.0,
+            let (scale, weight, top_pad) = match level {
+                1 => (1.60, FontWeight::BOLD, 6.),
+                2 => (1.32, FontWeight::BOLD, 10.),
+                3 => (1.15, FontWeight::SEMIBOLD, 8.),
+                _ => (1.02, FontWeight::SEMIBOLD, 4.),
             };
             div()
                 .w_full()
-                .pt(px(2.))
+                .pt(px(top_pad))
                 .text_size(px(prose_size * scale))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(weight)
                 .line_height(relative(1.32))
                 .text_color(rgb(p.heading_ink()))
-                .child(crate::document::format_cjk_latin_display_spacing(
-                    &node.text_content(),
-                ))
+                .child(render_preview_inline_text(node, skip_prefix_bytes, p, true))
                 .into_any_element()
         }
         "codeBlock" => {
@@ -8598,24 +8740,61 @@ fn render_preview_node(
                 .get("language")
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            let code_text = node.text_content();
+            let code_el: AnyElement = if !lang.is_empty() && !code_text.is_empty() {
+                thread_local! {
+                    static PREVIEW_CODE_HL: super::highlight::Highlights =
+                        super::highlight::Highlights::default();
+                }
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                std::hash::Hash::hash(lang, &mut h);
+                std::hash::Hash::hash(&code_text, &mut h);
+                let key = std::hash::Hasher::finish(&h) as usize;
+                let tokens =
+                    PREVIEW_CODE_HL.with(|cache| cache.tokens(key, lang, &code_text, p.dark));
+                if let Some(tokens) = tokens {
+                    let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = tokens
+                        .iter()
+                        .filter(|t| t.range.end <= code_text.len() && t.range.start < t.range.end)
+                        .map(|t| {
+                            (
+                                t.range.clone(),
+                                HighlightStyle {
+                                    color: Some(rgb(t.rgb).into()),
+                                    font_weight: t.bold.then_some(FontWeight::BOLD),
+                                    font_style: t.italic.then_some(FontStyle::Italic),
+                                    ..Default::default()
+                                },
+                            )
+                        })
+                        .collect();
+                    StyledText::new(code_text)
+                        .with_highlights(highlights)
+                        .into_any_element()
+                } else {
+                    code_text.into_any_element()
+                }
+            } else {
+                code_text.into_any_element()
+            };
             div()
                 .w_full()
-                .rounded(px(7.))
+                .rounded(px(8.))
                 .bg(rgb(p.rail))
                 .border_1()
                 .border_color(Hsla {
                     a: 0.72,
                     ..rgb(p.edge).into()
                 })
-                .px(px(10.))
-                .py(px(8.))
+                .px(px(12.))
+                .py(px(10.))
                 .flex()
                 .flex_col()
                 .gap(px(4.))
                 .when(!lang.is_empty(), |d| {
                     d.child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(11.))
                             .font_family(mono.clone())
                             .text_color(rgb(p.muted))
                             .child(lang.to_owned()),
@@ -8623,34 +8802,74 @@ fn render_preview_node(
                 })
                 .child(
                     div()
-                        .text_size(px((prose_size * 0.86).clamp(11.5, 14.5)))
+                        .text_size(px((prose_size * 0.87).clamp(11.5, 14.5)))
                         .font_family(mono.clone())
-                        .line_height(relative(1.52))
+                        .line_height(relative(1.55))
                         .text_color(rgb(p.ink))
-                        .child(node.text_content()),
+                        .child(code_el),
                 )
                 .into_any_element()
         }
         "blockquote" => {
-            let mut inner = div()
-                .w_full()
-                .pl(px(10.))
-                .py(px(2.))
-                .border_l_2()
-                .border_color(rgb(p.edge))
-                .flex()
-                .flex_col()
-                .gap(px(4.));
+            let callout = detect_callout(node, p);
+            let mut inner = div().w_full().flex().flex_col().gap(px(4.));
             for i in 0..node.child_count() {
-                inner = inner.child(render_preview_node(
-                    node.child(i),
-                    p,
-                    prose_size,
-                    lh_ratio,
-                    mono,
-                ));
+                let child = node.child(i);
+                if i == 0
+                    && let Some((_, _, prefix_len)) = callout
+                {
+                    if node.child_count() > 1 && prefix_len >= child.text_content().len() {
+                        continue;
+                    }
+                    inner = inner.child(render_preview_node(
+                        child, p, prose_size, lh_ratio, mono, prefix_len,
+                    ));
+                    continue;
+                }
+                inner = inner.child(render_preview_node(child, p, prose_size, lh_ratio, mono, 0));
             }
-            inner.into_any_element()
+            if let Some((label, color_hex, _)) = callout {
+                div()
+                    .w_full()
+                    .my(px(4.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(8.))
+                    .bg(Hsla {
+                        a: if p.dark { 0.12 } else { 0.06 },
+                        ..rgb(color_hex).into()
+                    })
+                    .border_1()
+                    .border_color(Hsla {
+                        a: 0.24,
+                        ..rgb(color_hex).into()
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(rgb(color_hex))
+                            .child(label),
+                    )
+                    .child(inner)
+                    .into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .my(px(2.))
+                    .pl(px(12.))
+                    .py(px(2.))
+                    .border_l_2()
+                    .border_color(rgb(p.edge))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(inner)
+                    .into_any_element()
+            }
         }
         "bulletList" | "orderedList" | "taskList" => {
             let ordered = node.ty().name() == "orderedList";
@@ -8660,22 +8879,57 @@ fn render_preview_node(
                 .get("start")
                 .and_then(Value::as_u64)
                 .unwrap_or(1);
-            let mut list = div().w_full().flex().flex_col().gap(px(3.));
+            let mut list = div().w_full().flex().flex_col().gap(px(4.));
             for i in 0..node.child_count() {
                 let item = node.child(i);
-                let marker = if is_task {
-                    let checked = item
+                let checked = is_task
+                    && item
                         .attrs()
                         .get("checked")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    if checked { "☑" } else { "☐" }.to_owned()
+                let marker_el: AnyElement = if is_task {
+                    let on_accent = if p.dark { 0x111111 } else { 0xffffff };
+                    div()
+                        .mt(px((prose_size * lh_ratio - 15.) * 0.5))
+                        .size(px(15.))
+                        .flex_shrink_0()
+                        .rounded(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(checked, |d| {
+                            d.bg(rgb(p.accent))
+                                .text_color(rgb(on_accent))
+                                .child(icon("check").with_size(px(10.5)))
+                        })
+                        .when(!checked, |d| {
+                            d.border_1().border_color(Hsla {
+                                a: 0.72,
+                                ..rgb(p.muted).into()
+                            })
+                        })
+                        .into_any_element()
                 } else if ordered {
-                    format!("{}.", start + i as u64)
+                    div()
+                        .flex_shrink_0()
+                        .min_w(px(16.))
+                        .text_size(px(prose_size))
+                        .line_height(relative(lh_ratio))
+                        .text_color(rgb(p.muted))
+                        .child(format!("{}.", start + i as u64))
+                        .into_any_element()
                 } else {
-                    "•".to_owned()
+                    div()
+                        .flex_shrink_0()
+                        .pl(px(4.))
+                        .text_size(px(prose_size))
+                        .line_height(relative(lh_ratio))
+                        .text_color(rgb(p.muted))
+                        .child("•")
+                        .into_any_element()
                 };
-                let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(2.));
+                let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(3.));
                 for j in 0..item.child_count() {
                     body = body.child(render_preview_node(
                         item.child(j),
@@ -8683,6 +8937,7 @@ fn render_preview_node(
                         prose_size,
                         lh_ratio,
                         mono,
+                        0,
                     ));
                 }
                 list = list.child(
@@ -8690,15 +8945,8 @@ fn render_preview_node(
                         .w_full()
                         .flex()
                         .items_start()
-                        .gap(px(7.))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(prose_size))
-                                .line_height(relative(lh_ratio))
-                                .text_color(rgb(p.muted))
-                                .child(marker),
-                        )
+                        .gap(px(8.))
+                        .child(marker_el)
                         .child(body),
                 );
             }
@@ -8708,7 +8956,8 @@ fn render_preview_node(
             let col_shares = compute_table_col_shares(node);
             let mut table = div()
                 .w_full()
-                .rounded(px(7.))
+                .my(px(4.))
+                .rounded(px(8.))
                 .border_1()
                 .border_color(rgb(p.edge))
                 .overflow_hidden()
@@ -8739,19 +8988,33 @@ fn render_preview_node(
                         1.0 / (col_count.max(1) as f32)
                     };
                     col_cursor += colspan;
-                    row_el = row_el.child(
-                        div()
-                            .w(relative(share))
-                            .flex_shrink_0()
-                            .min_w_0()
-                            .px(px(8.))
-                            .py(px(5.))
-                            .when(c_idx > 0, |d| d.border_l_1().border_color(rgb(p.edge)))
-                            .text_size(px((prose_size - 1.).max(12.)))
-                            .when(is_hdr, |d| d.font_weight(FontWeight::SEMIBOLD))
-                            .text_color(rgb(p.ink))
-                            .child(cell.text_content()),
-                    );
+                    let mut cell_body = div()
+                        .w(relative(share))
+                        .flex_shrink_0()
+                        .min_w_0()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .when(c_idx > 0, |d| d.border_l_1().border_color(rgb(p.edge)))
+                        .text_size(px((prose_size - 1.).max(12.)))
+                        .line_height(relative(1.5))
+                        .when(is_hdr, |d| d.font_weight(FontWeight::SEMIBOLD))
+                        .text_color(rgb(p.ink))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.));
+                    if cell.child_count() > 0 {
+                        for k in 0..cell.child_count() {
+                            cell_body = cell_body.child(render_preview_inline_text(
+                                cell.child(k),
+                                0,
+                                p,
+                                is_hdr,
+                            ));
+                        }
+                    } else {
+                        cell_body = cell_body.child(cell.text_content());
+                    }
+                    row_el = row_el.child(cell_body);
                 }
                 table = table.child(row_el);
             }
@@ -8760,7 +9023,7 @@ fn render_preview_node(
         "horizontalRule" => div()
             .w_full()
             .h(px(1.))
-            .my(px(4.))
+            .my(px(6.))
             .bg(rgb(p.edge))
             .into_any_element(),
         _ => div()
@@ -8768,8 +9031,11 @@ fn render_preview_node(
             .text_size(px(prose_size))
             .line_height(relative(lh_ratio))
             .text_color(rgb(p.prose_ink()))
-            .child(crate::document::format_cjk_latin_display_spacing(
-                &node.text_content(),
+            .child(render_preview_inline_text(
+                node,
+                skip_prefix_bytes,
+                p,
+                false,
             ))
             .into_any_element(),
     }

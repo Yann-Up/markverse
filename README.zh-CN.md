@@ -2,11 +2,13 @@
 
 <img src="resources/icon.png" width="88" height="88" alt="MarkVerse" />
 
-# MarkVerse
+# MarkVerse---改动1
+
+改动2
 
 <p>
   <strong>落笔如诗，存稿如初。</strong><br />
-  基于 Rust 与 GPUI 原生构建的本地优先 Markdown 编辑器——无 Electron，块级源码保真，内置带 Diff 审阅的 AI 伴写。
+  基于 Rust 与 GPUI 原生构建的本地优先 Markdown 编辑器——无 Electron，块级源码保真，内置带 Diff 审阅的 AI 伴写。改动3
 </p>
 
 <p>

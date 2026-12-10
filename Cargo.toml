@@ -22,6 +22,7 @@ desktop = [
     "dep:ureq",
     "dep:keyring",
     "dep:image",
+    "dep:mermaid-rs-renderer",
 ]
 render-check = ["desktop", "gpui-kit/test-support"]
 
@@ -69,6 +70,7 @@ image = { version = "=0.25.10", optional = true, default-features = false, featu
     "webp",
     "gif",
 ] }
+mermaid-rs-renderer = { version = "=0.3.1", optional = true, default-features = false }
 markverse-win-jumplist = { path = "crates/win-jumplist", optional = true }
 
 [profile.dev]

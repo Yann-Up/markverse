@@ -703,6 +703,96 @@ fn save_screenshot(cx: &mut HeadlessAppContext, handle: gpui_kit::AnyWindowHandl
     }
 }
 
+fn mermaid_only() -> bool {
+    std::env::args().any(|arg| arg == "--mermaid-only")
+}
+
+fn mermaid_captures(output: &str) {
+    let sample_md = r#"## 3. 自助登记主流程
+
+```mermaid
+flowchart TD
+    A[访客到达访客机<br/>（内网设备）] --> B[放置身份证<br/>读卡器读取文字信息 + 证件照]
+    B --> C{读取成功}
+    C -->|否| D[提示重新放置<br/>连续失败转人工]
+    C -->|是| E[按身份证号查询内网可登记记录]
+    E --> F{命中的有效单据数}
+    F -->|0| G[提示无有效预约<br/>引导联系被访人或前台]
+    F -->|多张| H[列出多张单据<br/>由访客现场选择本次办理哪一张]
+    F -->|1| I[显示单据]
+    H --> I
+```
+
+## 时序与状态示例
+
+```mermaid
+sequenceDiagram
+    participant 访客
+    participant 访客机
+    participant 内网服务
+    访客->>访客机: 放置身份证
+    访客机->>内网服务: 按身份证号查询预约单
+    内网服务-->>访客机: 返回有效单据列表
+    访客机-->>访客: 展示单据与人脸核验
+```
+"#;
+
+    let captures = [
+        ("mermaid-flow-light", 1320.0_f32, 980.0_f32, 0usize, false),
+        ("mermaid-flow-dark", 1320.0, 980.0, 4, true),
+        ("mermaid-flow-sakura", 1320.0, 980.0, 5, false),
+        ("mermaid-flow-narrow", 960.0, 760.0, 0, false),
+    ];
+
+    for (name, width, height, palette_idx, dark) in captures {
+        let mut cx = context();
+        cx.update(desktop::init);
+        let (handle, view) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds {
+                            origin: Default::default(),
+                            size: size(px(width), px(height)),
+                        })),
+                        show: false,
+                        focus: false,
+                        ..Default::default()
+                    },
+                    cx,
+                    |w, c| c.new(|c| Workbench::empty_preview(w, c)),
+                )
+            })
+            .unwrap();
+        cx.update_window(handle, |_, w, c| {
+            view.update(c, |v, c| {
+                v.set_appearance(
+                    if dark {
+                        AppearanceMode::Dark
+                    } else {
+                        AppearanceMode::Light
+                    },
+                    w,
+                    c,
+                );
+                v.set_palette(palette_idx, w, c);
+            });
+            let entity = view.read(c).input_entity();
+            entity.update(c, |writer, c| {
+                writer.editor = markverse::editing::Editor::new(sample_md);
+                writer.sync_from_source();
+                writer.mode(false, false, w, c);
+            });
+            w.render_frame(c);
+        })
+        .unwrap();
+        // Let GPUI's async SVG decoder settle before capturing.
+        cx.run_until_parked();
+        save_screenshot(&mut cx, handle, format!("{output}/{name}.png"));
+        println!("Captured {name}.png");
+    }
+}
+
 fn main() {
     let output = std::env::args()
         .skip(1)
@@ -711,6 +801,10 @@ fn main() {
     std::fs::create_dir_all(&output).unwrap();
     if showcase_only() {
         showcase_captures(&output);
+        return;
+    }
+    if mermaid_only() {
+        mermaid_captures(&output);
         return;
     }
     for (name, width, height, palette, dark, preview) in [

@@ -1794,26 +1794,8 @@ pub(super) fn render_math_block_preview(
         .relative()
         .w_full()
         .my(px(8.))
-        .px(px(14.))
-        .py(px(10.))
-        .rounded(px(8.))
-        .bg(Hsla {
-            a: 0.28,
-            ..rgb(p.rail).into()
-        })
-        .border_1()
-        .border_color(Hsla {
-            a: 0.28,
-            ..rgb(p.edge).into()
-        })
         .when(!writer.read_only, |d| {
             d.cursor_pointer()
-                .hover(move |s| {
-                    s.border_color(Hsla {
-                        a: 0.65,
-                        ..rgb(p.accent).into()
-                    })
-                })
                 .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
                 .on_click(cx.listener(move |s, _, w, c| {
                     if !s.read_only && s.prose.focus_block(node_pos) {
@@ -1823,10 +1805,34 @@ pub(super) fn render_math_block_preview(
                     }
                 }))
         })
-        .child(MathHorizontalScroll {
-            id: ElementId::from(("math-scroll", node_pos)),
-            content: body,
-        })
+        .child(
+            div()
+                .w_full()
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(px(8.))
+                .bg(Hsla {
+                    a: 0.28,
+                    ..rgb(p.rail).into()
+                })
+                .border_1()
+                .border_color(Hsla {
+                    a: 0.28,
+                    ..rgb(p.edge).into()
+                })
+                .when(!writer.read_only, |d| {
+                    d.group_hover(group_id.clone(), move |s| {
+                        s.border_color(Hsla {
+                            a: 0.65,
+                            ..rgb(p.accent).into()
+                        })
+                    })
+                })
+                .child(MathHorizontalScroll {
+                    id: ElementId::from(("math-scroll", node_pos)),
+                    content: body,
+                }),
+        )
         .when(!writer.read_only, |d| {
             d.child(
                 div()

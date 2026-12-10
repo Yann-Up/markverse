@@ -61,6 +61,7 @@ impl AssetSource for Assets {
             "italic",
             "underline",
             "math",
+            "diagram",
             "text-color",
             "bg-color",
             "no-color",

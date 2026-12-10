@@ -1,221 +1,1112 @@
-//! Pure-Rust native GPUI Mermaid preview for `flowchart` / `graph` and
-//! `sequenceDiagram` code blocks.
+//! Pure-Rust native GPUI Mermaid preview powered by `mermaid-rs-renderer`
+//! (SVG layout & generation) and GPUI's built-in `resvg` HiDPI SVG decoder.
 //!
-//! Unsupported diagram types (e.g. `gantt`, `pie`, `erDiagram`) return `None`
-//! so `prose_view.rs` cleanly keeps the standard syntax-highlighted code card.
+//! Supports flowcharts/graphs (with shapes, diamonds, subgraphs, back-edges,
+//! and multi-line labels), sequence diagrams, class diagrams, state diagrams,
+//! ER diagrams, pie charts, gantt charts, git graphs, mindmaps, timelines,
+//! journey maps, XY charts, and quadrant charts — all without WebView or JS.
+//!
+//! Empty or syntactically invalid Mermaid blocks return `None` so
+//! `prose_view.rs` cleanly keeps the standard syntax-highlighted code card.
 
 use super::{theme::Palette, writer::Writer};
-use gpui_kit::{prelude::*, *};
+use gpui_kit::{component::scroll::ScrollableElement, prelude::*, *};
+use mermaid_rs_renderer::{
+    DiagramKind, Direction, Layout, LayoutConfig, NodeLayout, NodeShape, Theme as MermaidTheme,
+    compute_layout, measure_svg_dimensions, parse_mermaid_strict, render_svg,
+};
 use std::collections::HashMap;
+use std::sync::Arc;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum MermaidDiagram {
-    Flowchart {
-        horizontal: bool,
-        edges: Vec<FlowEdge>,
-    },
-    Sequence {
-        actors: Vec<String>,
-        messages: Vec<SeqMessage>,
-    },
+/// Horizontally scrollable container that renders a native draggable horizontal
+/// scrollbar whenever a wide Mermaid diagram overflows the prose column,
+/// without hijacking vertical page scroll.
+#[derive(IntoElement)]
+struct MermaidHorizontalScroll {
+    id: ElementId,
+    content: Div,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct FlowEdge {
-    pub from: String,
-    pub to: String,
-    pub label: Option<String>,
+impl RenderOnce for MermaidHorizontalScroll {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let handle = window
+            .use_keyed_state(self.id.clone(), cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
+        div()
+            .relative()
+            .w_full()
+            .child(
+                self.content
+                    .id(self.id)
+                    .w_full()
+                    .overflow_x_scroll()
+                    .track_scroll(&handle),
+            )
+            .horizontal_scrollbar(&handle)
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct SeqMessage {
-    pub from: String,
-    pub to: String,
-    pub text: String,
-    pub dashed: bool,
+#[derive(Clone)]
+pub(super) struct RenderedMermaidSvg {
+    pub image: Arc<Image>,
+    pub width: f32,
+    pub height: f32,
 }
 
-/// Parse a `flowchart` / `graph` or `sequenceDiagram` block into a renderable
-/// diagram model. Returns `None` for unsupported or empty Mermaid blocks.
-pub(super) fn parse_mermaid(source: &str) -> Option<MermaidDiagram> {
-    let mut lines = source
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("%%"));
-    let header = lines.next()?;
-    let lower = header.to_ascii_lowercase();
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PaletteKey {
+    paper: u32,
+    rail: u32,
+    hover: u32,
+    edge: u32,
+    ink: u32,
+    muted: u32,
+    accent: u32,
+    dark: bool,
+}
 
-    if lower.starts_with("flowchart") || lower.starts_with("graph") {
-        let horizontal = lower.contains(" lr") || lower.contains(" rl");
-        let mut labels: HashMap<String, String> = HashMap::new();
-        let mut edges = Vec::new();
-        for line in lines {
-            if line.starts_with("subgraph")
-                || line == "end"
-                || line.starts_with("style ")
-                || line.starts_with("classDef ")
-                || line.starts_with("class ")
-            {
-                continue;
-            }
-            if let Some((lhs, edge_label, rhs)) = split_flow_edge(line) {
-                let from = register_flow_node(lhs, &mut labels);
-                let to = register_flow_node(rhs, &mut labels);
-                if !from.is_empty() && !to.is_empty() {
-                    edges.push(FlowEdge {
-                        from,
-                        to,
-                        label: edge_label,
-                    });
-                }
-            }
+impl From<Palette> for PaletteKey {
+    fn from(p: Palette) -> Self {
+        Self {
+            paper: p.paper,
+            rail: p.rail,
+            hover: p.hover,
+            edge: p.edge,
+            ink: p.ink,
+            muted: p.muted,
+            accent: p.accent,
+            dark: p.dark,
         }
-        // Resolve final labels for nodes defined later.
-        for edge in &mut edges {
-            if let Some(l) = labels.get(&edge.from) {
-                edge.from = l.clone();
-            }
-            if let Some(l) = labels.get(&edge.to) {
-                edge.to = l.clone();
-            }
-        }
-        return (!edges.is_empty()).then_some(MermaidDiagram::Flowchart { horizontal, edges });
+    }
+}
+
+fn rgb_hex(color: u32) -> String {
+    format!("#{:06X}", color & 0x00FF_FFFF)
+}
+
+/// Linearly blend two 24-bit RGB colors (`t = 0.0` -> `a`, `t = 1.0` -> `b`).
+fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let ar = ((a >> 16) & 0xFF) as f32;
+    let ag = ((a >> 8) & 0xFF) as f32;
+    let ab = (a & 0xFF) as f32;
+    let br = ((b >> 16) & 0xFF) as f32;
+    let bg = ((b >> 8) & 0xFF) as f32;
+    let bb = (b & 0xFF) as f32;
+    let r = (ar + (br - ar) * t).round().clamp(0.0, 255.0) as u32;
+    let g = (ag + (bg - ag) * t).round().clamp(0.0, 255.0) as u32;
+    let bl = (ab + (bb - ab) * t).round().clamp(0.0, 255.0) as u32;
+    (r << 16) | (g << 8) | bl
+}
+
+fn card_surface_rgb(p: Palette) -> u32 {
+    if p.dark {
+        mix_rgb(p.paper, p.rail, 0.55)
+    } else {
+        mix_rgb(p.paper, p.rail, 0.35)
+    }
+}
+
+fn platform_mermaid_font_family() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "\"Microsoft YaHei UI\", \"Microsoft YaHei\", \"Segoe UI\", \"DejaVu Sans\", sans-serif"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "\"PingFang SC\", \"Hiragino Sans GB\", -apple-system, \"Helvetica Neue\", sans-serif"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        "\"Noto Sans CJK SC\", \"WenQuanYi Micro Hei\", \"DejaVu Sans\", sans-serif"
+    }
+}
+
+fn mermaid_theme_from_palette(p: Palette) -> MermaidTheme {
+    let card_bg = card_surface_rgb(p);
+    let node_fill = if p.dark {
+        mix_rgb(p.rail, p.hover, 0.55)
+    } else {
+        mix_rgb(p.paper, p.rail, 0.72)
+    };
+    let node_border = if p.dark {
+        mix_rgb(p.edge, p.muted, 0.35)
+    } else {
+        mix_rgb(p.edge, p.muted, 0.28)
+    };
+    let line_color = if p.dark {
+        mix_rgb(p.muted, p.ink, 0.25)
+    } else {
+        mix_rgb(p.muted, p.ink, 0.20)
+    };
+    let cluster_bg = if p.dark {
+        mix_rgb(p.paper, p.rail, 0.30)
+    } else {
+        mix_rgb(p.paper, p.rail, 0.65)
+    };
+    let note_fill = mix_rgb(p.paper, p.accent, if p.dark { 0.20 } else { 0.10 });
+    let note_border = mix_rgb(p.edge, p.accent, 0.45);
+
+    let mut theme = if p.dark {
+        MermaidTheme::dark()
+    } else {
+        MermaidTheme::modern()
+    };
+    theme.font_family = platform_mermaid_font_family().to_owned();
+    theme.font_size = 13.5;
+    theme.background = rgb_hex(card_bg);
+    theme.primary_color = rgb_hex(node_fill);
+    theme.primary_text_color = rgb_hex(p.ink);
+    theme.primary_border_color = rgb_hex(node_border);
+    theme.line_color = rgb_hex(line_color);
+    theme.secondary_color = rgb_hex(p.hover);
+    theme.tertiary_color = rgb_hex(p.paper);
+    theme.edge_label_background = rgb_hex(card_bg);
+    theme.cluster_background = rgb_hex(cluster_bg);
+    theme.cluster_border = rgb_hex(node_border);
+    theme.sequence_actor_fill = rgb_hex(node_fill);
+    theme.sequence_actor_border = rgb_hex(node_border);
+    theme.sequence_actor_line = rgb_hex(line_color);
+    theme.sequence_note_fill = rgb_hex(note_fill);
+    theme.sequence_note_border = rgb_hex(note_border);
+    theme.sequence_activation_fill = rgb_hex(p.hover);
+    theme.sequence_activation_border = rgb_hex(node_border);
+    theme.text_color = rgb_hex(p.ink);
+    theme.pie_title_text_color = rgb_hex(p.ink);
+    theme.pie_section_text_color = rgb_hex(p.ink);
+    theme.pie_legend_text_color = rgb_hex(p.ink);
+    theme.pie_stroke_color = rgb_hex(card_bg);
+    theme.pie_outer_stroke_color = rgb_hex(node_border);
+    theme
+}
+
+fn render_mermaid_svg_inner(
+    source: &str,
+    p: Palette,
+    selected: bool,
+) -> Option<(String, f32, f32)> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return None;
     }
 
-    if lower.starts_with("sequencediagram") {
-        let mut actors: Vec<String> = Vec::new();
-        let mut messages = Vec::new();
-        let mut push_actor = |name: &str| {
-            let clean = name.trim();
-            if !clean.is_empty() && !actors.iter().any(|a| a == clean) {
-                actors.push(clean.to_owned());
+    let parsed = parse_mermaid_strict(trimmed).ok()?;
+    let theme = mermaid_theme_from_palette(p);
+    let config = LayoutConfig {
+        node_spacing: 64.0,
+        rank_spacing: 72.0,
+        ..Default::default()
+    };
+
+    let mut layout = compute_layout(&parsed.graph, &theme, &config);
+    if matches!(layout.kind, DiagramKind::Flowchart | DiagramKind::State) {
+        polish_graph_layout(&mut layout, parsed.graph.direction);
+    }
+    let dims = measure_svg_dimensions(&layout, &config, None);
+    if !dims.width.is_finite()
+        || !dims.height.is_finite()
+        || dims.width <= 1.0
+        || dims.height <= 1.0
+    {
+        return None;
+    }
+
+    let mut svg = refine_mermaid_svg(render_svg(&layout, &theme, &config));
+    if !svg.contains("<svg") {
+        return None;
+    }
+    if selected {
+        let sel_color = rgb_hex(p.accent);
+        let sel_alpha = if p.dark { 0.32 } else { 0.22 };
+        svg = inject_svg_text_selection(&svg, &sel_color, sel_alpha);
+    }
+
+    Some((svg, dims.width, dims.height))
+}
+
+/// Compile a Mermaid source block into a themed SVG string and natural dimensions.
+#[cfg(test)]
+pub(super) fn render_mermaid_svg(source: &str, p: Palette) -> Option<(String, f32, f32)> {
+    render_mermaid_svg_inner(source, p, false)
+}
+
+/// Insert tight, text-only selection highlight `<rect>`s immediately behind each
+/// `<text>` element in the rendered Mermaid SVG so `Ctrl+A` highlights only the
+/// diagram's text labels (matching prose and math text selection).
+fn inject_svg_text_selection(svg: &str, fill_hex: &str, fill_opacity: f32) -> String {
+    fn attr_val<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+        let needle = format!("{name}=\"");
+        let start = tag.find(&needle)? + needle.len();
+        let end = tag[start..].find('"')? + start;
+        Some(&tag[start..end])
+    }
+
+    fn parse_f32_attr(tag: &str, name: &str) -> Option<f32> {
+        attr_val(tag, name)?
+            .trim_end_matches("px")
+            .trim()
+            .parse::<f32>()
+            .ok()
+    }
+
+    fn strip_tags_and_entities(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        let mut in_tag = false;
+        for ch in raw.chars() {
+            match ch {
+                '<' => in_tag = true,
+                '>' => in_tag = false,
+                _ if !in_tag => out.push(ch),
+                _ => {}
+            }
+        }
+        out.replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+    }
+
+    fn estimate_text_width(text: &str, font_size: f32) -> f32 {
+        let mut units = 0.0_f32;
+        for ch in text.chars() {
+            if ch.is_ascii() {
+                units += if ch == ' ' { 0.34 } else { 0.56 };
+            } else {
+                units += 1.0;
+            }
+        }
+        (units * font_size).max(font_size * 0.6)
+    }
+
+    let mut out = String::with_capacity(svg.len() + 1024);
+    let mut cursor = 0usize;
+
+    while let Some(rel_start) = svg[cursor..].find("<text ") {
+        let start = cursor + rel_start;
+        out.push_str(&svg[cursor..start]);
+
+        let Some(rel_tag_end) = svg[start..].find('>') else {
+            out.push_str(&svg[start..]);
+            return out;
+        };
+        let tag_end = start + rel_tag_end;
+        let open_tag = &svg[start..=tag_end];
+
+        let Some(rel_close) = svg[tag_end + 1..].find("</text>") else {
+            out.push_str(&svg[start..]);
+            return out;
+        };
+        let close_start = tag_end + 1 + rel_close;
+        let close_end = close_start + "</text>".len();
+        let inner = &svg[tag_end + 1..close_start];
+
+        let plain = strip_tags_and_entities(inner);
+        let trimmed = plain.trim();
+        if !trimmed.is_empty()
+            && let (Some(x), Some(y)) =
+                (parse_f32_attr(open_tag, "x"), parse_f32_attr(open_tag, "y"))
+        {
+            let font_size = parse_f32_attr(open_tag, "font-size").unwrap_or(13.5);
+            let anchor = attr_val(open_tag, "text-anchor").unwrap_or("start");
+            let baseline = attr_val(open_tag, "dominant-baseline").unwrap_or("alphabetic");
+
+            let lines: Vec<String> = if inner.contains("<tspan") {
+                inner
+                    .split("<tspan")
+                    .skip(1)
+                    .filter_map(|part| {
+                        let gt = part.find('>')?;
+                        let end = part.find("</tspan>").unwrap_or(part.len());
+                        let s = strip_tags_and_entities(&part[gt + 1..end]);
+                        let t = s.trim();
+                        (!t.is_empty()).then(|| t.to_owned())
+                    })
+                    .collect()
+            } else {
+                vec![trimmed.to_owned()]
+            };
+
+            let line_h = font_size * 1.28;
+            let pad_x = 3.0_f32;
+            let pad_y = 1.5_f32;
+            for (idx, line) in lines.iter().enumerate() {
+                let w = estimate_text_width(line, font_size) + pad_x * 2.0;
+                let h = font_size * 1.18 + pad_y * 2.0;
+                let rx = match anchor {
+                    "middle" => x - w * 0.5,
+                    "end" => x - w + pad_x,
+                    _ => x - pad_x,
+                };
+                let ly = y + (idx as f32) * line_h;
+                let ry = match baseline {
+                    "middle" | "central" => ly - h * 0.5,
+                    "hanging" => ly - pad_y,
+                    _ => ly - font_size * 0.88 - pad_y,
+                };
+                out.push_str(&format!(
+                    "<rect x=\"{rx:.2}\" y=\"{ry:.2}\" width=\"{w:.2}\" height=\"{h:.2}\" rx=\"2.5\" fill=\"{fill_hex}\" fill-opacity=\"{fill_opacity:.2}\"/>"
+                ));
+            }
+        }
+
+        out.push_str(&svg[start..close_end]);
+        cursor = close_end;
+    }
+
+    out.push_str(&svg[cursor..]);
+    out
+}
+
+/// Replace awkward side-entry grid hooks, corner-stabbing back-edges, stray
+/// spikes, misplaced terminal state sinks, and colliding edge labels across
+/// all node-and-edge DAG diagrams (`Flowchart`, `State`, `Class`, `Er`).
+fn polish_graph_layout(layout: &mut Layout, direction: Direction) {
+    let is_td = matches!(direction, Direction::TopDown);
+    let is_lr = matches!(direction, Direction::LeftRight);
+    if !is_td && !is_lr {
+        return;
+    }
+
+    // For State diagrams, upstream layout packs ranks and sibling states very
+    // tightly (~35px gaps), causing Chinese transition labels to crowd arrows
+    // and neighboring states. Expand rank spacing (>= 68px) and sibling spacing
+    // (>= 76px) and push any terminal `[*]` sink cleanly below all sources.
+    if layout.kind == DiagramKind::State && is_td {
+        // 1. Group visible nodes into Y-ranks and ensure >= 68px vertical gap between ranks.
+        let mut ids_by_y: Vec<String> = layout
+            .nodes
+            .iter()
+            .filter(|(_, n)| !n.hidden)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids_by_y.sort_by(|a, b| layout.nodes[a].y.total_cmp(&layout.nodes[b].y));
+        let mut ranks: Vec<Vec<String>> = Vec::new();
+        for id in ids_by_y {
+            let y = layout.nodes[&id].y;
+            if let Some(last_rank) = ranks.last_mut()
+                && (y - layout.nodes[&last_rank[0]].y).abs() < 18.0
+            {
+                last_rank.push(id);
+            } else {
+                ranks.push(vec![id]);
+            }
+        }
+        const MIN_STATE_RANK_GAP: f32 = 68.0;
+        const MIN_STATE_SIBLING_GAP: f32 = 84.0;
+        let mut prev_bottom: Option<f32> = None;
+        for rank in &ranks {
+            let rank_top = rank
+                .iter()
+                .map(|id| layout.nodes[id].y)
+                .fold(f32::INFINITY, f32::min);
+            if let Some(pb) = prev_bottom {
+                let needed_top = pb + MIN_STATE_RANK_GAP;
+                if rank_top < needed_top {
+                    let dy = needed_top - rank_top;
+                    for id in rank {
+                        if let Some(n) = layout.nodes.get_mut(id) {
+                            n.y += dy;
+                        }
+                    }
+                }
+            }
+            // Ensure sibling nodes on the same rank have generous horizontal gap.
+            if rank.len() > 1 {
+                let mut row = rank.clone();
+                row.sort_by(|a, b| layout.nodes[a].x.total_cmp(&layout.nodes[b].x));
+                let orig_center = 0.5
+                    * (layout.nodes[&row[0]].x
+                        + layout.nodes[row.last().unwrap()].x
+                        + layout.nodes[row.last().unwrap()].width);
+                for pair in row.windows(2) {
+                    let left_right = layout.nodes[&pair[0]].x + layout.nodes[&pair[0]].width;
+                    let right_x = layout.nodes[&pair[1]].x;
+                    if right_x < left_right + MIN_STATE_SIBLING_GAP {
+                        let dx = (left_right + MIN_STATE_SIBLING_GAP) - right_x;
+                        if let Some(n) = layout.nodes.get_mut(&pair[1]) {
+                            n.x += dx;
+                        }
+                    }
+                }
+                let new_center = 0.5
+                    * (layout.nodes[&row[0]].x
+                        + layout.nodes[row.last().unwrap()].x
+                        + layout.nodes[row.last().unwrap()].width);
+                let recenter = orig_center - new_center;
+                for id in &row {
+                    if let Some(n) = layout.nodes.get_mut(id) {
+                        n.x += recenter;
+                    }
+                }
+            }
+            let rank_bottom = rank
+                .iter()
+                .map(|id| layout.nodes[id].y + layout.nodes[id].height)
+                .fold(f32::NEG_INFINITY, f32::max);
+            prev_bottom = Some(rank_bottom);
+        }
+
+        // 2. Push any terminal sink node (out-degree == 0) cleanly below all incoming sources.
+        let mut out_deg: HashMap<String, usize> = HashMap::new();
+        let mut incoming_srcs: HashMap<String, Vec<String>> = HashMap::new();
+        for edge in &layout.edges {
+            if edge.from != edge.to {
+                *out_deg.entry(edge.from.clone()).or_default() += 1;
+                incoming_srcs
+                    .entry(edge.to.clone())
+                    .or_default()
+                    .push(edge.from.clone());
+            }
+        }
+        let sink_ids: Vec<String> = layout
+            .nodes
+            .iter()
+            .filter(|(id, n)| {
+                !n.hidden
+                    && out_deg.get(*id).copied().unwrap_or(0) == 0
+                    && incoming_srcs.get(*id).is_some_and(|v| !v.is_empty())
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for sink_id in sink_ids {
+            let Some(srcs) = incoming_srcs.get(&sink_id) else {
+                continue;
+            };
+            let mut max_src_bottom = f32::NEG_INFINITY;
+            let mut sum_cx = 0.0_f32;
+            let mut count = 0usize;
+            for src_id in srcs {
+                if let Some(src) = layout.nodes.get(src_id)
+                    && !src.hidden
+                {
+                    max_src_bottom = max_src_bottom.max(src.y + src.height);
+                    sum_cx += src.x + src.width * 0.5;
+                    count += 1;
+                }
+            }
+            if count > 0
+                && let Some(sink) = layout.nodes.get_mut(&sink_id)
+                && sink.y < max_src_bottom + MIN_STATE_RANK_GAP
+            {
+                sink.y = max_src_bottom + MIN_STATE_RANK_GAP;
+                sink.x = (sum_cx / count as f32) - sink.width * 0.5;
+            }
+        }
+    }
+
+    let nodes: HashMap<String, NodeLayout> = layout
+        .nodes
+        .iter()
+        .filter(|(_, n)| !n.hidden)
+        .map(|(id, n)| (id.clone(), n.clone()))
+        .collect();
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RouteKind {
+        Direct,
+        SideGutter,
+    }
+
+    let mut incoming_direct: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut route_kinds = vec![RouteKind::SideGutter; layout.edges.len()];
+
+    for (idx, edge) in layout.edges.iter().enumerate() {
+        if edge.from == edge.to {
+            continue;
+        }
+        let (Some(src), Some(dst)) = (nodes.get(&edge.from), nodes.get(&edge.to)) else {
+            continue;
+        };
+
+        let unobstructed = if is_td {
+            let from_bottom = src.y + src.height;
+            let to_top = dst.y;
+            if to_top < from_bottom + 10.0 {
+                false
+            } else {
+                let min_x = (src.x + src.width * 0.5).min(dst.x + dst.width * 0.5) - 6.0;
+                let max_x = (src.x + src.width * 0.5).max(dst.x + dst.width * 0.5) + 6.0;
+                !nodes.values().any(|other| {
+                    other.id != src.id
+                        && other.id != dst.id
+                        && other.y < to_top - 4.0
+                        && other.y + other.height > from_bottom + 4.0
+                        && other.x < max_x
+                        && other.x + other.width > min_x
+                })
+            }
+        } else {
+            let from_right = src.x + src.width;
+            let to_left = dst.x;
+            if to_left < from_right + 10.0 {
+                false
+            } else {
+                let min_y = (src.y + src.height * 0.5).min(dst.y + dst.height * 0.5) - 6.0;
+                let max_y = (src.y + src.height * 0.5).max(dst.y + dst.height * 0.5) + 6.0;
+                !nodes.values().any(|other| {
+                    other.id != src.id
+                        && other.id != dst.id
+                        && other.x < to_left - 4.0
+                        && other.x + other.width > from_right + 4.0
+                        && other.y < max_y
+                        && other.y + other.height > min_y
+                })
             }
         };
-        for line in lines {
-            if let Some(rest) = line
-                .strip_prefix("participant ")
-                .or_else(|| line.strip_prefix("actor "))
-            {
-                let name = rest.split(" as ").next().unwrap_or(rest).trim();
-                push_actor(name);
-                continue;
-            }
-            if let Some((from, to, text, dashed)) = parse_seq_message(line) {
-                push_actor(&from);
-                push_actor(&to);
-                messages.push(SeqMessage {
-                    from,
-                    to,
-                    text,
-                    dashed,
-                });
-            }
+
+        if unobstructed {
+            route_kinds[idx] = RouteKind::Direct;
+            incoming_direct
+                .entry(edge.to.clone())
+                .or_default()
+                .push(idx);
         }
-        return (!messages.is_empty()).then_some(MermaidDiagram::Sequence { actors, messages });
     }
 
-    None
-}
+    // Sort incoming direct edge indices left-to-right (TD) or top-to-bottom (LR) by source center.
+    for list in incoming_direct.values_mut() {
+        list.sort_by(|&a, &b| {
+            let sa = nodes.get(&layout.edges[a].from);
+            let sb = nodes.get(&layout.edges[b].from);
+            let ca = sa
+                .map(|n| {
+                    if is_td {
+                        n.x + n.width * 0.5
+                    } else {
+                        n.y + n.height * 0.5
+                    }
+                })
+                .unwrap_or(0.0);
+            let cb = sb
+                .map(|n| {
+                    if is_td {
+                        n.x + n.width * 0.5
+                    } else {
+                        n.y + n.height * 0.5
+                    }
+                })
+                .unwrap_or(0.0);
+            ca.total_cmp(&cb)
+        });
+    }
 
-fn split_flow_edge(line: &str) -> Option<(&str, Option<String>, &str)> {
-    const ARROWS: &[&str] = &["-->", "==>", "-.->", "---"];
-    for arrow in ARROWS {
-        if let Some(idx) = line.find(arrow) {
-            let lhs = line[..idx].trim();
-            let mut rhs = line[idx + arrow.len()..].trim();
-            let mut label = None;
-            if let Some(rest) = rhs.strip_prefix('|')
-                && let Some(end_pipe) = rest.find('|')
-            {
-                let lbl = rest[..end_pipe].trim();
-                if !lbl.is_empty() {
-                    label = Some(lbl.to_owned());
+    // Track used side-gutter lanes so multiple back-edges / skip-edges on the same
+    // side never overlap each other.
+    let mut left_lanes: Vec<(f32, f32, f32)> = Vec::new(); // (y_min, y_max, x)
+    let mut right_lanes: Vec<(f32, f32, f32)> = Vec::new();
+    let mut top_lanes: Vec<(f32, f32, f32)> = Vec::new(); // (x_min, x_max, y)
+    let mut bottom_lanes: Vec<(f32, f32, f32)> = Vec::new();
+
+    const ARROW_INSET: f32 = 4.0;
+    const GUTTER_MARGIN: f32 = 24.0;
+    const LANE_STEP: f32 = 18.0;
+
+    for (idx, edge) in layout.edges.iter_mut().enumerate() {
+        if edge.from == edge.to {
+            continue;
+        }
+        let (Some(src), Some(dst)) = (nodes.get(&edge.from), nodes.get(&edge.to)) else {
+            continue;
+        };
+
+        if route_kinds[idx] == RouteKind::Direct {
+            let in_list = incoming_direct.get(&edge.to);
+            let in_rank = in_list
+                .and_then(|l| l.iter().position(|&i| i == idx))
+                .unwrap_or(0);
+            let in_count = in_list.map(Vec::len).unwrap_or(1);
+
+            if is_td {
+                let src_cx = src.x + src.width * 0.5;
+                let src_cy = src.y + src.height * 0.5;
+                let dst_cx = dst.x + dst.width * 0.5;
+                let dst_offset = if in_count > 1 {
+                    let spread = (dst.width * 0.35).min(24.0 * (in_count as f32 - 1.0));
+                    let t = in_rank as f32 / (in_count as f32 - 1.0) - 0.5;
+                    t * spread
+                } else {
+                    0.0
+                };
+                let end_x = dst_cx + dst_offset;
+                let end_y = dst.y - if edge.arrow_end { ARROW_INSET } else { 0.0 };
+
+                let (start_x, start_y) =
+                    if src.shape == NodeShape::Diamond && (end_x - src_cx).abs() > 14.0 {
+                        let sign = (end_x - src_cx).signum();
+                        let frac = 0.16_f32;
+                        let sx = src_cx + sign * (src.width * 0.5) * frac;
+                        let sy = src_cy + (src.height * 0.5) * (1.0 - frac);
+                        (sx, sy)
+                    } else {
+                        (src_cx, src.y + src.height)
+                    };
+
+                if (start_x - end_x).abs() < 2.0 {
+                    let x = (start_x + end_x) * 0.5;
+                    edge.points = vec![(x, start_y), (x, end_y)];
+                    if edge.label.is_some() {
+                        edge.label_anchor = Some((x, (start_y + end_y) * 0.5));
+                    }
+                } else {
+                    let gap = (end_y - start_y).max(16.0);
+                    let mid_y = start_y + (gap * 0.34).clamp(10.0, 22.0);
+                    edge.points = vec![
+                        (start_x, start_y),
+                        (start_x, mid_y),
+                        (end_x, mid_y),
+                        (end_x, end_y),
+                    ];
+                    if edge.label.is_some() {
+                        let label_y = mid_y + (end_y - mid_y) * 0.48;
+                        edge.label_anchor = Some((end_x, label_y));
+                    }
                 }
-                rhs = rest[end_pipe + 1..].trim();
+            } else {
+                let src_cx = src.x + src.width * 0.5;
+                let src_cy = src.y + src.height * 0.5;
+                let dst_cy = dst.y + dst.height * 0.5;
+                let dst_offset = if in_count > 1 {
+                    let spread = (dst.height * 0.35).min(18.0 * (in_count as f32 - 1.0));
+                    let t = in_rank as f32 / (in_count as f32 - 1.0) - 0.5;
+                    t * spread
+                } else {
+                    0.0
+                };
+                let end_x = dst.x - if edge.arrow_end { ARROW_INSET } else { 0.0 };
+                let end_y = dst_cy + dst_offset;
+
+                let (start_x, start_y) =
+                    if src.shape == NodeShape::Diamond && (end_y - src_cy).abs() > 14.0 {
+                        let sign = (end_y - src_cy).signum();
+                        let frac = 0.22_f32;
+                        let sy = src_cy + sign * (src.height * 0.5) * frac;
+                        let sx = src_cx + (src.width * 0.5) * (1.0 - frac);
+                        (sx, sy)
+                    } else {
+                        (src.x + src.width, src_cy)
+                    };
+
+                if (start_y - end_y).abs() < 2.0 {
+                    let y = (start_y + end_y) * 0.5;
+                    edge.points = vec![(start_x, y), (end_x, y)];
+                    if edge.label.is_some() {
+                        edge.label_anchor = Some(((start_x + end_x) * 0.5, y));
+                    }
+                } else {
+                    let gap = (end_x - start_x).max(16.0);
+                    let mid_x = start_x + (gap * 0.34).clamp(10.0, 24.0);
+                    edge.points = vec![
+                        (start_x, start_y),
+                        (mid_x, start_y),
+                        (mid_x, end_y),
+                        (end_x, end_y),
+                    ];
+                    if edge.label.is_some() {
+                        let label_x = mid_x + (end_x - mid_x) * 0.50;
+                        edge.label_anchor = Some((label_x, end_y));
+                    }
+                }
             }
-            return Some((lhs, label, rhs));
+            continue;
+        }
+
+        // Case B & C: Multi-rank obstacle-spanning edges and back-edges/upward edges.
+        // Route cleanly from exact side midpoint to exact side midpoint along an
+        // obstacle-free outer gutter lane (never corner-stabbing or leaving stubs).
+        if is_td {
+            let src_cy = src.y + src.height * 0.5;
+            let dst_cy = dst.y + dst.height * 0.5;
+            let y_min = src.y.min(dst.y) - 4.0;
+            let y_max = (src.y + src.height).max(dst.y + dst.height) + 4.0;
+
+            let mut band_min_x = src.x.min(dst.x);
+            let mut band_max_x = (src.x + src.width).max(dst.x + dst.width);
+            for other in nodes.values() {
+                if other.y < y_max && other.y + other.height > y_min {
+                    band_min_x = band_min_x.min(other.x);
+                    band_max_x = band_max_x.max(other.x + other.width);
+                }
+            }
+
+            let blocks_horizontal = |from_x: f32, to_x: f32, y: f32, skip_a: &str, skip_b: &str| {
+                let lo = from_x.min(to_x) + 1.0;
+                let hi = from_x.max(to_x) - 1.0;
+                nodes.values().any(|other| {
+                    other.id != skip_a
+                        && other.id != skip_b
+                        && y > other.y - 2.0
+                        && y < other.y + other.height + 2.0
+                        && other.x < hi
+                        && other.x + other.width > lo
+                })
+            };
+
+            let left_gx_probe = band_min_x - GUTTER_MARGIN;
+            let right_gx_probe = band_max_x + GUTTER_MARGIN;
+            let left_blocked = blocks_horizontal(src.x, left_gx_probe, src_cy, &src.id, &dst.id)
+                || blocks_horizontal(dst.x, left_gx_probe, dst_cy, &src.id, &dst.id);
+            let right_blocked =
+                blocks_horizontal(src.x + src.width, right_gx_probe, src_cy, &src.id, &dst.id)
+                    || blocks_horizontal(
+                        dst.x + dst.width,
+                        right_gx_probe,
+                        dst_cy,
+                        &src.id,
+                        &dst.id,
+                    );
+
+            let left_dist = (src.x - band_min_x) + (dst.x - band_min_x);
+            let right_dist =
+                (band_max_x - (src.x + src.width)) + (band_max_x - (dst.x + dst.width));
+            let go_left = match (left_blocked, right_blocked) {
+                (false, true) => true,
+                (true, false) => false,
+                _ => left_dist <= right_dist,
+            };
+
+            let (start_x, end_x, gutter_x) = if go_left {
+                let mut gx = band_min_x - GUTTER_MARGIN;
+                while left_lanes.iter().any(|&(ly0, ly1, lx)| {
+                    ly0 < y_max && ly1 > y_min && (lx - gx).abs() < LANE_STEP - 1.0
+                }) {
+                    gx -= LANE_STEP;
+                }
+                left_lanes.push((y_min, y_max, gx));
+                (
+                    src.x,
+                    dst.x - if edge.arrow_end { ARROW_INSET } else { 0.0 },
+                    gx,
+                )
+            } else {
+                let mut gx = band_max_x + GUTTER_MARGIN;
+                while right_lanes.iter().any(|&(ry0, ry1, rx)| {
+                    ry0 < y_max && ry1 > y_min && (rx - gx).abs() < LANE_STEP - 1.0
+                }) {
+                    gx += LANE_STEP;
+                }
+                right_lanes.push((y_min, y_max, gx));
+                (
+                    src.x + src.width,
+                    dst.x + dst.width + if edge.arrow_end { ARROW_INSET } else { 0.0 },
+                    gx,
+                )
+            };
+
+            let src_blocked_now = blocks_horizontal(start_x, gutter_x, src_cy, &src.id, &dst.id);
+            let dst_blocked_now = blocks_horizontal(end_x, gutter_x, dst_cy, &src.id, &dst.id);
+            let mut pts = Vec::with_capacity(6);
+            if src_blocked_now {
+                let exit_y = if dst_cy >= src_cy {
+                    src.y + src.height
+                } else {
+                    src.y
+                };
+                let jog_y = if dst_cy >= src_cy {
+                    exit_y + 12.0
+                } else {
+                    exit_y - 12.0
+                };
+                let sx = src.x + src.width * 0.5;
+                pts.push((sx, exit_y));
+                pts.push((sx, jog_y));
+                pts.push((gutter_x, jog_y));
+            } else {
+                pts.push((start_x, src_cy));
+                pts.push((gutter_x, src_cy));
+            }
+            if dst_blocked_now {
+                let enter_y = if src_cy <= dst_cy {
+                    dst.y - if edge.arrow_end { ARROW_INSET } else { 0.0 }
+                } else {
+                    dst.y + dst.height + if edge.arrow_end { ARROW_INSET } else { 0.0 }
+                };
+                let jog_y = if src_cy <= dst_cy {
+                    dst.y - 14.0
+                } else {
+                    dst.y + dst.height + 14.0
+                };
+                let dx = dst.x + dst.width * 0.5;
+                pts.push((gutter_x, jog_y));
+                pts.push((dx, jog_y));
+                pts.push((dx, enter_y));
+            } else {
+                pts.push((gutter_x, dst_cy));
+                pts.push((end_x, dst_cy));
+            }
+            edge.points = pts;
+            if edge.label.is_some() {
+                edge.label_anchor = Some((gutter_x, (src_cy + dst_cy) * 0.5));
+            }
+        } else {
+            let src_cx = src.x + src.width * 0.5;
+            let dst_cx = dst.x + dst.width * 0.5;
+            let x_min = src.x.min(dst.x) - 4.0;
+            let x_max = (src.x + src.width).max(dst.x + dst.width) + 4.0;
+
+            let mut band_min_y = src.y.min(dst.y);
+            let mut band_max_y = (src.y + src.height).max(dst.y + dst.height);
+            for other in nodes.values() {
+                if other.x < x_max && other.x + other.width > x_min {
+                    band_min_y = band_min_y.min(other.y);
+                    band_max_y = band_max_y.max(other.y + other.height);
+                }
+            }
+
+            let top_dist = (src.y - band_min_y) + (dst.y - band_min_y);
+            let bottom_dist =
+                (band_max_y - (src.y + src.height)) + (band_max_y - (dst.y + dst.height));
+            let go_top = top_dist <= bottom_dist;
+
+            let (start_y, end_y, gutter_y) = if go_top {
+                let mut gy = band_min_y - GUTTER_MARGIN;
+                while top_lanes.iter().any(|&(tx0, tx1, ty)| {
+                    tx0 < x_max && tx1 > x_min && (ty - gy).abs() < LANE_STEP - 1.0
+                }) {
+                    gy -= LANE_STEP;
+                }
+                top_lanes.push((x_min, x_max, gy));
+                (
+                    src.y,
+                    dst.y - if edge.arrow_end { ARROW_INSET } else { 0.0 },
+                    gy,
+                )
+            } else {
+                let mut gy = band_max_y + GUTTER_MARGIN;
+                while bottom_lanes.iter().any(|&(bx0, bx1, by)| {
+                    bx0 < x_max && bx1 > x_min && (by - gy).abs() < LANE_STEP - 1.0
+                }) {
+                    gy += LANE_STEP;
+                }
+                bottom_lanes.push((x_min, x_max, gy));
+                (
+                    src.y + src.height,
+                    dst.y + dst.height + if edge.arrow_end { ARROW_INSET } else { 0.0 },
+                    gy,
+                )
+            };
+
+            edge.points = vec![
+                (src_cx, start_y),
+                (src_cx, gutter_y),
+                (dst_cx, gutter_y),
+                (dst_cx, end_y),
+            ];
+            if edge.label.is_some() {
+                edge.label_anchor = Some(((src_cx + dst_cx) * 0.5, gutter_y));
+            }
         }
     }
-    None
-}
 
-fn register_flow_node(raw: &str, labels: &mut HashMap<String, String>) -> String {
-    let trimmed = raw.trim().trim_end_matches(';');
-    for (open, close) in [('[', ']'), ('(', ')'), ('{', '}')] {
-        if let Some(start) = trimmed.find(open)
-            && let Some(end) = trimmed.rfind(close)
-            && end > start
-        {
-            let id = trimmed[..start].trim();
-            let label = trimmed[start + 1..end]
-                .trim()
-                .trim_matches('"')
-                .trim_matches('[')
-                .trim_matches(']')
-                .trim_matches('(')
-                .trim_matches(')')
-                .replace("<br/>", " ")
-                .replace("<br />", " ")
-                .replace("<br>", " ");
-            if !id.is_empty() && !label.is_empty() {
-                labels.insert(id.to_owned(), label.clone());
-                return id.to_owned();
+    // De-overlap any edge label boxes that collide with each other by nudging
+    // horizontally (TD) or vertically (LR) so labels are never pushed behind nodes.
+    let mut placed_labels: Vec<(f32, f32, f32, f32)> = Vec::new();
+    for edge in &mut layout.edges {
+        let (Some(label), Some((lx, ly))) = (edge.label.as_ref(), edge.label_anchor) else {
+            continue;
+        };
+        let hw = label.width * 0.5 + 6.0;
+        let hh = label.height * 0.5 + 4.0;
+        let mut x = lx;
+        let mut y = ly;
+        for _ in 0..6 {
+            let Some(&(px, py, phw, phh)) = placed_labels.iter().find(|&&(px, py, phw, phh)| {
+                (x - px).abs() < hw + phw && (y - py).abs() < hh + phh
+            }) else {
+                break;
+            };
+            if is_td {
+                let shift = (hw + phw) - (x - px).abs() + 4.0;
+                if x >= px {
+                    x += shift;
+                } else {
+                    x -= shift;
+                }
+            } else {
+                let shift = (hh + phh) - (y - py).abs() + 4.0;
+                if y >= py {
+                    y += shift;
+                } else {
+                    y -= shift;
+                }
+            }
+        }
+        edge.label_anchor = Some((x, y));
+        placed_labels.push((x, y, hw, hh));
+    }
+
+    // Ensure layout bounds comfortably enclose all routed gutter edges & labels.
+    let mut min_x = 0.0_f32;
+    let mut min_y = 0.0_f32;
+    let mut max_x = layout.width;
+    let mut max_y = layout.height;
+    for node in layout.nodes.values() {
+        if !node.hidden {
+            min_x = min_x.min(node.x - 16.0);
+            min_y = min_y.min(node.y - 16.0);
+            max_x = max_x.max(node.x + node.width + 16.0);
+            max_y = max_y.max(node.y + node.height + 16.0);
+        }
+    }
+    for edge in &layout.edges {
+        for &(x, y) in &edge.points {
+            min_x = min_x.min(x - 20.0);
+            min_y = min_y.min(y - 16.0);
+            max_x = max_x.max(x + 24.0);
+            max_y = max_y.max(y + 18.0);
+        }
+        if let Some((lx, ly)) = edge.label_anchor {
+            let half_w = edge
+                .label
+                .as_ref()
+                .map(|l| l.width * 0.5 + 12.0)
+                .unwrap_or(16.0);
+            let half_h = edge
+                .label
+                .as_ref()
+                .map(|l| l.height * 0.5 + 8.0)
+                .unwrap_or(12.0);
+            min_x = min_x.min(lx - half_w);
+            min_y = min_y.min(ly - half_h);
+            max_x = max_x.max(lx + half_w);
+            max_y = max_y.max(ly + half_h);
+        }
+    }
+
+    let shift_x = if min_x < 0.0 { -min_x } else { 0.0 };
+    let shift_y = if min_y < 0.0 { -min_y } else { 0.0 };
+    if shift_x > 0.0 || shift_y > 0.0 {
+        for node in layout.nodes.values_mut() {
+            node.x += shift_x;
+            node.y += shift_y;
+        }
+        for sg in &mut layout.subgraphs {
+            sg.x += shift_x;
+            sg.y += shift_y;
+        }
+        for edge in &mut layout.edges {
+            for pt in &mut edge.points {
+                pt.0 += shift_x;
+                pt.1 += shift_y;
+            }
+            if let Some(anchor) = &mut edge.label_anchor {
+                anchor.0 += shift_x;
+                anchor.1 += shift_y;
+            }
+            if let Some(anchor) = &mut edge.start_label_anchor {
+                anchor.0 += shift_x;
+                anchor.1 += shift_y;
+            }
+            if let Some(anchor) = &mut edge.end_label_anchor {
+                anchor.0 += shift_x;
+                anchor.1 += shift_y;
             }
         }
     }
-    trimmed.to_owned()
+    layout.width = (max_x + shift_x).max(layout.width + shift_x);
+    layout.height = (max_y + shift_y).max(layout.height + shift_y);
 }
 
-fn parse_seq_message(line: &str) -> Option<(String, String, String, bool)> {
-    const ARROWS: &[(&str, bool)] = &[("-->>", true), ("->>", false), ("-->", true), ("->", false)];
-    for (arrow, dashed) in ARROWS {
-        if let Some(idx) = line.find(arrow) {
-            let from = line[..idx].trim();
-            let rest = line[idx + arrow.len()..].trim();
-            let (to, msg) = rest
-                .split_once(':')
-                .map(|(a, b)| (a.trim(), b.trim()))
-                .unwrap_or((rest, ""));
-            if !from.is_empty() && !to.is_empty() {
-                return Some((from.to_owned(), to.to_owned(), msg.to_owned(), *dashed));
-            }
-        }
-    }
-    None
+/// Refine stroke weight and arrowhead proportions so diagrams feel editorial
+/// and crisp rather than heavy.
+fn refine_mermaid_svg(svg: String) -> String {
+    svg.replace("stroke-width=\"2\" ", "stroke-width=\"1.35\" ")
+        .replace(
+            "markerWidth=\"8\" markerHeight=\"8\"",
+            "markerWidth=\"7\" markerHeight=\"7\"",
+        )
+        .replace(
+            "markerWidth=\"12\" markerHeight=\"12\"",
+            "markerWidth=\"9\" markerHeight=\"9\"",
+        )
+        .replace(
+            "refX=\"19\" refY=\"7\" markerUnits=\"userSpaceOnUse\" markerWidth=\"20\" markerHeight=\"14\"",
+            "refX=\"19\" refY=\"7\" markerUnits=\"userSpaceOnUse\" markerWidth=\"11\" markerHeight=\"8\"",
+        )
+        .replace("fill-opacity=\"0.95\"", "fill-opacity=\"1\"")
+        .replace("fill-opacity=\"0.90\"", "fill-opacity=\"1\"")
+        .replace("fill-opacity=\"0.88\"", "fill-opacity=\"1\"")
+        .replace("fill-opacity=\"0.85\"", "fill-opacity=\"1\"")
+        .replace("fill-opacity=\"0.7\"", "fill-opacity=\"1\"")
+        .replace("stroke-opacity=\"0.45\"", "stroke-opacity=\"0\"")
+        .replace("stroke-opacity=\"0.35\"", "stroke-opacity=\"0\"")
+        .replace("stroke-opacity=\"0.25\"", "stroke-opacity=\"0\"")
 }
 
-fn cached_parse_mermaid(source: &str) -> Option<MermaidDiagram> {
+fn cached_render_mermaid(source: &str, p: Palette, selected: bool) -> Option<RenderedMermaidSvg> {
     use std::cell::RefCell;
     use std::hash::{Hash, Hasher};
+
     const MAX_ENTRIES: usize = 64;
 
+    type CacheEntry = (String, PaletteKey, bool, Option<RenderedMermaidSvg>);
+
     thread_local! {
-        static CACHE: RefCell<HashMap<u64, (String, Option<MermaidDiagram>)>> =
-            RefCell::new(HashMap::new());
+        static CACHE: RefCell<HashMap<u64, CacheEntry>> = RefCell::new(HashMap::new());
     }
 
+    let palette_key = PaletteKey::from(p);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     source.hash(&mut hasher);
+    palette_key.hash(&mut hasher);
+    selected.hash(&mut hasher);
     let key = hasher.finish();
 
     CACHE.with(|cell| {
         let mut map = cell.borrow_mut();
-        if let Some((src, diag)) = map.get(&key)
-            && src == source
+        if let Some((cached_src, cached_palette, cached_sel, rendered)) = map.get(&key)
+            && cached_src == source
+            && *cached_palette == palette_key
+            && *cached_sel == selected
         {
-            return diag.clone();
+            return rendered.clone();
         }
-        let parsed = parse_mermaid(source);
+
+        let rendered = render_mermaid_svg_inner(source, p, selected).map(|(svg, width, height)| {
+            RenderedMermaidSvg {
+                image: Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes())),
+                width,
+                height,
+            }
+        });
+
         if map.len() >= MAX_ENTRIES {
             map.clear();
         }
-        map.insert(key, (source.to_owned(), parsed.clone()));
-        parsed
+        map.insert(
+            key,
+            (source.to_owned(), palette_key, selected, rendered.clone()),
+        );
+        rendered
     })
 }
 
-/// Render a Mermaid diagram natively in GPUI if supported (`flowchart`/`graph`
-/// or `sequenceDiagram`), returning `None` for unsupported types.
+/// Compute display dimensions (`width`, `height`, `needs_horizontal_scroll`)
+/// for a Mermaid diagram inside a prose column of `max_w` DIPs.
+///
+/// Slightly wide diagrams (within ~18% of the column) gently scale to fit so
+/// no tiny scrollbar appears; genuinely wide diagrams (such as large `LR`
+/// flowcharts or multi-participant sequence diagrams) stay at full readable
+/// 1:1 size inside a native draggable horizontal scroll container.
+fn fit_mermaid_display_size(natural_w: f32, natural_h: f32, max_w: f32) -> (f32, f32, bool) {
+    const GENTLE_FIT_MIN_SCALE: f32 = 0.85;
+
+    let max_w = max_w.max(200.0);
+    if natural_w <= max_w {
+        return (natural_w, natural_h, false);
+    }
+
+    let fit_scale = max_w / natural_w;
+    if fit_scale >= GENTLE_FIT_MIN_SCALE {
+        (max_w, (natural_h * fit_scale).max(40.0), false)
+    } else {
+        (natural_w, natural_h, true)
+    }
+}
+
+/// Render a Mermaid diagram natively in GPUI using pure-Rust SVG layout and
+/// GPUI's HiDPI `resvg` rasterizer, returning `None` for empty/invalid blocks.
 pub(super) fn render_mermaid_preview(
     writer: &Writer,
     source: &str,
@@ -223,153 +1114,39 @@ pub(super) fn render_mermaid_preview(
     p: Palette,
     cx: &mut Context<Writer>,
 ) -> Option<AnyElement> {
-    let diagram = cached_parse_mermaid(source)?;
+    let selected = writer.prose.is_block_selected(node_pos);
+    let rendered = cached_render_mermaid(source, p, selected)?;
     let group_id = SharedString::from(format!("mermaid-preview-{node_pos}"));
+    let card_bg = card_surface_rgb(p);
 
-    let inner: AnyElement = match diagram {
-        MermaidDiagram::Flowchart { horizontal, edges } => {
-            let mut body = div()
-                .w_full()
-                .flex()
-                .when(horizontal, |d| d.flex_wrap().items_center().gap(px(10.)))
-                .when(!horizontal, |d| d.flex_col().gap(px(8.)));
-            for edge in edges {
-                let node_box = |label: String| {
-                    div()
-                        .px(px(11.))
-                        .py(px(6.))
-                        .rounded(px(7.))
-                        .bg(rgb(p.paper))
-                        .border_1()
-                        .border_color(Hsla {
-                            a: 0.72,
-                            ..rgb(p.edge).into()
-                        })
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(p.ink))
-                        .child(label)
-                };
-                let arrow_el = div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .text_size(px(11.5))
-                    .text_color(rgb(p.muted))
-                    .child("→")
-                    .when_some(edge.label, |d, lbl| {
-                        d.child(
-                            div()
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(Hsla {
-                                    a: 0.16,
-                                    ..rgb(p.accent).into()
-                                })
-                                .text_color(rgb(p.accent))
-                                .text_size(px(11.))
-                                .child(lbl),
-                        )
-                        .child("→")
-                    });
-                body = body.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(node_box(edge.from))
-                        .child(arrow_el)
-                        .child(node_box(edge.to)),
-                );
-            }
-            body.into_any_element()
+    let avail_col = super::writer::effective_prose_column(
+        writer.column,
+        f32::from(writer.scroll.bounds().size.width),
+    );
+    let inner_max_w = (avail_col - 36.0).max(200.0);
+    let (disp_w, disp_h, needs_h_scroll) =
+        fit_mermaid_display_size(rendered.width, rendered.height, inner_max_w);
+
+    let diagram_img = img(ImageSource::Image(rendered.image))
+        .w(px(disp_w))
+        .h(px(disp_h))
+        .object_fit(ObjectFit::Contain);
+
+    let diagram_box = div().w(px(disp_w)).h(px(disp_h)).child(diagram_img);
+
+    let inner = if needs_h_scroll {
+        MermaidHorizontalScroll {
+            id: ("mermaid-scroll", node_pos).into(),
+            content: div().pb(px(12.)).child(diagram_box),
         }
-        MermaidDiagram::Sequence { actors, messages } => {
-            let mut actors_row = div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.))
-                .pb(px(8.))
-                .border_b_1()
-                .border_color(Hsla {
-                    a: 0.45,
-                    ..rgb(p.edge).into()
-                });
-            for actor in actors {
-                actors_row = actors_row.child(
-                    div()
-                        .px(px(10.))
-                        .py(px(4.))
-                        .rounded(px(6.))
-                        .bg(rgb(p.paper))
-                        .border_1()
-                        .border_color(Hsla {
-                            a: 0.72,
-                            ..rgb(p.edge).into()
-                        })
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(p.ink))
-                        .child(actor),
-                );
-            }
-            let mut msg_list = div().w_full().flex().flex_col().gap(px(6.)).pt(px(8.));
-            for (idx, msg) in messages.into_iter().enumerate() {
-                msg_list = msg_list.child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .text_size(px(12.5))
-                        .child(
-                            div()
-                                .w(px(20.))
-                                .flex_shrink_0()
-                                .text_size(px(11.))
-                                .text_color(rgb(p.muted))
-                                .child(format!("{}.", idx + 1)),
-                        )
-                        .child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(p.ink))
-                                .child(msg.from),
-                        )
-                        .child(div().text_color(rgb(p.accent)).child(if msg.dashed {
-                            "⇢"
-                        } else {
-                            "→"
-                        }))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(p.ink))
-                                .child(msg.to),
-                        )
-                        .when(!msg.text.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_color(rgb(p.muted))
-                                    .child(format!("：{}", msg.text)),
-                            )
-                        }),
-                );
-            }
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .child(actors_row)
-                .child(msg_list)
-                .into_any_element()
-        }
+        .into_any_element()
+    } else {
+        div()
+            .w_full()
+            .flex()
+            .justify_center()
+            .child(diagram_box)
+            .into_any_element()
     };
 
     Some(
@@ -379,23 +1156,8 @@ pub(super) fn render_mermaid_preview(
             .relative()
             .w_full()
             .my(px(10.))
-            .px(px(16.))
-            .py(px(14.))
-            .rounded(px(9.))
-            .bg(rgb(p.rail))
-            .border_1()
-            .border_color(Hsla {
-                a: 0.55,
-                ..rgb(p.edge).into()
-            })
             .when(!writer.read_only, |d| {
                 d.cursor_pointer()
-                    .hover(move |s| {
-                        s.border_color(Hsla {
-                            a: 0.72,
-                            ..rgb(p.accent).into()
-                        })
-                    })
                     .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
                     .on_click(cx.listener(move |s, _, w, c| {
                         if !s.read_only && s.prose.focus_block(node_pos) {
@@ -405,7 +1167,28 @@ pub(super) fn render_mermaid_preview(
                         }
                     }))
             })
-            .child(inner)
+            .child(
+                div()
+                    .w_full()
+                    .px(px(16.))
+                    .py(px(14.))
+                    .rounded(px(8.))
+                    .bg(rgb(card_bg))
+                    .border_1()
+                    .border_color(Hsla {
+                        a: 0.52,
+                        ..rgb(p.edge).into()
+                    })
+                    .when(!writer.read_only, |d| {
+                        d.group_hover(group_id.clone(), move |s| {
+                            s.border_color(Hsla {
+                                a: 0.72,
+                                ..rgb(p.accent).into()
+                            })
+                        })
+                    })
+                    .child(inner),
+            )
             .when(!writer.read_only, |d| {
                 d.child(
                     div()
@@ -414,7 +1197,7 @@ pub(super) fn render_mermaid_preview(
                         .right(px(10.))
                         .px(px(7.))
                         .py(px(1.5))
-                        .rounded(px(5.))
+                        .rounded(px(4.))
                         .bg(rgb(p.paper))
                         .border_1()
                         .border_color(Hsla {
@@ -436,30 +1219,271 @@ pub(super) fn render_mermaid_preview(
 
 #[cfg(test)]
 mod tests {
-    use super::{MermaidDiagram, parse_mermaid};
+    use super::{fit_mermaid_display_size, render_mermaid_svg};
+    use crate::desktop::theme::THEME_FAMILIES;
 
     #[test]
-    fn parses_flowchart_and_sequence_diagrams_and_skips_unsupported() {
-        let flow = parse_mermaid("flowchart LR\n  A[写作] -->|导出| B[HTML]\n  B --> C[PDF]\n")
-            .expect("flowchart");
-        let MermaidDiagram::Flowchart { horizontal, edges } = flow else {
-            panic!("expected flowchart");
-        };
-        assert!(horizontal);
-        assert_eq!(edges.len(), 2);
-        assert_eq!(edges[0].from, "写作");
-        assert_eq!(edges[0].label.as_deref(), Some("导出"));
-        assert_eq!(edges[0].to, "HTML");
+    fn renders_chinese_branching_flowchart_sequence_and_pie_diagrams() {
+        let light = THEME_FAMILIES[0].light;
+        let dark = THEME_FAMILIES[0].dark;
 
-        let seq = parse_mermaid("sequenceDiagram\n  User->>App: Ctrl+S\n  App-->>User: 已保存\n")
-            .expect("sequence");
-        let MermaidDiagram::Sequence { actors, messages } = seq else {
-            panic!("expected sequence");
-        };
-        assert_eq!(actors, vec!["User", "App"]);
-        assert_eq!(messages.len(), 2);
-        assert!(messages[1].dashed);
+        let chinese_flow = r#"flowchart TD
+    A[访客到达访客机<br/>（内网设备）] --> B[放置身份证<br/>读卡器读取文字信息 + 证件照]
+    B --> C{读取成功}
+    C -->|否| D[提示重新放置<br/>连续失败转人工]
+    C -->|是| E[按身份证号查询内网可登记记录]
+    E --> F{命中的有效单据数}
+    F -->|0| G[提示无有效预约<br/>引导联系被访人或前台]
+    F -->|多张| H[列出多张单据<br/>由访客现场选择本次办理哪一张]
+    F -->|1| I[显示单据]
+    H --> I
+"#;
+        let (svg, w, h) = render_mermaid_svg(chinese_flow, light).expect("chinese flowchart");
+        assert!(svg.contains("<svg"));
+        assert!(svg.contains("访客到达访客机"));
+        assert!(svg.contains("读取成功"));
+        assert!(w > 100.0 && h > 200.0);
 
-        assert!(parse_mermaid("pie\n  \"Rust\" : 100\n").is_none());
+        let (dark_svg, _, _) = render_mermaid_svg(chinese_flow, dark).expect("dark flowchart");
+        assert!(dark_svg.contains("<svg"));
+        assert_ne!(svg, dark_svg, "dark and light themes should differ");
+
+        let (seq_svg, sw, sh) = render_mermaid_svg(
+            "sequenceDiagram\n  User->>App: Ctrl+S\n  App-->>User: 已保存\n",
+            light,
+        )
+        .expect("sequence");
+        assert!(seq_svg.contains("<svg"));
+        assert!(sw > 50.0 && sh > 50.0);
+
+        let (pie_svg, pw, ph) = render_mermaid_svg(
+            "pie showData\n  title 语言占比\n  \"Rust\" : 80\n  \"Other\" : 20\n",
+            light,
+        )
+        .expect("pie");
+        assert!(pie_svg.contains("<svg"));
+        assert!(pw > 50.0 && ph > 50.0);
+
+        assert!(render_mermaid_svg("   \n  ", light).is_none());
+        assert!(render_mermaid_svg("not a valid mermaid diagram {{{", light).is_none());
+    }
+
+    #[test]
+    fn fits_diagram_dimensions_within_column_or_scrolls_wide_charts() {
+        assert_eq!(
+            fit_mermaid_display_size(400.0, 600.0, 680.0),
+            (400.0, 600.0, false)
+        );
+
+        let (w, h, scroll) = fit_mermaid_display_size(760.0, 380.0, 680.0);
+        assert!(!scroll);
+        assert!((w - 680.0).abs() < 0.01);
+        assert!((h - 340.0).abs() < 0.01);
+
+        let (w, h, scroll) = fit_mermaid_display_size(2000.0, 500.0, 680.0);
+        assert!(scroll);
+        assert!((w - 2000.0).abs() < 0.01);
+        assert!((h - 500.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn rasterizes_mermaid_via_gpui_svg_renderer_for_all_16_themes() {
+        use crate::desktop::assets::Assets;
+        use gpui_kit::SvgRenderer;
+        use std::sync::Arc;
+
+        let renderer = SvgRenderer::new(Arc::new(Assets));
+        let chinese_flow = r#"flowchart TD
+    A[访客到达访客机<br/>（内网设备）] --> B[放置身份证<br/>读卡器读取文字信息 + 证件照]
+    B --> C{读取成功}
+    C -->|否| D[提示重新放置<br/>连续失败转人工]
+    C -->|是| E[按身份证号查询内网可登记记录]
+    E --> F{命中的有效单据数}
+    F -->|0| G[提示无有效预约<br/>引导联系被访人或前台]
+    F -->|多张| H[列出多张单据<br/>由访客现场选择本次办理哪一张]
+    F -->|1| I[显示单据]
+    H --> I
+"#;
+        let seq = r#"sequenceDiagram
+    participant 访客
+    participant 访客机
+    participant 内网服务
+    访客->>访客机: 放置身份证
+    访客机->>内网服务: 按身份证号查询预约单
+    内网服务-->>访客机: 返回有效单据列表
+    访客机-->>访客: 展示单据与人脸核验
+"#;
+
+        // Verify all 8 paired Light/Dark theme families (16 palettes) produce valid SVGs.
+        for family in THEME_FAMILIES {
+            for p in [family.light, family.dark] {
+                let (svg, w, h) = render_mermaid_svg(chinese_flow, p)
+                    .unwrap_or_else(|| panic!("failed for palette {}", p.id));
+                assert!(w > 100.0 && h > 200.0, "bad dims for {}", p.id);
+                assert!(svg.contains("<svg"), "bad svg for {}", p.id);
+            }
+        }
+
+        // Rasterize representative Light/Dark/Sakura + Sequence diagrams via GPUI's SvgRenderer.
+        let dump_dir = std::env::var_os("MARKVERSE_DUMP_MERMAID_DIR").map(std::path::PathBuf::from);
+        if let Some(dir) = &dump_dir {
+            let _ = std::fs::create_dir_all(dir);
+        }
+
+        let complex_flow = r#"flowchart TD
+    Start([访客到达访客机<br/>内网自助终端]) --> ReadCard[放置二代身份证<br/>读卡器读取文字信息 + 证件照]
+
+    ReadCard --> CardOk{证件读取成功？}
+    CardOk -->|否| RetryCard[提示重新放置身份证<br/>记录连续失败次数]
+    RetryCard --> CardLimit{失败达到 3 次？}
+    CardLimit -->|否| ReadCard
+    CardLimit -->|是| ManualDesk[转人工前台登记<br/>并上报告警事件]
+
+    CardOk -->|是| QueryOrder[按身份证号查询<br/>内网当日有效预约单]
+    QueryOrder --> OrderCount{命中有效单据数}
+    OrderCount -->|0 张| NoOrder[提示无有效预约<br/>引导联系被访人或前台]
+    OrderCount -->|多张| PickOrder[列出全部有效单据<br/>由访客现场选择本次办理单据]
+    OrderCount -->|1 张| ShowOrder[展示单据详情<br/>被访人 / 事由 / 有效期 / 通行区域]
+    PickOrder --> ShowOrder
+
+    subgraph 安全核验与风控校验
+        ShowOrder --> FrozenCheck{访客是否处于<br/>黑名单 / 冻结状态？}
+        FrozenCheck -->|是| RejectFrozen[拒绝办理并留存日志<br/>提示已被临时限制进入]
+        FrozenCheck -->|否| CaptureFace[现场采集实时人像<br/>活体检测 + 光照质量评估]
+        CaptureFace --> FaceCompare[1:1 人证比对<br/>基准 = 身份证证件照]
+        FaceCompare --> FacePass{比对通过？}
+        FacePass -->|否| FaceLimit{连续比对失败<br/>达到上限？}
+        FaceLimit -->|否| CaptureFace
+        FaceLimit -->|是| ManualDesk
+    end
+
+    subgraph 通行凭证签发
+        FacePass -->|是| IssuePass[写入门禁权限<br/>生成临时二维码 / 人脸白名单]
+        IssuePass --> PrintBadge{需要打印<br/>纸质访客单？}
+        PrintBadge -->|是| Printer[热敏打印访客凭证<br/>显示到访楼层与有效期]
+        PrintBadge -->|否| NotifyHost[向被访人推送<br/>访客已到访通知]
+        Printer --> NotifyHost
+    end
+
+    NotifyHost --> Done([登记完成<br/>请通过闸机进入])
+"#;
+
+        let state_diag = r#"stateDiagram-v2
+    [*] --> 待核验: 预约创建成功
+    待核验 --> 核验中: 访客刷证报到
+    核验中 --> 已放行: 人证比对通过
+    核验中 --> 人工复核: 连续比对失败
+    人工复核 --> 已放行: 前台确认放行
+    人工复核 --> 已拒绝: 复核未通过
+    已放行 --> 已签离: 离开园区刷闸机
+    已签离 --> [*]
+    已拒绝 --> [*]
+"#;
+        let seq_complex = r#"sequenceDiagram
+    participant 访客
+    participant 访客机
+    participant 预约服务
+    participant 人脸引擎
+    participant 门禁网关
+
+    访客->>访客机: 放置身份证
+    访客机->>预约服务: 查询当日有效预约单（身份证号）
+    预约服务-->>访客机: 返回单据列表与风控状态
+
+    loop 最多 3 次活体与比对
+        访客->>访客机: 面向摄像头采集人像
+        访客机->>人脸引擎: 1:1 人证核验（证件照 vs 现场照）
+        人脸引擎-->>访客机: 返回相似度与活体结果
+    end
+
+    alt 核验通过
+        访客机->>门禁网关: 下发临时通行权限
+        门禁网关-->>访客机: 授权成功
+        访客机-->>访客: 打印凭条并放行
+    else 核验失败或账号冻结
+        访客机-->>访客: 拒绝通行并引导联系前台
+    end
+"#;
+        let class_diag = r#"classDiagram
+    class Document {
+        +String content
+        +save() bool
+    }
+    class MarkdownDoc {
+        +parse() Ast
+    }
+    class MermaidBlock {
+        +render_svg() String
+    }
+    Document <|-- MarkdownDoc
+    MarkdownDoc *-- MermaidBlock
+"#;
+        let er_diag = r#"erDiagram
+    VISITOR ||--o{ APPOINTMENT : submits
+    APPOINTMENT ||--|{ ACCESS_PASS : generates
+    HOST ||--o{ APPOINTMENT : approves
+"#;
+
+        let samples = [
+            ("flow-paper-light", chinese_flow, THEME_FAMILIES[0].light),
+            ("flow-graphite-dark", chinese_flow, THEME_FAMILIES[4].dark),
+            ("flow-sakura-light", chinese_flow, THEME_FAMILIES[5].light),
+            ("seq-paper-light", seq, THEME_FAMILIES[0].light),
+            ("seq-complex-light", seq_complex, THEME_FAMILIES[0].light),
+            ("state-paper-light", state_diag, THEME_FAMILIES[0].light),
+            ("class-paper-light", class_diag, THEME_FAMILIES[0].light),
+            ("er-paper-light", er_diag, THEME_FAMILIES[0].light),
+            ("flow-complex-light", complex_flow, THEME_FAMILIES[0].light),
+            (
+                "flow-lr-light",
+                "flowchart LR\n  A[写作画布] -->|编辑块| B(块级拼接引擎)\n  B --> C{有改动?}\n  C -->|是| D[重写该块]\n  C -->|否| E[字节原样写回]\n",
+                THEME_FAMILIES[0].light,
+            ),
+        ];
+
+        for (name, src, pal) in samples {
+            let (svg, _, _) = render_mermaid_svg(src, pal).expect("svg");
+            let img = renderer
+                .render_single_frame(svg.as_bytes(), 1.0)
+                .expect("gpui SvgRenderer should rasterize Mermaid SVG");
+            let sz = img.size(0);
+            let w = i32::from(sz.width) as u32;
+            let h = i32::from(sz.height) as u32;
+            assert!(w > 100 && h > 100, "{name} raster size {w}x{h}");
+
+            if let Some(dir) = &dump_dir {
+                let bgra = img.as_bytes(0).expect("frame bytes");
+                let mut rgba = Vec::with_capacity(bgra.len());
+                for &[b, g, r, a] in bgra.as_chunks::<4>().0 {
+                    rgba.extend_from_slice(&[r, g, b, a]);
+                }
+                let buf = image::RgbaImage::from_raw(w, h, rgba).expect("rgba image");
+                buf.save(dir.join(format!("{name}.png"))).expect("save png");
+            }
+        }
+
+        // Verify selected SVG highlights only text labels.
+        let (sel_svg, _, _) = super::render_mermaid_svg_inner(
+            "flowchart LR\n  A[写作画布] -->|编辑块| B(块级拼接引擎)\n  B --> C{有改动?}\n  C -->|是| D[重写该块]\n  C -->|否| E[字节原样写回]\n",
+            THEME_FAMILIES[0].light,
+            true,
+        )
+        .expect("selected svg");
+        let sel_img = renderer
+            .render_single_frame(sel_svg.as_bytes(), 1.0)
+            .expect("selected raster");
+        if let Some(dir) = &dump_dir {
+            let sz = sel_img.size(0);
+            let w = i32::from(sz.width) as u32;
+            let h = i32::from(sz.height) as u32;
+            let bgra = sel_img.as_bytes(0).expect("frame bytes");
+            let mut rgba = Vec::with_capacity(bgra.len());
+            for &[b, g, r, a] in bgra.as_chunks::<4>().0 {
+                rgba.extend_from_slice(&[r, g, b, a]);
+            }
+            let buf = image::RgbaImage::from_raw(w, h, rgba).expect("rgba image");
+            buf.save(dir.join("flow-lr-selected.png"))
+                .expect("save selected png");
+        }
     }
 }
