@@ -781,7 +781,7 @@ impl Workbench {
         let WriterAiJob {
             writer,
             generation,
-            extra_system,
+            mut extra_system,
             messages,
             temperature_cap,
             abort,
@@ -797,9 +797,22 @@ impl Workbench {
         let secrets = self.effective_ai_secret_store(c);
         let worker_abort = abort.clone();
         let max_tokens = if ghost_mode { Some(180) } else { None };
+        let style_root = self.folder.clone().or_else(|| {
+            self.tabs
+                .get(self.active)
+                .and_then(|t| t.path.as_deref())
+                .and_then(|p| p.parent().map(std::path::PathBuf::from))
+        });
 
         c.background_executor()
             .spawn(async move {
+                if let Some(root) = style_root.as_deref()
+                    && let Some(guide) = crate::ai::load_workspace_style_guide(root)
+                {
+                    extra_system.push_str("\n\n<editorial_style_guide>\n");
+                    extra_system.push_str(&guide);
+                    extra_system.push_str("\n</editorial_style_guide>");
+                }
                 let mgr = AiManager::new(ai_prefs, secrets);
                 let res = mgr.stream(
                     messages,

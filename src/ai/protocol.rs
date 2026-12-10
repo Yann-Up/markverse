@@ -428,6 +428,207 @@ fn parse_block_range(raw: &str) -> Option<(usize, usize)> {
     }
 }
 
+/// Exact byte span of a top-level Markdown block in a document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkdownBlockSpan {
+    pub index: usize,
+    pub range: std::ops::Range<usize>,
+}
+
+/// Split a Markdown source string into non-overlapping top-level block byte spans
+/// using `pulldown_cmark` so untouched blocks stay 100% byte-identical during patching.
+pub fn split_markdown_blocks(source: &str) -> Vec<MarkdownBlockSpan> {
+    use pulldown_cmark::{Event, Options, Parser};
+
+    let options = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_MATH
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+        | Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS;
+
+    let mut spans: Vec<MarkdownBlockSpan> = Vec::new();
+    let mut depth = 0usize;
+    let mut active_start: Option<usize> = None;
+
+    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+        match event {
+            Event::Start(_) => {
+                if depth == 0 {
+                    active_start = Some(range.start);
+                }
+                depth += 1;
+            }
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0
+                    && let Some(start) = active_start.take()
+                {
+                    let end = range.end.min(source.len());
+                    if start < end {
+                        let idx = spans.len();
+                        spans.push(MarkdownBlockSpan {
+                            index: idx,
+                            range: start..end,
+                        });
+                    }
+                }
+            }
+            Event::Rule | Event::DisplayMath(_) | Event::Html(_) if depth == 0 => {
+                let start = range.start;
+                let end = range.end.min(source.len());
+                if start < end {
+                    // Merge adjacent top-level HTML lines into the same span if contiguous.
+                    if let Some(last) = spans.last_mut()
+                        && matches!(event, Event::Html(_))
+                        && last.range.end == start
+                    {
+                        last.range.end = end;
+                    } else {
+                        let idx = spans.len();
+                        spans.push(MarkdownBlockSpan {
+                            index: idx,
+                            range: start..end,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    spans
+}
+
+/// Annotate a Markdown document with `<block id="bN">` markers so AI Studio can emit
+/// surgical `<mv_patch>` block operations without re-emitting untouched sections.
+pub fn encode_numbered_blocks(source: &str) -> String {
+    let blocks = split_markdown_blocks(source);
+    if blocks.is_empty() {
+        return source.to_owned();
+    }
+    let mut out = String::with_capacity(source.len() + blocks.len() * 28);
+    for b in &blocks {
+        let slice = source[b.range.clone()].trim_end_matches(['\r', '\n']);
+        out.push_str(&format!("<block id=\"b{}\">\n{slice}\n</block>\n", b.index));
+    }
+    out
+}
+
+/// Apply MVE-1 block operations (`<replace blocks="bN..bM">`, `<insert after="bN">`,
+/// `<delete blocks="bN"/>`) from a `<mv_patch>` body directly onto `source` byte ranges,
+/// preserving exact original bytes, list markers, fences, and CRLF/LF line endings for
+/// every untouched block.
+pub fn apply_mv_patch(source: &str, patch_body: &str) -> Option<String> {
+    let blocks = split_markdown_blocks(source);
+    if blocks.is_empty() {
+        return None;
+    }
+
+    let plan = parse_edit_stream(
+        patch_body,
+        DefaultTarget::Blocks {
+            start: 0,
+            end: blocks.len().saturating_sub(1),
+        },
+        TargetKind::MultiBlock,
+        source,
+    );
+    if plan.fallback_raw || plan.ops.is_empty() {
+        return None;
+    }
+
+    let nl = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let normalize_nl = |s: &str| -> String {
+        if nl == "\r\n" {
+            s.replace("\r\n", "\n").replace('\n', "\r\n")
+        } else {
+            s.replace("\r\n", "\n")
+        }
+    };
+
+    // Convert each EditOp into a concrete byte splice `(start, end, replacement)`.
+    let mut splices: Vec<(usize, usize, String)> = Vec::new();
+    for op in &plan.ops {
+        match op {
+            EditOp::ReplaceBlocks {
+                start,
+                end,
+                markdown,
+            } => {
+                if *start > *end || *end >= blocks.len() {
+                    continue;
+                }
+                let byte_start = blocks[*start].range.start;
+                let byte_end = blocks[*end].range.end;
+                let trailing_nl = source[byte_start..byte_end].ends_with('\n');
+                let mut rep = normalize_nl(markdown.trim_end_matches(['\r', '\n']));
+                if trailing_nl {
+                    rep.push_str(nl);
+                }
+                splices.push((byte_start, byte_end, rep));
+            }
+            EditOp::InsertAfter {
+                after_block,
+                markdown,
+            } => {
+                if *after_block >= blocks.len() {
+                    continue;
+                }
+                let anchor_end = blocks[*after_block].range.end;
+                let needs_leading_nl = !source[..anchor_end].ends_with('\n');
+                let mut rep = String::new();
+                if needs_leading_nl {
+                    rep.push_str(nl);
+                }
+                rep.push_str(nl);
+                rep.push_str(&normalize_nl(markdown.trim_end_matches(['\r', '\n'])));
+                rep.push_str(nl);
+                splices.push((anchor_end, anchor_end, rep));
+            }
+            EditOp::DeleteBlocks { start, end } => {
+                if *start > *end || *end >= blocks.len() {
+                    continue;
+                }
+                let byte_start = blocks[*start].range.start;
+                let mut byte_end = blocks[*end].range.end;
+                // Consume one following blank separator line so deleting a block leaves no double gap.
+                let rest = &source[byte_end..];
+                if rest.starts_with("\r\n") {
+                    byte_end += 2;
+                } else if rest.starts_with('\n') {
+                    byte_end += 1;
+                }
+                splices.push((byte_start, byte_end, String::new()));
+            }
+            EditOp::ReplaceSpan { .. } => {}
+        }
+    }
+
+    if splices.is_empty() {
+        return None;
+    }
+
+    // Sort descending by start offset (and end offset) and skip any overlapping splice.
+    splices.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut out = source.to_owned();
+    let mut last_start = usize::MAX;
+    for (start, end, rep) in splices {
+        if end > last_start || start > end || end > out.len() {
+            continue;
+        }
+        out.replace_range(start..end, &rep);
+        last_start = start;
+    }
+
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,5 +786,21 @@ mod tests {
             "原文",
         );
         assert_eq!(fallback_plan.preview_markdown(), "润色后的内容。");
+    }
+
+    #[test]
+    fn apply_mv_patch_splices_blocks_preserving_untouched_bytes_and_crlf() {
+        let src = "# Title\r\n\r\n* Keep this star list\r\n* Byte-identical\r\n\r\nOld paragraph.\r\n\r\n```rust\r\nfn ok() {}\r\n```\r\n";
+        let blocks = split_markdown_blocks(src);
+        assert_eq!(blocks.len(), 4);
+
+        let patch = "<replace blocks=\"b2\">New crisp paragraph.</replace>\n\
+                     <insert after=\"b2\">> [!TIP]\n> Inserted callout.</insert>";
+        let patched = apply_mv_patch(src, patch).expect("patch should apply");
+        assert!(patched.contains("* Keep this star list\r\n* Byte-identical\r\n"));
+        assert!(patched.contains("New crisp paragraph.\r\n"));
+        assert!(patched.contains("> [!TIP]\r\n> Inserted callout.\r\n"));
+        assert!(patched.contains("```rust\r\nfn ok() {}\r\n```"));
+        assert!(!patched.contains("Old paragraph."));
     }
 }

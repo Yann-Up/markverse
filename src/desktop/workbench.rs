@@ -1301,6 +1301,7 @@ impl Workbench {
         self.cancel_input(w, c);
         self.toc_collapsed.clear();
         self.active = index;
+        self.sync_ai_active_document(true, c);
         if let Some(path) = self.tabs.get(index).and_then(|t| t.path.clone()) {
             self.remember(&path, c);
         }

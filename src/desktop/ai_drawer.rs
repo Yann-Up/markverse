@@ -11,9 +11,11 @@ use super::{
 };
 use crate::{
     ai::{
-        AbortHandle, AiError, AiManager, ChatAttachment, ChatRole, ContextKind, DiffRow,
-        DocProposalOp, ProposalStatus, ProposalViewMode, StreamEvent, compute_line_diff,
-        extract_insertable_markdown, parse_assistant_reply,
+        AbortHandle, AgentToolTrace, AiError, AiManager, ChatAttachment, ChatMessage, ChatRole,
+        ContextKind, DiffRow, DocProposalOp, MAX_AGENT_TOOL_ROUNDS, OpenTabDoc, ProposalStatus,
+        ProposalViewMode, StreamEvent, ToolContext, apply_selected_hunks, compute_line_diff,
+        execute_tool_call_in_context, extract_insertable_markdown, load_workspace_style_guide,
+        parse_assistant_reply_with_base, parse_tool_calls,
     },
     storage,
 };
@@ -157,15 +159,49 @@ impl Workbench {
         if content.trim().is_empty() {
             return;
         }
+        let tab_id = tab.id;
+        let tab_path = tab.path.clone();
         let label = crate::i18n::t(self.prefs.language).ai_ctx_doc_label(&tab.name);
+        self.ai_chat
+            .attachments
+            .retain(|a| a.kind != ContextKind::ActiveDocument);
         self.ai_chat.add_attachment(ChatAttachment {
-            id: format!("tab:{}", tab.id),
+            id: format!("tab:{tab_id}"),
             kind: ContextKind::ActiveDocument,
             label,
-            path: tab.path.clone(),
+            path: tab_path,
             content,
         });
         c.notify();
+    }
+
+    /// Keep the auto-attached `ActiveDocument` chip in sync when switching or creating tabs,
+    /// and close any stale Diff Review Drawer belonging to a previous tab.
+    ///
+    /// When `attach_if_missing` is `true` (on tab switch), switching from an empty tab back to
+    /// a non-empty file automatically restores its `ActiveDocument` chip. When `false` (right
+    /// before sending), a manually dismissed chip on the current tab stays dismissed.
+    pub(super) fn sync_ai_active_document(
+        &mut self,
+        attach_if_missing: bool,
+        c: &mut Context<Self>,
+    ) {
+        let active_id = self.active_tab().map(|t| format!("tab:{}", t.id));
+        let has_matching = self.ai_chat.attachments.iter().any(|a| {
+            a.kind == ContextKind::ActiveDocument && active_id.as_deref() == Some(a.id.as_str())
+        });
+        let has_stale = self.ai_chat.attachments.iter().any(|a| {
+            a.kind == ContextKind::ActiveDocument && active_id.as_deref() != Some(a.id.as_str())
+        });
+        if has_stale {
+            self.ai_chat
+                .attachments
+                .retain(|a| a.kind != ContextKind::ActiveDocument);
+            self.ai_review_pane = None;
+        }
+        if has_stale || (attach_if_missing && !has_matching) {
+            self.attach_active_document_to_chat(c);
+        }
     }
 
     pub(super) fn attach_active_selection_to_chat(&mut self, c: &mut Context<Self>) {
@@ -287,24 +323,44 @@ impl Workbench {
         self.ai_send_picker_open = false;
         self.ai_chat_input.update(c, |st, c| st.set_value("", w, c));
 
-        // Refresh live content for any attached open tabs before sending so context is never stale.
-        let live_tabs: Vec<(String, String)> = self
+        // Refresh live content for any attached open tabs and snapshot all open tabs
+        // so read-only workspace tools can inspect open/unsaved documents even without a folder.
+        self.sync_ai_active_document(false, c);
+        let open_tabs: Vec<OpenTabDoc> = self
             .tabs
             .iter()
-            .map(|t| {
-                (
-                    format!("tab:{}", t.id),
-                    t.writer.read(c).editor.document.source().to_owned(),
-                )
+            .map(|t| OpenTabDoc {
+                name: t.name.clone(),
+                path: t.path.clone(),
+                content: t.writer.read(c).editor.document.source().to_owned(),
             })
             .collect();
         for att in &mut self.ai_chat.attachments {
-            if let Some((_, fresh)) = live_tabs.iter().find(|(id, _)| *id == att.id) {
-                att.content = fresh.clone();
+            if let Some(tab) = self
+                .tabs
+                .iter()
+                .enumerate()
+                .find(|(_, t)| format!("tab:{}", t.id) == att.id)
+                .map(|(idx, _)| &open_tabs[idx])
+            {
+                att.content = tab.content.clone();
             }
         }
 
-        let (turn_id, extra_system, messages) = self.ai_chat.begin_turn(user_text);
+        let workspace_root: Option<PathBuf> = self.folder.clone().or_else(|| {
+            self.tabs
+                .get(self.active)
+                .and_then(|t| t.path.as_deref())
+                .and_then(|p| p.parent().map(PathBuf::from))
+        });
+        let has_tools = workspace_root.is_some() || !open_tabs.is_empty();
+        let tool_ctx = ToolContext {
+            workspace_root,
+            open_tabs,
+        };
+        let (turn_id, mut extra_system, mut messages) = self
+            .ai_chat
+            .begin_turn_with_options(user_text, has_tools, None);
         let abort = AbortHandle::new();
         self.ai_chat_busy = true;
         self.ai_chat_abort = Some(abort.clone());
@@ -315,6 +371,8 @@ impl Workbench {
         enum Chunk {
             Delta(String),
             Reasoning(String),
+            ToolTrace(AgentToolTrace),
+            ResetContent,
             Done(Option<String>),
         }
         let (tx, rx) = mpsc::channel::<Chunk>();
@@ -324,29 +382,84 @@ impl Workbench {
 
         c.background_executor()
             .spawn(async move {
+                // Load optional workspace `.markverse/style.md` on the worker thread (zero UI-thread I/O).
+                if let Some(root) = tool_ctx.workspace_root.as_deref()
+                    && let Some(guide) = load_workspace_style_guide(root)
+                {
+                    extra_system.push_str("\n\n<editorial_style_guide>\n");
+                    extra_system.push_str(&guide);
+                    extra_system.push_str("\n</editorial_style_guide>");
+                }
+
                 let mgr = AiManager::new(ai_prefs, secrets);
-                let res = mgr.stream(
-                    messages,
-                    Some(&extra_system),
-                    false,
-                    None,
-                    None,
-                    &worker_abort,
-                    &mut |ev| match ev {
-                        StreamEvent::Delta(s) => {
-                            let _ = tx.send(Chunk::Delta(s));
+                let mut err_msg: Option<String> = None;
+
+                for round in 0..=MAX_AGENT_TOOL_ROUNDS {
+                    if worker_abort.is_aborted() {
+                        err_msg = Some(String::new());
+                        break;
+                    }
+                    let mut round_reply = String::new();
+                    let res = mgr.stream(
+                        messages.clone(),
+                        Some(&extra_system),
+                        false,
+                        None,
+                        None,
+                        &worker_abort,
+                        &mut |ev| match ev {
+                            StreamEvent::Delta(s) => {
+                                round_reply.push_str(&s);
+                                let _ = tx.send(Chunk::Delta(s));
+                            }
+                            StreamEvent::ReasoningDelta(s) => {
+                                let _ = tx.send(Chunk::Reasoning(s));
+                            }
+                            StreamEvent::Done(_) => {}
+                        },
+                    );
+                    if let Err(e) = res {
+                        err_msg = match e {
+                            AiError::Cancelled => Some(String::new()),
+                            other => Some(other.to_string()),
+                        };
+                        break;
+                    }
+
+                    // Fast-path: if no `<mv_tool .../>` calls were emitted, we are done in 1 round!
+                    let tool_calls = if round < MAX_AGENT_TOOL_ROUNDS && has_tools {
+                        parse_tool_calls(&round_reply)
+                    } else {
+                        Vec::new()
+                    };
+                    if tool_calls.is_empty() {
+                        break;
+                    }
+
+                    let mut tool_results_xml = String::new();
+                    for call in &tool_calls {
+                        if worker_abort.is_aborted() {
+                            break;
                         }
-                        StreamEvent::ReasoningDelta(s) => {
-                            let _ = tx.send(Chunk::Reasoning(s));
+                        let exec = execute_tool_call_in_context(&tool_ctx, call);
+                        let _ = tx.send(Chunk::ToolTrace(exec.trace));
+                        if !tool_results_xml.is_empty() {
+                            tool_results_xml.push('\n');
                         }
-                        StreamEvent::Done(_) => {}
-                    },
-                );
-                let err_msg = match res {
-                    Ok(_) => None,
-                    Err(AiError::Cancelled) => Some(String::new()),
-                    Err(e) => Some(e.to_string()),
-                };
+                        tool_results_xml.push_str(&exec.xml_result);
+                    }
+                    if worker_abort.is_aborted() {
+                        err_msg = Some(String::new());
+                        break;
+                    }
+
+                    messages.push(ChatMessage::assistant(round_reply));
+                    messages.push(ChatMessage::user(format!(
+                        "{tool_results_xml}\nNow continue and produce your final answer or edit proposal."
+                    )));
+                    let _ = tx.send(Chunk::ResetContent);
+                }
+
                 let _ = tx.send(Chunk::Done(err_msg));
             })
             .detach();
@@ -364,11 +477,18 @@ impl Workbench {
                 }
                 let mut delta_buf = String::new();
                 let mut reason_buf = String::new();
+                let mut traces_buf: Vec<AgentToolTrace> = Vec::new();
+                let mut reset_content = false;
                 let mut done_err: Option<Option<String>> = None;
                 loop {
                     match rx.try_recv() {
                         Ok(Chunk::Delta(s)) => delta_buf.push_str(&s),
                         Ok(Chunk::Reasoning(s)) => reason_buf.push_str(&s),
+                        Ok(Chunk::ToolTrace(tr)) => traces_buf.push(tr),
+                        Ok(Chunk::ResetContent) => {
+                            delta_buf.clear();
+                            reset_content = true;
+                        }
                         Ok(Chunk::Done(err)) => {
                             done_err = Some(err);
                             finished = true;
@@ -382,8 +502,18 @@ impl Workbench {
                         }
                     }
                 }
-                if !delta_buf.is_empty() || !reason_buf.is_empty() {
+                if reset_content
+                    || !traces_buf.is_empty()
+                    || !delta_buf.is_empty()
+                    || !reason_buf.is_empty()
+                {
                     let _ = this.update(cx, |s, c| {
+                        if reset_content {
+                            s.ai_chat.reset_turn_content(turn_id);
+                        }
+                        for tr in traces_buf {
+                            s.ai_chat.push_tool_trace(turn_id, tr);
+                        }
                         if !reason_buf.is_empty() {
                             s.ai_chat.push_delta(turn_id, &reason_buf, true);
                         }
@@ -1021,8 +1151,81 @@ impl Workbench {
                             );
                         }
 
-                        // 2. Parse dual-channel reply into conversational prose + structured `<mv_doc>` edit card
-                        let parsed = parse_assistant_reply(&turn.content, turn.streaming);
+                        // 1.5 Transparent Read-Only Workspace Tool Traces (when agent researched local files)
+                        if !turn.tool_traces.is_empty() {
+                            let mut trace_col = div().w_full().flex().flex_col().gap(px(4.));
+                            for tr in &turn.tool_traces {
+                                let icon_name = match tr.tool.as_str() {
+                                    "search_workspace" => "search",
+                                    "list_files" => "folder",
+                                    _ => "file-text",
+                                };
+                                let label = if tr.target.is_empty() {
+                                    tr.tool.clone()
+                                } else {
+                                    format!("{} {}", tr.tool.replace('_', " "), tr.target)
+                                };
+                                trace_col = trace_col.child(
+                                    div()
+                                        .w_full()
+                                        .px(px(9.))
+                                        .py(px(4.))
+                                        .rounded(px(7.))
+                                        .bg(rgb(p.rail))
+                                        .border_1()
+                                        .border_color(Hsla {
+                                            a: 0.42,
+                                            ..rgb(p.edge).into()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.))
+                                        .text_size(px(11.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.))
+                                                .min_w_0()
+                                                .flex_1()
+                                                .text_color(rgb(p.muted))
+                                                .child(
+                                                    icon(icon_name).with_size(px(11.)).text_color(
+                                                        rgb(if tr.ok { p.accent } else { p.muted }),
+                                                    ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_ellipsis()
+                                                        .child(label),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(10.5))
+                                                .text_color(Hsla {
+                                                    a: 0.78,
+                                                    ..rgb(p.muted).into()
+                                                })
+                                                .child(tr.summary.clone()),
+                                        ),
+                                );
+                            }
+                            card = card.child(trace_col);
+                        }
+
+                        // 2. Parse dual-channel reply into conversational prose + structured `<mv_patch>`/`<mv_doc>` edit card
+                        let parsed = parse_assistant_reply_with_base(
+                            &turn.content,
+                            turn.base_document.as_deref(),
+                            turn.streaming,
+                        );
                         let before_node = (!parsed.prose_before.is_empty()).then(|| {
                             preview_prose_engine.and_then(|e| {
                                 cached_chat_markdown_preview(
@@ -1098,7 +1301,14 @@ impl Workbench {
                             let del_fg = if p.dark { 0xf87171 } else { 0xb91c1c };
                             let apply_mode =
                                 ChatApplyMode::from_proposal(proposal.op, has_selection);
-                            let prop_md_apply = proposal.markdown.clone();
+                            let prop_md_apply = if proposal.op == DocProposalOp::ReplaceDoc
+                                && !turn.rejected_hunks.is_empty()
+                                && let Some(base) = turn.base_document.as_deref()
+                            {
+                                apply_selected_hunks(base, &proposal.markdown, &turn.rejected_hunks)
+                            } else {
+                                proposal.markdown.clone()
+                            };
                             let prop_md_insert = proposal.markdown.clone();
                             let prop_md_note = proposal.markdown.clone();
                             let prop_md_copy = proposal.markdown.clone();
@@ -2617,7 +2827,11 @@ impl Workbench {
         let Some(turn) = self.ai_chat.turns.iter().find(|tr| tr.id == turn_id) else {
             return div().into_any_element();
         };
-        let parsed = parse_assistant_reply(&turn.content, turn.streaming);
+        let parsed = parse_assistant_reply_with_base(
+            &turn.content,
+            turn.base_document.as_deref(),
+            turn.streaming,
+        );
         let Some(proposal) = parsed.proposal else {
             return div().into_any_element();
         };
@@ -2670,7 +2884,23 @@ impl Workbench {
         };
 
         let apply_mode = ChatApplyMode::from_proposal(proposal.op, has_selection);
-        let prop_md_apply = proposal.markdown.clone();
+        let total_hunks = line_diff.as_ref().map_or(0, |d| d.hunks.len());
+        let accepted_hunks = total_hunks.saturating_sub(turn.rejected_hunks.len());
+        let prop_md_apply = if proposal.op == DocProposalOp::ReplaceDoc
+            && !turn.rejected_hunks.is_empty()
+            && let Some(base) = turn.base_document.as_deref()
+        {
+            apply_selected_hunks(base, &proposal.markdown, &turn.rejected_hunks)
+        } else {
+            proposal.markdown.clone()
+        };
+        let apply_label: String =
+            if total_hunks > 1 && !turn.rejected_hunks.is_empty() && accepted_hunks > 0 {
+                format!("{} ({accepted_hunks}/{total_hunks})", t.ai_proposal_apply)
+            } else {
+                t.ai_proposal_apply.to_owned()
+            };
+        let can_apply_hunks = total_hunks == 0 || accepted_hunks > 0;
         let is_applied = turn.proposal_status == ProposalStatus::Applied;
         let is_pending = turn.proposal_status == ProposalStatus::Pending;
 
@@ -2819,22 +3049,24 @@ impl Workbench {
                                     s.reject_ai_chat_proposal(turn_id, c);
                                 })),
                         )
-                        .child(
-                            UiButton::new("ai-review-apply", t.ai_proposal_apply, p)
-                                .scale(ButtonScale::Sm)
-                                .tone(ButtonTone::Primary)
-                                .icon("check")
-                                .on_click(cx.listener(move |s, _, w, c| {
-                                    s.apply_chat_markdown(
-                                        Some(turn_id),
-                                        &prop_md_apply,
-                                        true,
-                                        apply_mode,
-                                        w,
-                                        c,
-                                    );
-                                })),
-                        )
+                        .when(can_apply_hunks, |d| {
+                            d.child(
+                                UiButton::new("ai-review-apply", apply_label, p)
+                                    .scale(ButtonScale::Sm)
+                                    .tone(ButtonTone::Primary)
+                                    .icon("check")
+                                    .on_click(cx.listener(move |s, _, w, c| {
+                                        s.apply_chat_markdown(
+                                            Some(turn_id),
+                                            &prop_md_apply,
+                                            true,
+                                            apply_mode,
+                                            w,
+                                            c,
+                                        );
+                                    })),
+                            )
+                        })
                     })
                     .when(is_applied, |d| {
                         d.child(
@@ -2902,6 +3134,117 @@ impl Workbench {
             } else {
                 for row in &diff.rows {
                     match row {
+                        DiffRow::HunkHeader {
+                            hunk_id,
+                            added,
+                            removed,
+                        } => {
+                            let hid = *hunk_id;
+                            let is_skipped = turn.rejected_hunks.contains(&hid);
+                            let can_toggle = is_pending && proposal.complete && !is_read_only;
+                            diff_rows = diff_rows.child(
+                                div()
+                                    .w_full()
+                                    .mt(px(6.))
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .bg(Hsla {
+                                        a: if p.dark { 0.65 } else { 0.72 },
+                                        ..rgb(p.rail).into()
+                                    })
+                                    .border_t_1()
+                                    .border_color(Hsla {
+                                        a: 0.36,
+                                        ..rgb(p.edge).into()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .text_size(px(10.5))
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(p.muted))
+                                                    .child(format!("#{}", hid + 1)),
+                                            )
+                                            .when(*added > 0, |d| {
+                                                d.child(
+                                                    div()
+                                                        .text_color(rgb(add_fg))
+                                                        .child(format!("+{added}")),
+                                                )
+                                            })
+                                            .when(*removed > 0, |d| {
+                                                d.child(
+                                                    div()
+                                                        .text_color(rgb(del_fg))
+                                                        .child(format!("-{removed}")),
+                                                )
+                                            }),
+                                    )
+                                    .when(can_toggle, |d| {
+                                        d.child(
+                                            div()
+                                                .id(("ai-diff-hunk-toggle", hid))
+                                                .h(px(20.))
+                                                .px(px(7.))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.))
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .bg(if is_skipped {
+                                                    rgb(p.paper).into()
+                                                } else {
+                                                    p.accent_soft(if p.dark { 0.24 } else { 0.14 })
+                                                })
+                                                .border_1()
+                                                .border_color(if is_skipped {
+                                                    Hsla {
+                                                        a: 0.45,
+                                                        ..rgb(p.edge).into()
+                                                    }
+                                                } else {
+                                                    p.accent_soft(0.35)
+                                                })
+                                                .text_color(rgb(if is_skipped {
+                                                    p.muted
+                                                } else {
+                                                    p.accent
+                                                }))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |s, _, _, c| {
+                                                        s.ai_chat
+                                                            .toggle_proposal_hunk(turn_id, hid);
+                                                        c.notify();
+                                                    }),
+                                                )
+                                                .child(
+                                                    icon(if is_skipped {
+                                                        "close"
+                                                    } else {
+                                                        "check"
+                                                    })
+                                                    .with_size(px(10.)),
+                                                )
+                                                .child(if is_skipped {
+                                                    t.ai_proposal_reject
+                                                } else {
+                                                    t.inline_ai_accept
+                                                }),
+                                        )
+                                    }),
+                            );
+                        }
                         DiffRow::Separator(n) => {
                             diff_rows = diff_rows.child(
                                 div()
@@ -2970,13 +3313,19 @@ impl Workbench {
                                     ),
                             );
                         }
-                        DiffRow::Removed { old_line, text } => {
+                        DiffRow::Removed {
+                            hunk_id,
+                            old_line,
+                            text,
+                        } => {
+                            let skipped = turn.rejected_hunks.contains(hunk_id);
                             diff_rows = diff_rows.child(
                                 div()
                                     .w_full()
                                     .px(px(10.))
                                     .py(px(2.))
                                     .bg(del_bg)
+                                    .when(skipped, |d| d.opacity(0.42))
                                     .flex()
                                     .items_start()
                                     .gap(px(8.))
@@ -3009,13 +3358,19 @@ impl Workbench {
                                     ),
                             );
                         }
-                        DiffRow::Added { new_line, text } => {
+                        DiffRow::Added {
+                            hunk_id,
+                            new_line,
+                            text,
+                        } => {
+                            let skipped = turn.rejected_hunks.contains(hunk_id);
                             diff_rows = diff_rows.child(
                                 div()
                                     .w_full()
                                     .px(px(10.))
                                     .py(px(2.))
                                     .bg(add_bg)
+                                    .when(skipped, |d| d.opacity(0.42))
                                     .flex()
                                     .items_start()
                                     .gap(px(8.))

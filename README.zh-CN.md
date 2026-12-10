@@ -56,8 +56,8 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>AI 伴写与独立 Diff 审阅抽屉</h3>
-      <p>按 <code>Ctrl+J</code> 唤起侧边伴写并自动关联当前文档，点击「对比改动」在最右侧展开双行号 Diff 抽屉一键应用或撤销；选中正文按 <code>Ctrl+Shift+K</code> 原地流式改写。支持主流模型接口与本地 Ollama，API Key 存于系统钥匙串。</p>
+      <h3>真正懂写作的智能 Agent</h3>
+      <p>按 <code>Ctrl+J</code> 唤起侧边写作 Agent，<strong>自动识别意图</strong>、无需手动切模式：需要查证时会自主翻阅你已打开的笔记与工作区文档，改长文时只精准手术目标段落（未改章节字节原样），每一处改动都能在右侧 Diff 抽屉<strong>逐条勾选采纳或跳过</strong>；还可记住项目级 <code>.markverse/style.md</code> 文风规范。支持主流模型与本地 Ollama，API Key 存于系统钥匙串。</p>
     </td>
     <td width="50%" valign="top">
       <h3>16 套主题 × 5 种语言 × 原生交互</h3>
@@ -111,7 +111,7 @@
 
 - **完整富文本块支持**：标题、嵌套列表、待办清单、引用、GitHub Callouts（`[!NOTE]` / `[!TIP]` / `[!IMPORTANT]` / `[!WARNING]` / `[!CAUTION]`）、行内 GFM 表格（`Tab` 格间流转）、`syntect` 语法高亮代码卡片、**LaTeX 2D 数学公式**、**Mermaid 图表**以及 **S3 / Cloudflare R2 / 阿里云 OSS** 图床上传。
 - **零摩擦写作交互**：空行输入 `/` 唤起双栏斜杠菜单与块级预览、选区浮动格式条、粘贴链接自动成链、完整中文输入法（IME）支持、`F8` 段落聚焦与 `F9` 打字机模式。
-- **透明可控的 AI 协作**：模型思考过程自动折叠隔离、修改提案卡片展示 `+N / -M` 行级统计、最右侧双行号 Diff 审阅抽屉支持应用 / 拒绝 / 单步撤销、输入栏底部一键切模型与 `Enter` / `Ctrl+Enter` 发送方式。
+- **聪明、克制、透明的写作 Agent**：自动判断你是「讨论请教」还是「直接改稿」，专注写作、不闲聊、不编造、不擅自塞免责声明；跨文档写作时能自主查阅工作区与已打开笔记并全程展示查阅轨迹；改长文精准定位变动段落、支持**逐处采纳 / 跳过**与单步撤销；放入 `.markverse/style.md` 即可沉淀项目专属文风与术语记忆，选中正文按 `Ctrl+Shift+K` 还能原地流式改写。
 - **本地优先、导出与系统集成**：外部双击 `.md` 默认以只读预览打开防误改；修订校验安全写入、崩溃恢复检查点、带书签目录的 **PDF 与主题化 HTML 导出**、**macOS 访达空格快速预览（Quick Look 扩展）**以及官方源 / CNB 双通道应用内更新。
 
 ## 下载安装
@@ -169,11 +169,9 @@ Linux 编译依赖与打包脚本说明请见 [开发与贡献文档](https://ma
 
 [官方网站](https://markverse.cc) · [使用文档](https://markverse.cc/docs) · [Markdown 教程](https://markverse.cc/docs/markdown-guide) · [竞品对比](https://markverse.cc/docs/comparison) · [更新日志](https://markverse.cc/changelog) · [路线图](https://markverse.cc/docs/roadmap) · [贡献指南](CONTRIBUTING.md)
 
-## 代码签名
+### 友情链接
 
-免费代码签名由 [SignPath.io](https://signpath.io) 提供，证书由 [SignPath Foundation](https://signpath.org) 颁发（Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org)）。
-
-关于发布包构建、校验与签名流程，请参阅 [代码签名策略](SECURITY.md#code-signing-policy) 与 [隐私声明](PRIVACY.md)。
+- [LINUX DO](https://linux.do) — 新的理想型社区
 
 ## 开源协议
 

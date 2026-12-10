@@ -15,11 +15,13 @@ pub mod protocol;
 pub mod provider;
 pub mod registry;
 pub mod sse;
+pub mod tools;
 
 pub use chat::{
-    ChatAttachment, ChatConversation, ChatMode, ChatTurn, DiffRow, DocProposal, DocProposalOp,
-    LineDiff, ParsedAssistantReply, ProposalStatus, ProposalViewMode, compute_line_diff,
-    extract_insertable_markdown, parse_assistant_reply, strip_think_blocks,
+    ChatAttachment, ChatConversation, ChatMode, ChatTurn, DiffHunk, DiffRow, DocProposal,
+    DocProposalOp, LineDiff, ParsedAssistantReply, ProposalStatus, ProposalViewMode,
+    apply_selected_hunks, compute_line_diff, extract_insertable_markdown, parse_assistant_reply,
+    parse_assistant_reply_with_base, strip_think_blocks,
 };
 pub use context::{ContextBudget, ContextItem, ContextKind, assemble_context_block};
 pub use inline::{
@@ -32,6 +34,11 @@ pub use prompt::{
 pub use protocol::{BlockSpec, DefaultTarget, EditOp, ParsedEditPlan};
 pub use provider::{AiProvider, HttpAiProvider};
 pub use registry::{AI_PRESETS, AiProtocol, AiProviderPreset, ai_preset};
+pub use tools::{
+    AgentToolTrace, MAX_AGENT_TOOL_ROUNDS, OpenTabDoc, STYLE_GUIDE_REL_PATH, ToolCall, ToolContext,
+    ToolExecution, execute_tool_call, execute_tool_call_in_context, load_workspace_style_guide,
+    parse_tool_calls, strip_tool_calls,
+};
 
 use crate::{
     preferences::{AiChannelConfig, AiPreferences},

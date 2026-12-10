@@ -56,8 +56,8 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>AI Companion &amp; Code-Review Diff Drawer</h3>
-      <p>Press <code>Ctrl+J</code> to chat with your active document attached, inspect changes in a dedicated dual-line-number Diff Review Drawer, or rewrite inline with Ghost Ink (<code>Ctrl+Shift+K</code>). Supports OpenAI, Anthropic, Gemini, DeepSeek, Qwen, Kimi, OpenRouter, and local Ollama via OS Keyring.</p>
+      <h3>A Smart, Focused Writing Agent</h3>
+      <p>Press <code>Ctrl+J</code> for an intent-aware writing collaborator that needs zero mode-switching: it autonomously looks up your open notes and workspace files when context is needed, surgically edits only the paragraphs you asked to change (leaving the rest byte-identical), lets you <strong>cherry-pick or skip individual changes</strong> in the Diff drawer, and remembers your project's voice via <code>.markverse/style.md</code>. BYOK across OpenAI, Anthropic, Gemini, DeepSeek, Qwen, and local Ollama.</p>
     </td>
     <td width="50%" valign="top">
       <h3>16 Themes × 5 Languages × Native Craft</h3>
@@ -111,7 +111,7 @@
 
 - **Rich Structured Editing** — Headings, nested lists, interactive task checkboxes, blockquotes, GitHub Callouts (`[!NOTE]` / `[!TIP]` / `[!IMPORTANT]` / `[!WARNING]` / `[!CAUTION]`), inline-editable GFM tables (`Tab` navigation), `syntect` syntax-highlighted code cards, **LaTeX 2D math**, **Mermaid diagrams**, and **S3 / Cloudflare R2 / Aliyun OSS** image hosting.
 - **Zero-Friction Authoring** — Two-column `/` slash menu with keyboard search & live preview, floating selection bubble bar, paste-URL-to-link, full CJK IME composition, `F8` paragraph focus, and `F9` typewriter mode.
-- **AI Companion & Inline Rewrite** — Collapsible model reasoning, structured document proposal cards (`+N / -M` stats), side-by-side Diff Review Drawer with one-click Apply / Reject / single-step Undo, bottom model pill switcher, and `Enter` / `Ctrl+Enter` send-key toggle.
+- **Smart, Restrained &amp; Transparent Writing Agent** — Understands whether you want feedback or edits without mode toggles, stays focused on writing (no chitchat, no hallucinated filler), autonomously checks your open tabs and workspace files with visible lookup traces, applies surgical edits to long documents with **per-change accept/skip** and one-step undo, remembers your team's style via `.markverse/style.md`, and supports Ghost Ink inline rewrites (`Ctrl+Shift+K`).
 - **Local-First Safety, Export & Native Integration** — External `.md` double-clicks open read-only by default to prevent accidental edits; revision-guarded saves, bounded crash-recovery checkpoints, **PDF & standalone themed HTML export**, **macOS Finder Spacebar Quick Look extension**, and dual-source in-app updates.
 
 ## Download
@@ -169,11 +169,9 @@ See [Development & Contributing](https://markverse.cc/docs/development) and [Set
 
 [Official Website](https://markverse.cc) · [Docs](https://markverse.cc/docs) · [Markdown Guide](https://markverse.cc/docs/markdown-guide) · [Comparison](https://markverse.cc/docs/comparison) · [Changelog](https://markverse.cc/changelog) · [Roadmap](https://markverse.cc/docs/roadmap) · [Contributing](CONTRIBUTING.md)
 
-## Code Signing
+### Friends & Community Links
 
-Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
-
-See our [Code Signing Policy](SECURITY.md#code-signing-policy) and [Privacy Policy](PRIVACY.md) for details on how release binaries are built, verified, and signed.
+- [LINUX DO](https://linux.do) — A welcoming developer & tech community
 
 ## License
 
