@@ -2774,6 +2774,14 @@ impl Workbench {
                     div().into_any_element()
                 };
 
+                let has_primary_action = matches!(
+                    &self.update.download,
+                    UpdateDownloadState::Ready { .. } | UpdateDownloadState::Downloading { .. }
+                ) || (matches!(
+                    &self.update.download,
+                    UpdateDownloadState::Idle | UpdateDownloadState::Error(_)
+                ) && latest_update.is_some());
+
                 let check_btn: AnyElement = if self.update.checking {
                     Button::new("upd-check-btn")
                         .outline()
@@ -2792,6 +2800,12 @@ impl Workbench {
                                 .child(t.upd_check_now),
                         )
                         .into_any_element()
+                } else if has_primary_action {
+                    button("upd-check-btn", "refresh", t.upd_check_now, fp, cx)
+                        .compact()
+                        .quiet()
+                        .on_click(cx.listener(|s, _, _, c| s.check_for_updates(c)))
+                        .into_any_element()
                 } else {
                     UiButton::new("upd-check-btn", t.upd_check_now, fp)
                         .scale(ButtonScale::Sm)
@@ -2802,7 +2816,12 @@ impl Workbench {
                         .into_any_element()
                 };
 
-                let mut action_row = div().flex().items_center().gap(px(8.)).child(check_btn);
+                let mut action_row = div()
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap(px(6.))
+                    .child(check_btn);
 
                 match &self.update.download {
                     UpdateDownloadState::Ready { .. } => {
@@ -2849,13 +2868,16 @@ impl Workbench {
                         .w_full()
                         .py(px(10.))
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap(px(12.))
+                        .gap(px(10.))
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
+                                .min_w_0()
                                 .gap(px(8.))
                                 .child(
                                     div()

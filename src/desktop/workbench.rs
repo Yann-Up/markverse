@@ -960,12 +960,23 @@ impl Workbench {
                 s.session_loading = false;
             }
             s.start_external_file_watcher(window, cx);
-            // Silent background update check 3 seconds after startup (after preferences load).
+            // Silent background update check 3 seconds after startup, then every 4 hours
+            // while the app stays open (exits cleanly once the window drops).
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(3))
                     .await;
-                let _ = this.update(cx, |s, cx| s.check_for_updates_silent(cx));
+                loop {
+                    if this
+                        .update(cx, |s, cx| s.check_for_updates_silent(cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(4 * 3600))
+                        .await;
+                }
             })
             .detach();
         }
