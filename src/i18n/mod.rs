@@ -1266,6 +1266,102 @@ impl I18n {
         }
     }
 
+    pub fn recent_relative_time(self, viewed_at_unix: i64, now_unix: i64) -> String {
+        let diff = now_unix.saturating_sub(viewed_at_unix).max(0);
+        if diff < 60 {
+            return match self.0 {
+                UiLanguage::ZhCn => "刚刚".into(),
+                UiLanguage::ZhTw => "剛剛".into(),
+                UiLanguage::En => "now".into(),
+                UiLanguage::Ja => "たった今".into(),
+                UiLanguage::Ko => "방금".into(),
+            };
+        }
+        if diff < 3_600 {
+            let mins = diff / 60;
+            return match self.0 {
+                UiLanguage::ZhCn | UiLanguage::ZhTw | UiLanguage::Ja => format!("{mins}分前"),
+                UiLanguage::En => format!("{mins}m"),
+                UiLanguage::Ko => format!("{mins}분 전"),
+            };
+        }
+        if diff < 86_400 {
+            let hours = diff / 3_600;
+            return match self.0 {
+                UiLanguage::ZhCn => format!("{hours}小时前"),
+                UiLanguage::ZhTw => format!("{hours}小時前"),
+                UiLanguage::En => format!("{hours}h"),
+                UiLanguage::Ja => format!("{hours}時間前"),
+                UiLanguage::Ko => format!("{hours}시간 전"),
+            };
+        }
+
+        use chrono::{Datelike, Local};
+        let viewed_local =
+            chrono::DateTime::from_timestamp(viewed_at_unix, 0).map(|dt| dt.with_timezone(&Local));
+        let now_local =
+            chrono::DateTime::from_timestamp(now_unix, 0).map(|dt| dt.with_timezone(&Local));
+
+        if let (Some(viewed), Some(now)) = (viewed_local, now_local) {
+            let day_diff = (now.date_naive() - viewed.date_naive()).num_days();
+            if day_diff <= 1 {
+                return match self.0 {
+                    UiLanguage::ZhCn | UiLanguage::ZhTw => "昨天".into(),
+                    UiLanguage::En => "1d".into(),
+                    UiLanguage::Ja => "昨日".into(),
+                    UiLanguage::Ko => "어제".into(),
+                };
+            }
+            if day_diff < 7 {
+                return match self.0 {
+                    UiLanguage::ZhCn | UiLanguage::ZhTw => format!("{day_diff}天前"),
+                    UiLanguage::En => format!("{day_diff}d"),
+                    UiLanguage::Ja => format!("{day_diff}日前"),
+                    UiLanguage::Ko => format!("{day_diff}일 전"),
+                };
+            }
+            if viewed.year() == now.year() {
+                return viewed.format("%m/%d").to_string();
+            }
+            return viewed.format("%y/%m/%d").to_string();
+        }
+
+        let days = diff / 86_400;
+        match self.0 {
+            UiLanguage::ZhCn | UiLanguage::ZhTw => format!("{days}天前"),
+            UiLanguage::En => format!("{days}d"),
+            UiLanguage::Ja => format!("{days}日前"),
+            UiLanguage::Ko => format!("{days}일 전"),
+        }
+    }
+
+    pub fn recent_viewed_tooltip(self, display_path: &str, viewed_at_unix: Option<i64>) -> String {
+        let Some(ts) = viewed_at_unix.and_then(std::num::NonZeroI64::new) else {
+            return display_path.to_owned();
+        };
+        let formatted = crate::storage::format_timestamp(ts);
+        if formatted.is_empty() {
+            return display_path.to_owned();
+        }
+        match self.0 {
+            UiLanguage::ZhCn => format!("{display_path}\n上次浏览：{formatted}"),
+            UiLanguage::ZhTw => format!("{display_path}\n上次瀏覽：{formatted}"),
+            UiLanguage::En => format!("{display_path}\nLast viewed: {formatted}"),
+            UiLanguage::Ja => format!("{display_path}\n最終閲覧：{formatted}"),
+            UiLanguage::Ko => format!("{display_path}\n최근 열람: {formatted}"),
+        }
+    }
+
+    pub fn notice_recent_missing(self, name: &str) -> String {
+        match self.0 {
+            UiLanguage::ZhCn => format!("「{name}」已不存在，已从最近浏览中移除"),
+            UiLanguage::ZhTw => format!("「{name}」已不存在，已從最近瀏覽中移除"),
+            UiLanguage::En => format!("\"{name}\" no longer exists and was removed from Recents"),
+            UiLanguage::Ja => format!("「{name}」は見つからないため、最近の項目から削除しました"),
+            UiLanguage::Ko => format!("'{name}' 파일이 없어 최근 목록에서 제거했습니다"),
+        }
+    }
+
     pub fn prefs_load_error(self, err: &str) -> String {
         match self.0 {
             UiLanguage::ZhCn => format!("未加载外观设置：{err}"),

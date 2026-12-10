@@ -307,6 +307,8 @@ pub struct Workbench {
     pub(super) session_first_change: Option<std::time::Instant>,
     pub(super) session_last_change: std::time::Instant,
     pub(super) recent: Vec<String>,
+    /// Map from canonicalized `recent_path_key` to Unix epoch seconds when the document was last viewed.
+    pub(super) recent_viewed_at: std::collections::BTreeMap<String, i64>,
     pub(super) last_window_title: String,
     pub(super) last_window_edited: Option<bool>,
     pub(super) last_document_path: Option<Option<PathBuf>>,
@@ -827,6 +829,7 @@ impl Workbench {
             session_first_change: None,
             session_last_change: std::time::Instant::now(),
             recent: vec![],
+            recent_viewed_at: std::collections::BTreeMap::new(),
             last_window_title: String::new(),
             last_window_edited: None,
             last_document_path: None,
@@ -877,6 +880,7 @@ impl Workbench {
         let blur_sub = cx.observe_window_activation(window, |s, w, c| {
             if w.is_window_active() {
                 super::register_workbench_window(w.window_handle(), c.weak_entity());
+                s.prune_missing_recent(c);
             } else if s.prefs.autosave_on_blur && !s.ephemeral {
                 s.autosave_dirty_tabs(w, c);
             }
@@ -991,6 +995,18 @@ impl Workbench {
             .take(3)
             .map(|t| format!("/Writing/很长的项目文件夹/{}", t.name))
             .collect();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if now > 0 {
+            let offsets = [180_i64, 7_200, 90_000];
+            for (path, offset) in self.recent.iter().zip(offsets) {
+                self.recent_viewed_at
+                    .insert(super::recent_path_key(path), now.saturating_sub(offset));
+            }
+        }
     }
     pub(super) fn focus_writer(&self, w: &mut Window, c: &mut App) {
         let focus = if self.panel.is_some() {
@@ -1222,6 +1238,9 @@ impl Workbench {
         self.cancel_input(w, c);
         self.toc_collapsed.clear();
         self.active = index;
+        if let Some(path) = self.tabs.get(index).and_then(|t| t.path.clone()) {
+            self.remember(&path, c);
+        }
         self.session_changed();
         self.tab_scroll.scroll_to_item(index);
         self.focus_writer(w, c);
@@ -1609,7 +1628,22 @@ impl Workbench {
                 }
                 Err(error) => {
                     if error.kind() == std::io::ErrorKind::NotFound {
-                        s.forget_recent(&requested_path, c);
+                        let req_key = super::recent_path_key(&requested_path.to_string_lossy());
+                        let was_recent = s
+                            .recent
+                            .iter()
+                            .any(|p| super::recent_path_key(p) == req_key);
+                        if was_recent {
+                            s.forget_recent(&requested_path, c);
+                            let name = requested_path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| crate::storage::display_path(&requested_path));
+                            s.notice =
+                                Some(crate::i18n::t(s.prefs.language).notice_recent_missing(&name));
+                            c.notify();
+                            return;
+                        }
                     }
                     s.show_panel(
                         Panel::Error(
@@ -1647,6 +1681,7 @@ impl Workbench {
         self.folder_generation += 1;
         let generation = self.folder_generation;
         self.loading = reveal;
+        self.prune_missing_recent(c);
         c.notify();
         let copy = path.clone();
         let prune_empty = self.prefs.prune_empty_dirs;
@@ -3359,6 +3394,7 @@ impl Workbench {
                             tab.writer.update(c, |wr, _| wr.base_dir = base);
                         }
                     }
+                    s.rename_recent(&old_path, &new_path, c);
                     s.panel = None;
                     s.entry_error = None;
                     s.notice = Some(crate::i18n::t(s.prefs.language).renamed_to(&final_name));
@@ -3477,6 +3513,7 @@ accent = "#88c0d0"
                     }) {
                         s.discard_close(idx, false, w, c);
                     }
+                    s.forget_recent(&path, c);
                     s.panel = None;
                     let fname = path.file_name().unwrap_or_default().to_string_lossy();
                     s.notice = Some(crate::i18n::t(s.prefs.language).deleted_file(&fname));

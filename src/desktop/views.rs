@@ -2101,7 +2101,13 @@ impl Workbench {
                 ),
             );
             let mut recent_list = div().w_full().flex().flex_col().gap(px(2.));
-            let rm_tip = crate::i18n::t(self.prefs.language).remove_recent_item;
+            let t = crate::i18n::t(self.prefs.language);
+            let rm_tip = t.remove_recent_item;
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| i64::try_from(d.as_secs()).ok())
+                .unwrap_or(0);
             for (r_idx, raw_path) in recent_unopened.into_iter().enumerate() {
                 let pb = std::path::PathBuf::from(&raw_path);
                 let rm_pb = pb.clone();
@@ -2110,7 +2116,15 @@ impl Workbench {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| raw_path.clone());
                 let label = display_note_name(&raw_name, self.prefs.hide_md_ext);
+                let viewed_at = self.recent_viewed_at(&raw_path);
+                let rel_time = viewed_at
+                    .filter(|_| now_unix > 0)
+                    .map(|ts| t.recent_relative_time(ts, now_unix));
+                let row_tip =
+                    t.recent_viewed_tooltip(&crate::storage::display_path(&pb), viewed_at);
+                let has_time = rel_time.is_some();
                 let grp: SharedString = format!("sidebar-recent-grp-{r_idx}").into();
+                let time_grp = grp.clone();
                 recent_list = recent_list.child(
                     div()
                         .group(grp.clone())
@@ -2124,12 +2138,12 @@ impl Workbench {
                                 .h(px(27.))
                                 .w_full()
                                 .pl(px(27.))
-                                .pr(px(26.))
+                                .pr(if has_time { px(8.) } else { px(26.) })
                                 .rounded(px(6.5))
                                 .justify_start()
                                 .text_color(rgb(p.muted))
                                 .accessibility_label(raw_name.clone())
-                                .tooltip(crate::storage::display_path(&pb))
+                                .tooltip(row_tip)
                                 .child(
                                     div()
                                         .w_full()
@@ -2148,7 +2162,20 @@ impl Workbench {
                                         )
                                         .child(
                                             div().flex_1().min_w_0().text_ellipsis().child(label),
-                                        ),
+                                        )
+                                        .when_some(rel_time, |d, rt| {
+                                            d.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .min_w(px(20.))
+                                                    .text_right()
+                                                    .text_size(px(10.5))
+                                                    .text_color(rgb(p.muted))
+                                                    .opacity(0.75)
+                                                    .group_hover(time_grp, |s| s.opacity(0.))
+                                                    .child(rt),
+                                            )
+                                        }),
                                 )
                                 .on_click(cx.listener(move |s, _, w, c| {
                                     s.open_path(pb.clone(), w, c);
@@ -2848,8 +2875,19 @@ impl Workbench {
                     .child(section_header(
                         crate::i18n::t(self.prefs.language).recent_opened,
                     ));
-            let rm_tip = crate::i18n::t(self.prefs.language).remove_recent_item;
-            for (idx, raw) in self.recent.iter().take(5).enumerate() {
+            let t = crate::i18n::t(self.prefs.language);
+            let rm_tip = t.remove_recent_item;
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| i64::try_from(d.as_secs()).ok())
+                .unwrap_or(0);
+            let visible_recent: Vec<&String> = self.recent.iter().take(5).collect();
+            let any_has_time = now_unix > 0
+                && visible_recent
+                    .iter()
+                    .any(|raw| self.recent_viewed_at(raw).is_some());
+            for (idx, raw) in visible_recent.into_iter().enumerate() {
                 let path = std::path::PathBuf::from(raw);
                 let name = path
                     .file_name()
@@ -2860,13 +2898,22 @@ impl Workbench {
                     .and_then(|d| d.file_name())
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
+                let viewed_at = self.recent_viewed_at(raw);
+                let rel_time = viewed_at
+                    .filter(|_| now_unix > 0)
+                    .map(|ts| t.recent_relative_time(ts, now_unix));
+                let row_tip =
+                    t.recent_viewed_tooltip(&crate::storage::display_path(&path), viewed_at);
                 let open_path = path.clone();
                 let rm_path = path.clone();
                 let grp: SharedString = format!("empty-recent-grp-{idx}").into();
+                let meta_grp = grp.clone();
+                let show_meta = !parent_hint.is_empty() || any_has_time;
                 recent_list = recent_list.child(
                     div()
                         .id(("empty-recent", idx))
                         .group(grp.clone())
+                        .relative()
                         .w_full()
                         .h(px(34.))
                         .px(px(8.))
@@ -2878,6 +2925,9 @@ impl Workbench {
                         .gap(px(12.))
                         .hover(move |s| s.bg(rgb(p.hover)))
                         .active(move |s| s.bg(rgb(p.pressed)))
+                        .tooltip(move |w, c| {
+                            gpui_kit::component::tooltip::Tooltip::new(row_tip.clone()).build(w, c)
+                        })
                         .on_click(cx.listener(move |s, _, w, c| {
                             s.open_path(open_path.clone(), w, c);
                         }))
@@ -2897,46 +2947,59 @@ impl Workbench {
                                 )
                                 .child(div().truncate().child(name)),
                         )
+                        .when(show_meta, |d| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(12.))
+                                    .group_hover(meta_grp, |s| s.opacity(0.))
+                                    .when(!parent_hint.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(rgb(p.muted))
+                                                .child(parent_hint),
+                                        )
+                                    })
+                                    .when(any_has_time, |row| {
+                                        row.child(
+                                            div()
+                                                .w(px(50.))
+                                                .text_right()
+                                                .text_size(px(11.5))
+                                                .text_color(rgb(p.muted))
+                                                .opacity(0.75)
+                                                .child(rel_time.unwrap_or_default()),
+                                        )
+                                    }),
+                            )
+                        })
                         .child(
                             div()
-                                .flex_shrink_0()
+                                .id(("empty-recent-rm", idx))
+                                .absolute()
+                                .right(px(6.))
+                                .size(px(22.))
+                                .rounded(px(5.))
+                                .cursor_pointer()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.))
-                                .when(!parent_hint.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(rgb(p.muted))
-                                            .child(parent_hint),
-                                    )
+                                .justify_center()
+                                .text_color(rgb(p.muted))
+                                .opacity(0.)
+                                .group_hover(grp, |s| s.opacity(1.))
+                                .hover(move |s| s.bg(rgb(p.pressed)).text_color(rgb(p.ink)))
+                                .tooltip(move |w, c| {
+                                    gpui_kit::component::tooltip::Tooltip::new(rm_tip).build(w, c)
                                 })
-                                .child(
-                                    div()
-                                        .id(("empty-recent-rm", idx))
-                                        .size(px(22.))
-                                        .rounded(px(5.))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_color(rgb(p.muted))
-                                        .opacity(0.)
-                                        .group_hover(grp, |s| s.opacity(1.))
-                                        .hover(move |s| s.bg(rgb(p.pressed)).text_color(rgb(p.ink)))
-                                        .tooltip(move |w, c| {
-                                            gpui_kit::component::tooltip::Tooltip::new(rm_tip)
-                                                .build(w, c)
-                                        })
-                                        .on_mouse_down(MouseButton::Left, |_, _, c| {
-                                            c.stop_propagation()
-                                        })
-                                        .on_click(cx.listener(move |s, _, _, c| {
-                                            c.stop_propagation();
-                                            s.forget_recent(&rm_path, c);
-                                        }))
-                                        .child(icon("close").with_size(px(11.5))),
-                                ),
+                                .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+                                .on_click(cx.listener(move |s, _, _, c| {
+                                    c.stop_propagation();
+                                    s.forget_recent(&rm_path, c);
+                                }))
+                                .child(icon("close").with_size(px(11.5))),
                         ),
                 );
             }

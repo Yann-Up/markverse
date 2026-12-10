@@ -7,10 +7,34 @@ use crate::{
     session::{self, Draft, Session},
 };
 use std::{
+    collections::{BTreeMap, HashSet},
     path::Path,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0)
+}
+
+fn recent_key_matches_path(entry_key: &str, target_key: &str) -> bool {
+    if entry_key == target_key {
+        return true;
+    }
+    let sep = if cfg!(target_os = "windows") {
+        '\\'
+    } else {
+        '/'
+    };
+    let trimmed = target_key.trim_end_matches(sep);
+    !trimmed.is_empty()
+        && entry_key.starts_with(trimmed)
+        && entry_key.as_bytes().get(trimmed.len()) == Some(&(sep as u8))
+}
 
 impl Workbench {
     pub(super) fn session_changed(&mut self) {
@@ -27,6 +51,13 @@ impl Workbench {
         self.session_first_change
             .get_or_insert(self.session_last_change);
     }
+    pub(super) fn recent_viewed_at(&self, raw_path: &str) -> Option<i64> {
+        let key = super::recent_path_key(raw_path);
+        self.recent_viewed_at
+            .get(&key)
+            .copied()
+            .filter(|&ts| ts > 0)
+    }
     pub(super) fn remember(&mut self, path: &Path, c: &App) {
         let clean = super::normalize_recent_path(&path.to_string_lossy());
         if clean.is_empty() {
@@ -37,6 +68,16 @@ impl Workbench {
             .retain(|p| super::recent_path_key(p) != target_key);
         self.recent.insert(0, clean.clone());
         self.recent = super::dedup_recent_paths(std::mem::take(&mut self.recent), 20);
+        let now = now_unix_secs();
+        if now > 0 {
+            self.recent_viewed_at.insert(target_key, now);
+        }
+        let live_keys: HashSet<String> = self
+            .recent
+            .iter()
+            .map(|p| super::recent_path_key(p))
+            .collect();
+        self.recent_viewed_at.retain(|k, _| live_keys.contains(k));
         self.session_changed();
         if !self.ephemeral {
             c.add_recent_document(Path::new(&clean));
@@ -47,8 +88,12 @@ impl Workbench {
         let clean = super::normalize_recent_path(&path.to_string_lossy());
         let target_key = super::recent_path_key(&clean);
         let before = self.recent.len();
-        self.recent
-            .retain(|p| super::recent_path_key(p) != target_key);
+        self.recent.retain(|p| {
+            let key = super::recent_path_key(p);
+            !recent_key_matches_path(&key, &target_key)
+        });
+        self.recent_viewed_at
+            .retain(|k, _| !recent_key_matches_path(k, &target_key));
         if self.recent.len() != before {
             self.session_changed();
             if !self.ephemeral {
@@ -56,6 +101,99 @@ impl Workbench {
             }
             c.notify();
         }
+    }
+    pub(super) fn rename_recent(
+        &mut self,
+        old_path: &Path,
+        new_path: &Path,
+        c: &mut Context<Self>,
+    ) {
+        let clean_old = super::normalize_recent_path(&old_path.to_string_lossy());
+        let clean_new = super::normalize_recent_path(&new_path.to_string_lossy());
+        if clean_old.is_empty() || clean_new.is_empty() {
+            return;
+        }
+        let old_key = super::recent_path_key(&clean_old);
+        let sep = if cfg!(target_os = "windows") {
+            '\\'
+        } else {
+            '/'
+        };
+        let old_trimmed = old_key.trim_end_matches(sep);
+        let new_trimmed = clean_new.trim_end_matches(sep);
+        let mut changed = false;
+        let mut updated_recent = Vec::with_capacity(self.recent.len());
+        for entry in std::mem::take(&mut self.recent) {
+            let entry_key = super::recent_path_key(&entry);
+            if entry_key == old_key {
+                if let Some(ts) = self.recent_viewed_at.remove(&entry_key) {
+                    self.recent_viewed_at
+                        .insert(super::recent_path_key(&clean_new), ts);
+                }
+                updated_recent.push(clean_new.clone());
+                changed = true;
+            } else if recent_key_matches_path(&entry_key, &old_key) {
+                let norm_entry = if cfg!(target_os = "windows") {
+                    entry.replace('/', "\\")
+                } else {
+                    entry.clone()
+                };
+                if let Some(suffix) = norm_entry.get(old_trimmed.len()..) {
+                    let next = format!("{new_trimmed}{suffix}");
+                    if let Some(ts) = self.recent_viewed_at.remove(&entry_key) {
+                        self.recent_viewed_at
+                            .insert(super::recent_path_key(&next), ts);
+                    }
+                    updated_recent.push(next);
+                    changed = true;
+                } else {
+                    updated_recent.push(entry);
+                }
+            } else {
+                updated_recent.push(entry);
+            }
+        }
+        self.recent = super::dedup_recent_paths(updated_recent, 20);
+        if changed {
+            self.session_changed();
+            if !self.ephemeral {
+                super::sync_os_jump_list(&self.recent, self.prefs.language, c);
+            }
+            c.notify();
+        }
+    }
+    pub(super) fn prune_missing_recent(&mut self, c: &mut Context<Self>) {
+        if self.ephemeral || self.recent.is_empty() {
+            return;
+        }
+        let snapshot = self.recent.clone();
+        let worker = c.background_executor().spawn(async move {
+            snapshot
+                .into_iter()
+                .filter(|raw| !Path::new(raw).is_file())
+                .map(|raw| super::recent_path_key(&raw))
+                .collect::<HashSet<String>>()
+        });
+        c.spawn(async move |this, c| {
+            let missing = worker.await;
+            if missing.is_empty() {
+                return;
+            }
+            let _ = this.update(c, |s, c| {
+                let before = s.recent.len();
+                s.recent
+                    .retain(|p| !missing.contains(&super::recent_path_key(p)));
+                s.recent_viewed_at.retain(|k, _| !missing.contains(k));
+                if s.recent.len() != before {
+                    s.session_changed();
+                    if !s.ephemeral {
+                        super::sync_os_jump_list(&s.recent, s.prefs.language, c);
+                    }
+                    c.notify();
+                }
+            });
+        })
+        .detach();
     }
     pub(super) fn load_session(&mut self, w: &mut Window, c: &mut Context<Self>) {
         let Some(path) = session::path() else {
@@ -73,7 +211,8 @@ impl Workbench {
                     .and_then(|p| p.parent())
                     .map(|p| p.join("session.json"))
             });
-            session::Journal::load_with_fallback(path, previous).map(|(journal, state)| {
+            session::Journal::load_with_fallback(path, previous).map(|(journal, mut state)| {
+                state.recent.retain(|p| Path::new(p).is_file());
                 let restored = state
                     .documents
                     .iter()
@@ -98,6 +237,19 @@ impl Workbench {
                             s.tabs.clear();
                         }
                         s.recent = super::dedup_recent_paths(state.recent, 20);
+                        let live_keys: HashSet<String> =
+                            s.recent.iter().map(|p| super::recent_path_key(p)).collect();
+                        s.recent_viewed_at = state
+                            .recent_viewed_at
+                            .into_iter()
+                            .filter_map(|(path, ts)| {
+                                if ts <= 0 {
+                                    return None;
+                                }
+                                let key = super::recent_path_key(&path);
+                                live_keys.contains(&key).then_some((key, ts))
+                            })
+                            .collect();
                         if !changed {
                             s.sidebar = state.sidebar;
                             s.outline = state.outline;
@@ -283,6 +435,14 @@ impl Workbench {
                 .map(|t| t.id.to_string())
                 .unwrap_or_default(),
             recent: self.recent.clone(),
+            recent_viewed_at: self
+                .recent
+                .iter()
+                .filter_map(|p| {
+                    let ts = self.recent_viewed_at(p)?;
+                    Some((p.clone(), ts))
+                })
+                .collect::<BTreeMap<_, _>>(),
             folder: self
                 .folder
                 .as_ref()

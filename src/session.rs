@@ -2,7 +2,7 @@
 use crate::storage::{self, FileSnapshot};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -45,6 +45,12 @@ pub struct Session {
     pub active: String,
     #[serde(default, deserialize_with = "null_vec")]
     pub recent: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "null_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub recent_viewed_at: BTreeMap<String, i64>,
     #[serde(default)]
     pub folder: String,
     #[serde(default = "yes")]
@@ -66,6 +72,14 @@ where
 {
     Ok(Option::<Vec<T>>::deserialize(de)?.unwrap_or_default())
 }
+fn null_map<'de, D, K, V>(de: D) -> Result<BTreeMap<K, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    K: Ord + Deserialize<'de>,
+    V: Deserialize<'de>,
+{
+    Ok(Option::<BTreeMap<K, V>>::deserialize(de)?.unwrap_or_default())
+}
 impl Default for Session {
     fn default() -> Self {
         Self {
@@ -73,6 +87,7 @@ impl Default for Session {
             documents: vec![],
             active: String::new(),
             recent: vec![],
+            recent_viewed_at: BTreeMap::new(),
             folder: String::new(),
             sidebar: true,
             outline: false,
@@ -101,11 +116,16 @@ impl Session {
         if self.schema != 2 {
             return Err(io::Error::other("不支持的恢复版本，已保留原文件"));
         }
-        if self.documents.len() > 100 || self.recent.len() > 20 {
+        if self.documents.len() > 100 || self.recent.len() > 20 || self.recent_viewed_at.len() > 20
+        {
             return Err(io::Error::other("恢复最多支持 100 篇文档和 20 个最近路径"));
         }
         if self.folder.contains('\0')
             || self.recent.iter().any(|p| p.is_empty() || p.contains('\0'))
+            || self
+                .recent_viewed_at
+                .iter()
+                .any(|(p, &ts)| p.is_empty() || p.contains('\0') || ts <= 0)
         {
             return Err(io::Error::other("恢复路径无效，已保留原文件"));
         }
@@ -311,4 +331,37 @@ pub fn path() -> Option<PathBuf> {
 /// Legacy MarkGo session path checked read-only when upgrading to MarkVerse.
 pub fn legacy_path() -> Option<PathBuf> {
     crate::preferences::legacy_path().and_then(|p| p.parent().map(|p| p.join("session.json")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_viewed_at_round_trips_and_remains_backward_compatible() {
+        let legacy = r#"{"schema":2,"documents":[],"active":"","recent":["/notes/a.md"],"folder":"","sidebar":true,"outline":false}"#;
+        let parsed = Session::parse(legacy).unwrap();
+        assert_eq!(parsed.recent, vec!["/notes/a.md"]);
+        assert!(parsed.recent_viewed_at.is_empty());
+
+        let mut with_ts = parsed;
+        with_ts
+            .recent_viewed_at
+            .insert("/notes/a.md".into(), 1_765_000_000);
+        let encoded = with_ts.encode().unwrap();
+        let decoded = Session::parse(&encoded).unwrap();
+        assert_eq!(
+            decoded.recent_viewed_at.get("/notes/a.md"),
+            Some(&1_765_000_000)
+        );
+
+        let zh = crate::i18n::t(crate::preferences::UiLanguage::ZhCn);
+        assert_eq!(zh.recent_relative_time(1_000, 1_030), "刚刚");
+        assert_eq!(zh.recent_relative_time(1_000, 1_900), "15分前");
+        assert_eq!(zh.recent_relative_time(1_000, 11_800), "3小时前");
+        let en = crate::i18n::t(crate::preferences::UiLanguage::En);
+        assert_eq!(en.recent_relative_time(1_000, 1_030), "now");
+        assert_eq!(en.recent_relative_time(1_000, 1_900), "15m");
+        assert_eq!(en.recent_relative_time(1_000, 11_800), "3h");
+    }
 }
