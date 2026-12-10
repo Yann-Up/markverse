@@ -719,6 +719,162 @@ pub fn parse_models_list_response(
 }
 
 #[cfg(feature = "desktop")]
+fn is_loopback_target(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower == "0.0.0.0"
+}
+
+#[cfg(feature = "desktop")]
+fn host_matches_no_proxy(target_url: &str, no_proxy_raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(target_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host_lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    for raw_entry in no_proxy_raw.split([',', ';']) {
+        let entry = raw_entry.trim().to_ascii_lowercase();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == "*" {
+            return true;
+        }
+        if entry == "<local>" && !host_lower.contains('.') {
+            return true;
+        }
+        let pattern = entry.split(':').next().unwrap_or(&entry);
+        if let Some(prefix) = pattern.strip_suffix('*') {
+            if host_lower.starts_with(prefix) {
+                return true;
+            }
+            continue;
+        }
+        let suffix = pattern.trim_start_matches("*.").trim_start_matches('.');
+        if !suffix.is_empty()
+            && (host_lower == suffix || host_lower.ends_with(&format!(".{suffix}")))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Convert a `socks*://...` proxy URI into an `http://...` URI targeting the same
+/// authority (covers mixed HTTP+SOCKS5 desktop proxies such as sing-box, Clash, v2rayN).
+#[cfg(feature = "desktop")]
+fn socks_uri_as_http_connect(raw: &str) -> Option<ureq::Proxy> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("socks5h://")
+        .or_else(|| trimmed.strip_prefix("socks5://"))
+        .or_else(|| trimmed.strip_prefix("socks4a://"))
+        .or_else(|| trimmed.strip_prefix("socks4://"))
+        .or_else(|| trimmed.strip_prefix("socks://"))?;
+    let http_candidate = format!("http://{rest}");
+    let proxy = ureq::Proxy::new(&http_candidate).ok()?;
+    matches!(
+        proxy.protocol(),
+        ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https
+    )
+    .then_some(proxy)
+}
+
+/// Resolve an HTTP/HTTPS CONNECT proxy for `target_url` without ever handing `ureq` an
+/// unsupported `ProxyProtocol::Socks*` (when built without `ureq/socks-proxy`, `ureq`
+/// skips DNS resolution and fails with a synthetic `io: Connection refused`).
+///
+/// Returns `(proxy, allow_direct_fallback)`.
+#[cfg(feature = "desktop")]
+fn resolve_ai_proxy(target_url: &str) -> (Option<ureq::Proxy>, bool) {
+    if is_loopback_target(target_url) {
+        return (None, false);
+    }
+    for no_proxy_key in ["NO_PROXY", "no_proxy"] {
+        if let Ok(val) = std::env::var(no_proxy_key)
+            && host_matches_no_proxy(target_url, &val)
+        {
+            return (None, false);
+        }
+    }
+
+    let is_https = target_url
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("https://");
+    let env_order: &[&str] = if is_https {
+        &[
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ]
+    } else {
+        &[
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ]
+    };
+
+    let mut socks_fallback: Option<ureq::Proxy> = None;
+    for key in env_order {
+        let Ok(raw) = std::env::var(key) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(proxy) = ureq::Proxy::new(trimmed) {
+            if matches!(
+                proxy.protocol(),
+                ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https
+            ) {
+                return (Some(proxy), true);
+            }
+            if socks_fallback.is_none() {
+                socks_fallback = socks_uri_as_http_connect(trimmed);
+            }
+        }
+    }
+
+    // Fall back to ureq's platform system proxy (e.g. Windows Registry ProxyServer)
+    // only when it resolves to a supported HTTP/HTTPS CONNECT proxy.
+    if let Some(sys_proxy) = ureq::Proxy::try_from_env()
+        && matches!(
+            sys_proxy.protocol(),
+            ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https
+        )
+    {
+        return (Some(sys_proxy), true);
+    }
+
+    if let Some(mixed_http) = socks_fallback {
+        return (Some(mixed_http), true);
+    }
+
+    (None, false)
+}
+
+#[cfg(feature = "desktop")]
+fn is_proxy_transport_error(err: &ureq::Error) -> bool {
+    matches!(err, ureq::Error::ConnectProxyFailed(_) | ureq::Error::Io(_))
+}
+
+#[cfg(feature = "desktop")]
 fn execute_http_list_models(
     protocol: AiProtocol,
     prepared: PreparedRequest,
@@ -726,29 +882,55 @@ fn execute_http_list_models(
 ) -> Result<Vec<String>, AiError> {
     use std::time::Duration;
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(12)))
-        .timeout_recv_response(Some(Duration::from_secs(20)))
-        .timeout_global(Some(Duration::from_secs(25)))
-        .http_status_as_error(false)
-        .build()
-        .into();
+    let build_agent = |proxy: Option<ureq::Proxy>| -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .proxy(proxy)
+            .timeout_connect(Some(Duration::from_secs(12)))
+            .timeout_recv_response(Some(Duration::from_secs(20)))
+            .timeout_global(Some(Duration::from_secs(25)))
+            .http_status_as_error(false)
+            .build()
+            .into()
+    };
 
-    let mut req = agent.get(&prepared.url);
-    for (k, v) in &prepared.headers {
-        req = req.header(k.as_str(), v.as_str());
-    }
-
-    let resp = req.call().map_err(|e| {
-        if abort.is_aborted() {
-            AiError::Cancelled
-        } else {
-            AiError::Network(format!(
-                "获取模型列表失败：{}",
-                redact_secrets(&e.to_string())
-            ))
+    let send_once = |proxy: Option<ureq::Proxy>| {
+        let agent = build_agent(proxy);
+        let mut req = agent.get(&prepared.url);
+        for (k, v) in &prepared.headers {
+            req = req.header(k.as_str(), v.as_str());
         }
-    })?;
+        req.call()
+    };
+
+    let (proxy, allow_direct_fallback) = resolve_ai_proxy(&prepared.url);
+    let first = send_once(proxy);
+    let resp = match first {
+        Ok(r) => r,
+        Err(err)
+            if allow_direct_fallback && !abort.is_aborted() && is_proxy_transport_error(&err) =>
+        {
+            send_once(None).map_err(|direct_err| {
+                if abort.is_aborted() {
+                    AiError::Cancelled
+                } else {
+                    AiError::Network(format!(
+                        "获取模型列表失败：{}",
+                        redact_secrets(&direct_err.to_string())
+                    ))
+                }
+            })?
+        }
+        Err(e) => {
+            return Err(if abort.is_aborted() {
+                AiError::Cancelled
+            } else {
+                AiError::Network(format!(
+                    "获取模型列表失败：{}",
+                    redact_secrets(&e.to_string())
+                ))
+            });
+        }
+    };
 
     if abort.is_aborted() {
         return Err(AiError::Cancelled);
@@ -771,32 +953,58 @@ fn execute_http_sse(
 ) -> Result<Usage, AiError> {
     use std::{io::BufReader, time::Duration};
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_recv_response(Some(Duration::from_secs(60)))
-        .timeout_recv_body(Some(Duration::from_secs(180)))
-        .http_status_as_error(false)
-        .build()
-        .into();
-
-    let mut req_builder = agent.post(&prepared.url);
-    for (k, v) in &prepared.headers {
-        req_builder = req_builder.header(k.as_str(), v.as_str());
-    }
-
     let payload = serde_json::to_vec(&prepared.body)
         .map_err(|e| AiError::Protocol(format!("序列化请求体失败：{e}")))?;
 
-    let resp = req_builder.send(&payload).map_err(|e| {
-        if abort.is_aborted() {
-            AiError::Cancelled
-        } else {
-            AiError::Network(format!(
-                "无法连接 AI 服务：{}",
-                redact_secrets(&e.to_string())
-            ))
+    let build_agent = |proxy: Option<ureq::Proxy>| -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .proxy(proxy)
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_recv_response(Some(Duration::from_secs(60)))
+            .timeout_recv_body(Some(Duration::from_secs(180)))
+            .http_status_as_error(false)
+            .build()
+            .into()
+    };
+
+    let send_once = |proxy: Option<ureq::Proxy>| {
+        let agent = build_agent(proxy);
+        let mut req_builder = agent.post(&prepared.url);
+        for (k, v) in &prepared.headers {
+            req_builder = req_builder.header(k.as_str(), v.as_str());
         }
-    })?;
+        req_builder.send(&payload)
+    };
+
+    let (proxy, allow_direct_fallback) = resolve_ai_proxy(&prepared.url);
+    let first = send_once(proxy);
+    let resp = match first {
+        Ok(r) => r,
+        Err(err)
+            if allow_direct_fallback && !abort.is_aborted() && is_proxy_transport_error(&err) =>
+        {
+            send_once(None).map_err(|direct_err| {
+                if abort.is_aborted() {
+                    AiError::Cancelled
+                } else {
+                    AiError::Network(format!(
+                        "无法连接 AI 服务：{}",
+                        redact_secrets(&direct_err.to_string())
+                    ))
+                }
+            })?
+        }
+        Err(e) => {
+            return Err(if abort.is_aborted() {
+                AiError::Cancelled
+            } else {
+                AiError::Network(format!(
+                    "无法连接 AI 服务：{}",
+                    redact_secrets(&e.to_string())
+                ))
+            });
+        }
+    };
 
     if abort.is_aborted() {
         return Err(AiError::Cancelled);
@@ -949,5 +1157,36 @@ mod tests {
         assert!(!msg.contains("platform.openai.com"));
         assert!(msg.contains("HTTP 401"));
         assert!(!redact_secrets("Bearer sk-abc123 failed").contains("sk-abc123"));
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn proxy_helpers_bypass_loopback_and_convert_socks_uris_safely() {
+        assert!(is_loopback_target("http://127.0.0.1:3425/v1/models"));
+        assert!(is_loopback_target("http://localhost:11434/v1/models"));
+        assert!(is_loopback_target("http://[::1]:8080/v1/models"));
+        assert!(!is_loopback_target("https://api.kimi.com/coding/v1/models"));
+
+        assert!(host_matches_no_proxy(
+            "https://api.kimi.com/coding/v1/models",
+            "localhost,*.kimi.com"
+        ));
+        assert!(host_matches_no_proxy(
+            "http://127.0.0.1:3425/v1/models",
+            "localhost;127.*;<local>"
+        ));
+        assert!(!host_matches_no_proxy(
+            "https://api.kimi.com/coding/v1/models",
+            "localhost;127.*;<local>"
+        ));
+
+        let converted = socks_uri_as_http_connect("socks5h://127.0.0.1:2080").unwrap();
+        assert_eq!(converted.protocol(), ureq::ProxyProtocol::Http);
+        assert_eq!(converted.host(), "127.0.0.1");
+        assert_eq!(converted.port(), 2080);
+
+        let (local_proxy, allow_fallback) = resolve_ai_proxy("http://127.0.0.1:3425/v1/models");
+        assert!(local_proxy.is_none());
+        assert!(!allow_fallback);
     }
 }

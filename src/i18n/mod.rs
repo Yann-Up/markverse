@@ -774,6 +774,9 @@ define_strings!(
     set_ai_enable,
     set_ai_enable_desc,
     set_ai_disabled_notice,
+    set_ai_sec_connection,
+    set_ai_sec_models,
+    set_ai_sec_writing,
     set_ai_provider,
     set_ai_provider_desc,
     set_ai_primary_model,
@@ -785,6 +788,7 @@ define_strings!(
     set_ai_key_saved,
     set_ai_base_url,
     set_ai_base_url_desc,
+    set_ai_reset_base_url,
     set_ai_temp,
     set_ai_temp_desc,
     set_ai_temp_precise,
@@ -794,6 +798,26 @@ define_strings!(
     set_ai_system_prompt_desc,
     set_ai_testing,
     set_ai_test_btn,
+    set_ai_sec_channels,
+    set_ai_add_channel,
+    set_ai_channel_name,
+    set_ai_channel_name_ph,
+    set_ai_channel_protocol,
+    set_ai_channel_delete,
+    set_ai_channel_enable,
+    set_ai_channel_disabled_badge,
+    set_ai_channel_primary_badge,
+    set_ai_channel_fast_badge,
+    set_ai_channel_models,
+    set_ai_channel_models_empty,
+    set_ai_add_model_ph,
+    set_ai_add_model_btn,
+    set_ai_filter_models_ph,
+    set_ai_select_filtered,
+    set_ai_clear_models,
+    set_ai_quick_add_suggested,
+    set_ai_key_unset,
+    set_ai_no_channel_models,
     set_autosave,
     set_autosave_desc,
     set_line_ending,
@@ -1796,6 +1820,70 @@ impl I18n {
                 format!("プロトコル：{protocol_badge} · API キーはプロバイダごとに独立保存")
             }
             UiLanguage::Ko => format!("프로토콜: {protocol_badge} · 공급자별 키 분리 저장"),
+        }
+    }
+
+    pub fn set_ai_channel_count(self, count: usize) -> String {
+        match self.0 {
+            UiLanguage::ZhCn => format!("{count} 个渠道"),
+            UiLanguage::ZhTw => format!("{count} 個渠道"),
+            UiLanguage::En => {
+                if count == 1 {
+                    "1 channel".into()
+                } else {
+                    format!("{count} channels")
+                }
+            }
+            UiLanguage::Ja => format!("{count} チャネル"),
+            UiLanguage::Ko => format!("채널 {count}개"),
+        }
+    }
+
+    pub fn set_ai_channel_model_count(self, count: usize) -> String {
+        match self.0 {
+            UiLanguage::ZhCn => {
+                if count == 0 {
+                    "未选模型".into()
+                } else {
+                    format!("已选 {count} 个模型")
+                }
+            }
+            UiLanguage::ZhTw => {
+                if count == 0 {
+                    "未選模型".into()
+                } else {
+                    format!("已選 {count} 個模型")
+                }
+            }
+            UiLanguage::En => match count {
+                0 => "No models".into(),
+                1 => "1 model".into(),
+                n => format!("{n} models"),
+            },
+            UiLanguage::Ja => {
+                if count == 0 {
+                    "モデル未選択".into()
+                } else {
+                    format!("{count} モデル選択中")
+                }
+            }
+            UiLanguage::Ko => {
+                if count == 0 {
+                    "선택된 모델 없음".into()
+                } else {
+                    format!("모델 {count}개 선택됨")
+                }
+            }
+        }
+    }
+
+    pub fn set_ai_fetched_checklist_header(self, matched: usize, total: usize) -> String {
+        match self.0 {
+            UiLanguage::ZhCn => format!("从接口获取的模型，勾选启用（{matched}/{total}）"),
+            UiLanguage::ZhTw => format!("從介面取得的模型，勾選啟用（{matched}/{total}）"),
+            UiLanguage::En => format!("Fetched models — check to enable ({matched}/{total})"),
+            UiLanguage::Ja => format!("取得したモデル（チェックして有効化：{matched}/{total}）"),
+            UiLanguage::Ko => format!("가져온 모델 — 체크하여 활성화 ({matched}/{total})"),
         }
     }
 

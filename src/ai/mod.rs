@@ -34,7 +34,7 @@ pub use provider::{AiProvider, HttpAiProvider};
 pub use registry::{AI_PRESETS, AiProtocol, AiProviderPreset, ai_preset};
 
 use crate::{
-    preferences::AiPreferences,
+    preferences::{AiChannelConfig, AiPreferences},
     secrets::{SecretStore, ai_api_key_secret_name},
 };
 use std::{
@@ -169,27 +169,17 @@ impl AiManager {
     }
 
     pub fn effective_base_url(&self) -> String {
-        let custom = self.prefs.base_url.trim();
-        if !custom.is_empty() {
-            custom.to_owned()
-        } else {
-            ai_preset(self.prefs.preset).default_base_url.to_owned()
-        }
+        self.prefs
+            .resolved_primary()
+            .map(|(ch, _)| ch.effective_base_url().to_owned())
+            .unwrap_or_default()
     }
 
     pub fn effective_model(&self, fast: bool) -> String {
-        if fast {
-            let f = self.prefs.fast_model.trim();
-            if !f.is_empty() {
-                return f.to_owned();
-            }
-        }
-        let m = self.prefs.model.trim();
-        if !m.is_empty() {
-            m.to_owned()
-        } else {
-            ai_preset(self.prefs.preset).default_model.to_owned()
-        }
+        self.prefs
+            .effective_target(fast)
+            .map(|(_, m)| m)
+            .unwrap_or_default()
     }
 
     pub fn effective_system_prompt(&self, extra_instruction: Option<&str>) -> String {
@@ -215,22 +205,31 @@ impl AiManager {
         (f32::from(self.prefs.temperature_x100.min(200))) / 100.0
     }
 
-    pub fn build_provider(&self) -> Result<HttpAiProvider, AiError> {
+    pub fn build_provider_for_channel(
+        &self,
+        ch: &AiChannelConfig,
+    ) -> Result<HttpAiProvider, AiError> {
         if !self.prefs.enabled {
             return Err(AiError::Disabled);
         }
-        let preset = ai_preset(self.prefs.preset);
-        let key_name = ai_api_key_secret_name(preset.id.as_str());
+        let key_name = ai_api_key_secret_name(&ch.id);
         let api_key = self.secrets.get(&key_name).map_err(AiError::Config)?;
         Ok(HttpAiProvider {
-            protocol: preset.protocol,
-            base_url: self.effective_base_url(),
+            protocol: ch.protocol,
+            base_url: ch.effective_base_url().to_owned(),
             api_key,
-            requires_api_key: preset.requires_api_key,
+            requires_api_key: ch.requires_api_key(),
         })
     }
 
-    /// Stream a chat request using the configured provider, model, and temperature
+    pub fn build_provider(&self) -> Result<HttpAiProvider, AiError> {
+        let (ch, _) = self.prefs.resolved_primary().ok_or_else(|| {
+            AiError::Config("请先在「设置 → AI 助手」中配置至少一个 AI 渠道".into())
+        })?;
+        self.build_provider_for_channel(ch)
+    }
+
+    /// Stream a chat request using the configured channel, model, and temperature
     /// (optionally capped by `temperature_cap` for deterministic tasks like fixing/translating).
     #[allow(clippy::too_many_arguments)]
     pub fn stream(
@@ -243,14 +242,26 @@ impl AiManager {
         abort: &AbortHandle,
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> Result<Usage, AiError> {
-        let provider = self.build_provider()?;
+        if !self.prefs.enabled {
+            return Err(AiError::Disabled);
+        }
+        let (channel, model) = self.prefs.effective_target(fast_model).ok_or_else(|| {
+            AiError::Config("请先在「设置 → AI 助手」中启用并配置 AI 渠道".into())
+        })?;
+        if !channel.enabled {
+            return Err(AiError::Config(format!(
+                "渠道「{}」当前已停用，请在设置中启用或切换其他渠道模型",
+                channel.display_name()
+            )));
+        }
+        let provider = self.build_provider_for_channel(channel)?;
         let base_temp = self.temperature();
         let effective_temp = match temperature_cap {
             Some(cap) => base_temp.min(cap),
             None => base_temp,
         };
         let req = ChatRequest {
-            model: self.effective_model(fast_model),
+            model,
             messages,
             system_prompt: Some(self.effective_system_prompt(extra_system)),
             temperature: Some(effective_temp),
@@ -269,17 +280,66 @@ impl AiManager {
         res
     }
 
-    /// Run a live connectivity test against the currently configured provider & primary model.
-    pub fn probe(&self, abort: &AbortHandle) -> Result<ProbeResult, AiError> {
-        let provider = self.build_provider()?;
-        let model = self.effective_model(false);
+    /// Run a live connectivity test against a specific channel (with optional model override).
+    pub fn probe_channel(
+        &self,
+        channel_id: &str,
+        model_override: Option<&str>,
+        abort: &AbortHandle,
+    ) -> Result<ProbeResult, AiError> {
+        let ch = self
+            .prefs
+            .channel(channel_id)
+            .ok_or_else(|| AiError::Config("未找到要测试的 AI 渠道".into()))?;
+        let provider = self.build_provider_for_channel(ch)?;
+        let model = model_override
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                if self.prefs.primary_channel_id == ch.id
+                    && !self.prefs.primary_model.trim().is_empty()
+                {
+                    Some(self.prefs.primary_model.trim().to_owned())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| ch.models.first().cloned())
+            .unwrap_or_else(|| ch.preset.default_model().to_owned());
         provider.probe(&model, abort)
     }
 
-    /// Fetch the live list of available models from the currently configured provider.
-    pub fn list_models(&self, abort: &AbortHandle) -> Result<Vec<String>, AiError> {
-        let provider = self.build_provider()?;
+    /// Fetch the live list of available models from a specific channel.
+    pub fn list_models_for_channel(
+        &self,
+        channel_id: &str,
+        abort: &AbortHandle,
+    ) -> Result<Vec<String>, AiError> {
+        let ch = self
+            .prefs
+            .channel(channel_id)
+            .ok_or_else(|| AiError::Config("未找到对应的 AI 渠道".into()))?;
+        let provider = self.build_provider_for_channel(ch)?;
         provider.list_models(abort)
+    }
+
+    /// Run a live connectivity test against the currently configured primary channel & model.
+    pub fn probe(&self, abort: &AbortHandle) -> Result<ProbeResult, AiError> {
+        let (ch, model) = self
+            .prefs
+            .resolved_primary()
+            .ok_or_else(|| AiError::Config("请先配置至少一个 AI 渠道".into()))?;
+        self.probe_channel(&ch.id, Some(&model), abort)
+    }
+
+    /// Fetch the live list of available models from the currently configured primary channel.
+    pub fn list_models(&self, abort: &AbortHandle) -> Result<Vec<String>, AiError> {
+        let (ch, _) = self
+            .prefs
+            .resolved_primary()
+            .ok_or_else(|| AiError::Config("请先配置至少一个 AI 渠道".into()))?;
+        self.list_models_for_channel(&ch.id, abort)
     }
 }
 

@@ -18,10 +18,52 @@ use std::{
 /// Well-known secret key for the S3-compatible image storage secret access key.
 pub const S3_SECRET_ACCESS_KEY: &str = "s3.secret_access_key";
 
-/// Keyring entry name for an AI provider preset's API key (isolated per preset so
-/// switching providers preserves previously saved keys).
-pub fn ai_api_key_secret_name(preset_id: &str) -> String {
-    format!("ai.{preset_id}.api_key")
+/// Keyring entry name for an AI channel's API key (isolated per channel ID so
+/// multiple channels preserve their own independently saved keys).
+pub fn ai_api_key_secret_name(channel_id: &str) -> String {
+    format!("ai.{channel_id}.api_key")
+}
+
+/// Overlay secret store that serves a live unsaved in-memory override for one key
+/// while delegating all other keys (such as other AI channels) to the base store.
+pub struct OverlaySecretStore {
+    base: Arc<dyn SecretStore>,
+    override_key: String,
+    override_value: String,
+}
+
+impl OverlaySecretStore {
+    pub fn with_override(
+        base: Arc<dyn SecretStore>,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        Self {
+            base,
+            override_key: key.into(),
+            override_value: value.into(),
+        }
+    }
+}
+
+impl SecretStore for OverlaySecretStore {
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
+        if key == self.override_key {
+            if self.override_value.trim().is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(self.override_value.clone()));
+        }
+        self.base.get(key)
+    }
+
+    fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        self.base.set(key, value)
+    }
+
+    fn delete(&self, key: &str) -> Result<(), String> {
+        self.base.delete(key)
+    }
 }
 
 /// Well-known service namespace used in the OS credential vault.

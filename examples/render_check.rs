@@ -515,6 +515,137 @@ fn workbench_surfaces(output: &str) {
     println!("Passed compact menu row geometry, selection and theme surfaces");
 }
 
+fn ai_settings_surfaces(output: &str) {
+    let mut cx = context();
+    cx.update(desktop::init);
+    let (handle, view) = cx
+        .update(|c| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(960.), px(640.)),
+                    })),
+                    show: false,
+                    focus: false,
+                    ..Default::default()
+                },
+                c,
+                |w, c| c.new(|c| Workbench::new(true, w, c)),
+            )
+        })
+        .unwrap();
+    cx.update_window(handle, |_, w, c| {
+        w.click("appearance", c);
+        w.render_frame(c);
+        w.click(("settings-tab", 4usize), c);
+        w.render_frame(c);
+        w.click("pref-ai-enabled", c);
+        w.render_frame(c);
+    })
+    .unwrap();
+
+    for (palette, dark, name) in [
+        (0, false, "paper"),
+        (5, false, "sakura"),
+        (4, true, "graphite"),
+    ] {
+        cx.update_window(handle, |_, w, c| {
+            view.update(c, |s, c| {
+                s.set_appearance(
+                    if dark {
+                        AppearanceMode::Dark
+                    } else {
+                        AppearanceMode::Light
+                    },
+                    w,
+                    c,
+                );
+                s.set_palette(palette, w, c);
+            });
+            w.render_frame(c);
+            let add_btn = w.find("ai-add-channel-btn").bounds();
+            let card_hdr = w
+                .within(("ai-channel-card-hdr", 0usize))
+                .find(("ai-channel-enable", 0usize))
+                .bounds();
+            let base_url = w.within("ai-base-url-block").find("input-state").bounds();
+            let api_key = w.within("ai-api-key-block").find("input-state").bounds();
+            let fetch = w.find("ai-fetch-models-btn").bounds();
+            assert!(card_hdr.origin.y >= add_btn.bottom());
+            assert!(base_url.origin.y > card_hdr.bottom());
+            assert!(api_key.origin.y > base_url.bottom());
+            assert!(fetch.origin.y > api_key.bottom());
+            assert!(fetch.right() <= px(944.));
+        })
+        .unwrap();
+        save_screenshot(&mut cx, handle, format!("{output}/settings-ai-{name}.png"));
+    }
+    let selected = cx
+        .update_window(handle, |_, w, c| {
+            let selected = view.update(c, |s, c| {
+                s.complete_ai_models_fixture(&["fixture-first", "fixture-second"], c)
+            });
+            w.render_frame(c);
+            selected
+        })
+        .unwrap();
+    assert_eq!(selected, "fixture-first");
+    save_screenshot(
+        &mut cx,
+        handle,
+        format!("{output}/settings-ai-first-model.png"),
+    );
+    let retained = cx
+        .update_window(handle, |_, _, c| {
+            view.update(c, |s, c| s.complete_ai_models_fixture(&[], c))
+        })
+        .unwrap();
+    assert_eq!(retained, "fixture-first");
+    // Verify adding a second channel expands the new card while collapsing the first.
+    let second_id = cx
+        .update_window(handle, |_, w, c| {
+            let id = view.update(c, |s, c| {
+                s.add_ai_channel_fixture(markverse::preferences::AiProviderPresetId::Custom, w, c)
+            });
+            w.render_frame(c);
+            let first_hdr = w
+                .within(("ai-channel-card-hdr", 0usize))
+                .find(("ai-channel-enable", 0usize))
+                .bounds();
+            let second_hdr = w
+                .within(("ai-channel-card-hdr", 1usize))
+                .find(("ai-channel-enable", 1usize))
+                .bounds();
+            assert!(second_hdr.origin.y > first_hdr.bottom());
+            id
+        })
+        .unwrap();
+    assert_eq!(second_id, "custom");
+    // Verify a large fetched model list overflows vertically and becomes scrollable.
+    let max_scroll_y = cx
+        .update_window(handle, |_, w, c| {
+            let many: Vec<String> = (1..=30).map(|i| format!("model-{i:02}")).collect();
+            let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+            view.update(c, |s, c| {
+                let _ = s.complete_ai_models_fixture(&refs, c);
+            });
+            w.render_frame(c);
+            view.read(c).ai_fetched_models_max_scroll_y()
+        })
+        .unwrap();
+    assert!(
+        max_scroll_y > 400.0,
+        "expected fetched models checklist to be scrollable, got max_offset.y={max_scroll_y}"
+    );
+    save_screenshot(
+        &mut cx,
+        handle,
+        format!("{output}/settings-ai-multi-channel.png"),
+    );
+    println!("Passed AI settings multi-channel accordion, themes and model selection");
+}
+
 fn workbench_motion(output: &str) {
     use gpui_kit::{InputEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point};
     use std::time::Duration;
@@ -870,6 +1001,7 @@ fn main() {
     marker_interactions(&output);
     icon_assets(&output);
     workbench_surfaces(&output);
+    ai_settings_surfaces(&output);
     workbench_motion(&output);
 }
 
