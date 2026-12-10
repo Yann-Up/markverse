@@ -94,6 +94,12 @@ actions!(
         SelectEnd,
         DocumentHome,
         DocumentEnd,
+        SelectDocumentHome,
+        SelectDocumentEnd,
+        PageUp,
+        PageDown,
+        SelectPageUp,
+        SelectPageDown,
         SelectAll,
         Backspace,
         Delete,
@@ -103,6 +109,9 @@ actions!(
         SelectWordRight,
         DeleteWordBackward,
         DeleteWordForward,
+        DeleteToLineStart,
+        DeleteToLineEnd,
+        DeleteBlock,
         Enter,
         Tab,
         Escape,
@@ -114,8 +123,10 @@ actions!(
         Redo,
         Bold,
         Italic,
+        Underline,
         InlineCode,
         Strike,
+        Highlight,
         Outdent,
         ToggleTask,
         Paragraph,
@@ -127,12 +138,15 @@ actions!(
         HeadingSix,
         MoveBlockUp,
         MoveBlockDown,
+        DuplicateBlockUp,
+        DuplicateBlockDown,
         InlineAi,
         GhostContinue
     ]
 );
 
 pub fn bind(cx: &mut App) {
+    // Common cross-platform navigation, editing, and block shortcuts.
     cx.bind_keys([
         KeyBinding::new("left", Left, Some("MarkVerseWriter")),
         KeyBinding::new("right", Right, Some("MarkVerseWriter")),
@@ -146,127 +160,141 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("end", End, Some("MarkVerseWriter")),
         KeyBinding::new("shift-home", SelectHome, Some("MarkVerseWriter")),
         KeyBinding::new("shift-end", SelectEnd, Some("MarkVerseWriter")),
+        KeyBinding::new("pageup", PageUp, Some("MarkVerseWriter")),
+        KeyBinding::new("pagedown", PageDown, Some("MarkVerseWriter")),
+        KeyBinding::new("shift-pageup", SelectPageUp, Some("MarkVerseWriter")),
+        KeyBinding::new("shift-pagedown", SelectPageDown, Some("MarkVerseWriter")),
         KeyBinding::new("backspace", Backspace, Some("MarkVerseWriter")),
         KeyBinding::new("delete", Delete, Some("MarkVerseWriter")),
-        KeyBinding::new("ctrl-left", WordLeft, Some("MarkVerseWriter")),
-        KeyBinding::new("ctrl-right", WordRight, Some("MarkVerseWriter")),
+        KeyBinding::new("enter", Enter, Some("MarkVerseWriter")),
+        KeyBinding::new("tab", Tab, Some("MarkVerseWriter")),
+        KeyBinding::new("shift-tab", Outdent, Some("MarkVerseWriter")),
+        KeyBinding::new("escape", Escape, Some("MarkVerseWriter")),
+        KeyBinding::new("alt-up", MoveBlockUp, Some("MarkVerseWriter")),
+        KeyBinding::new("alt-down", MoveBlockDown, Some("MarkVerseWriter")),
+        KeyBinding::new("shift-alt-up", DuplicateBlockUp, Some("MarkVerseWriter")),
+        KeyBinding::new(
+            "shift-alt-down",
+            DuplicateBlockDown,
+            Some("MarkVerseWriter"),
+        ),
+        KeyBinding::new("alt-space", InlineAi, Some("MarkVerseWriter")),
+        KeyBinding::new("alt-\\", GhostContinue, Some("MarkVerseWriter")),
+    ]);
+
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        // macOS native line & document navigation / selection
+        KeyBinding::new("cmd-left", Home, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-right", End, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-shift-left", SelectHome, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-shift-right", SelectEnd, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-up", DocumentHome, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-down", DocumentEnd, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-shift-up", SelectDocumentHome, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-shift-down", SelectDocumentEnd, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-home", DocumentHome, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-end", DocumentEnd, Some("MarkVerseWriter")),
+        KeyBinding::new(
+            "cmd-shift-home",
+            SelectDocumentHome,
+            Some("MarkVerseWriter"),
+        ),
+        KeyBinding::new("cmd-shift-end", SelectDocumentEnd, Some("MarkVerseWriter")),
+        // macOS Option word navigation & deletion
         KeyBinding::new("alt-left", WordLeft, Some("MarkVerseWriter")),
         KeyBinding::new("alt-right", WordRight, Some("MarkVerseWriter")),
-        KeyBinding::new("ctrl-shift-left", SelectWordLeft, Some("MarkVerseWriter")),
-        KeyBinding::new("ctrl-shift-right", SelectWordRight, Some("MarkVerseWriter")),
         KeyBinding::new("alt-shift-left", SelectWordLeft, Some("MarkVerseWriter")),
         KeyBinding::new("alt-shift-right", SelectWordRight, Some("MarkVerseWriter")),
+        KeyBinding::new("alt-backspace", DeleteWordBackward, Some("MarkVerseWriter")),
+        KeyBinding::new("alt-delete", DeleteWordForward, Some("MarkVerseWriter")),
+        // macOS Command line/block deletion
+        KeyBinding::new("cmd-backspace", DeleteToLineStart, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-delete", DeleteToLineEnd, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-shift-backspace", DeleteBlock, Some("MarkVerseWriter")),
+        // macOS native Emacs text editing keys (conflict-free since primary shortcuts use Cmd)
+        KeyBinding::new("ctrl-a", Home, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-e", End, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-k", DeleteToLineEnd, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-h", Backspace, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-d", Delete, Some("MarkVerseWriter")),
+        // Standard Cmd editing, formatting & headings
+        KeyBinding::new("cmd-a", SelectAll, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-c", Copy, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-x", Cut, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-v", Paste, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-shift-v", PastePlainText, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-z", Undo, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-shift-z", Redo, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-b", Bold, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-i", Italic, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-u", Underline, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-e", InlineCode, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-shift-x", Strike, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-shift-h", Highlight, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-enter", ToggleTask, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-0", Paragraph, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-1", HeadingOne, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-2", HeadingTwo, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-3", HeadingThree, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-4", HeadingFour, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-5", HeadingFive, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-6", HeadingSix, Some("MarkVerseWriter")),
+        KeyBinding::new("cmd-shift-k", InlineAi, Some("MarkVerseWriter")),
+    ]);
+
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        // Windows/Linux document & word navigation / selection
+        KeyBinding::new("ctrl-home", DocumentHome, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-end", DocumentEnd, Some("MarkVerseWriter")),
+        KeyBinding::new(
+            "ctrl-shift-home",
+            SelectDocumentHome,
+            Some("MarkVerseWriter"),
+        ),
+        KeyBinding::new("ctrl-shift-end", SelectDocumentEnd, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-left", WordLeft, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-right", WordRight, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-shift-left", SelectWordLeft, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-shift-right", SelectWordRight, Some("MarkVerseWriter")),
         KeyBinding::new(
             "ctrl-backspace",
             DeleteWordBackward,
             Some("MarkVerseWriter"),
         ),
         KeyBinding::new("ctrl-delete", DeleteWordForward, Some("MarkVerseWriter")),
-        KeyBinding::new("alt-backspace", DeleteWordBackward, Some("MarkVerseWriter")),
-        KeyBinding::new("alt-delete", DeleteWordForward, Some("MarkVerseWriter")),
-        KeyBinding::new("enter", Enter, Some("MarkVerseWriter")),
-        KeyBinding::new("tab", Tab, Some("MarkVerseWriter")),
-        KeyBinding::new("shift-tab", Outdent, Some("MarkVerseWriter")),
-        KeyBinding::new("cmd-enter", ToggleTask, Some("MarkVerseWriter")),
-        KeyBinding::new("ctrl-enter", ToggleTask, Some("MarkVerseWriter")),
-        KeyBinding::new("cmd-shift-x", Strike, Some("MarkVerseWriter")),
-        KeyBinding::new("ctrl-shift-x", Strike, Some("MarkVerseWriter")),
-        KeyBinding::new("escape", Escape, Some("MarkVerseWriter")),
-        KeyBinding::new("cmd-0", Paragraph, Some("MarkVerseWriter")),
-        KeyBinding::new("ctrl-0", Paragraph, Some("MarkVerseWriter")),
-        KeyBinding::new("cmd-1", HeadingOne, Some("MarkVerseWriter")),
-        KeyBinding::new("ctrl-1", HeadingOne, Some("MarkVerseWriter")),
-        KeyBinding::new("cmd-2", HeadingTwo, Some("MarkVerseWriter")),
-        KeyBinding::new("ctrl-2", HeadingTwo, Some("MarkVerseWriter")),
-        KeyBinding::new("cmd-3", HeadingThree, Some("MarkVerseWriter")),
-        KeyBinding::new("ctrl-3", HeadingThree, Some("MarkVerseWriter")),
-        KeyBinding::new("cmd-4", HeadingFour, Some("MarkVerseWriter")),
-        KeyBinding::new("ctrl-4", HeadingFour, Some("MarkVerseWriter")),
-        KeyBinding::new("cmd-5", HeadingFive, Some("MarkVerseWriter")),
-        KeyBinding::new("ctrl-5", HeadingFive, Some("MarkVerseWriter")),
-        KeyBinding::new("cmd-6", HeadingSix, Some("MarkVerseWriter")),
-        KeyBinding::new("ctrl-6", HeadingSix, Some("MarkVerseWriter")),
-        KeyBinding::new("alt-up", MoveBlockUp, Some("MarkVerseWriter")),
-        KeyBinding::new("alt-down", MoveBlockDown, Some("MarkVerseWriter")),
-        KeyBinding::new("ctrl-y", Redo, Some("MarkVerseWriter")),
-        KeyBinding::new("cmd-shift-v", PastePlainText, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-shift-backspace", DeleteBlock, Some("MarkVerseWriter")),
+        KeyBinding::new(
+            "ctrl-shift-delete",
+            DeleteToLineEnd,
+            Some("MarkVerseWriter"),
+        ),
+        // Standard Ctrl editing, formatting & headings
+        KeyBinding::new("ctrl-a", SelectAll, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-c", Copy, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-x", Cut, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-v", Paste, Some("MarkVerseWriter")),
         KeyBinding::new("ctrl-shift-v", PastePlainText, Some("MarkVerseWriter")),
-        KeyBinding::new("cmd-shift-k", InlineAi, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-z", Undo, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-shift-z", Redo, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-y", Redo, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-b", Bold, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-i", Italic, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-u", Underline, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-e", InlineCode, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-shift-x", Strike, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-shift-h", Highlight, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-enter", ToggleTask, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-0", Paragraph, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-1", HeadingOne, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-2", HeadingTwo, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-3", HeadingThree, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-4", HeadingFour, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-5", HeadingFive, Some("MarkVerseWriter")),
+        KeyBinding::new("ctrl-6", HeadingSix, Some("MarkVerseWriter")),
         KeyBinding::new("ctrl-shift-k", InlineAi, Some("MarkVerseWriter")),
-        KeyBinding::new("alt-space", InlineAi, Some("MarkVerseWriter")),
-        KeyBinding::new("alt-\\", GhostContinue, Some("MarkVerseWriter")),
     ]);
-    for modifier in ["cmd", "ctrl"] {
-        cx.bind_keys([
-            KeyBinding::new(
-                if modifier == "cmd" { "cmd-a" } else { "ctrl-a" },
-                SelectAll,
-                Some("MarkVerseWriter"),
-            ),
-            KeyBinding::new(
-                if modifier == "cmd" { "cmd-c" } else { "ctrl-c" },
-                Copy,
-                Some("MarkVerseWriter"),
-            ),
-            KeyBinding::new(
-                if modifier == "cmd" { "cmd-x" } else { "ctrl-x" },
-                Cut,
-                Some("MarkVerseWriter"),
-            ),
-            KeyBinding::new(
-                if modifier == "cmd" { "cmd-v" } else { "ctrl-v" },
-                Paste,
-                Some("MarkVerseWriter"),
-            ),
-            KeyBinding::new(
-                if modifier == "cmd" { "cmd-z" } else { "ctrl-z" },
-                Undo,
-                Some("MarkVerseWriter"),
-            ),
-            KeyBinding::new(
-                if modifier == "cmd" {
-                    "cmd-shift-z"
-                } else {
-                    "ctrl-shift-z"
-                },
-                Redo,
-                Some("MarkVerseWriter"),
-            ),
-            KeyBinding::new(
-                if modifier == "cmd" { "cmd-b" } else { "ctrl-b" },
-                Bold,
-                Some("MarkVerseWriter"),
-            ),
-            KeyBinding::new(
-                if modifier == "cmd" { "cmd-i" } else { "ctrl-i" },
-                Italic,
-                Some("MarkVerseWriter"),
-            ),
-            KeyBinding::new(
-                if modifier == "cmd" { "cmd-e" } else { "ctrl-e" },
-                InlineCode,
-                Some("MarkVerseWriter"),
-            ),
-            KeyBinding::new(
-                if modifier == "cmd" {
-                    "cmd-home"
-                } else {
-                    "ctrl-home"
-                },
-                DocumentHome,
-                Some("MarkVerseWriter"),
-            ),
-            KeyBinding::new(
-                if modifier == "cmd" {
-                    "cmd-end"
-                } else {
-                    "ctrl-end"
-                },
-                DocumentEnd,
-                Some("MarkVerseWriter"),
-            ),
-        ]);
-    }
 }
 
 pub enum Changed {
@@ -1857,6 +1885,7 @@ impl Writer {
                 let cmd = match marker {
                     "**" => "toggleBold",
                     "*" | "_" => "toggleItalic",
+                    "<u>" => "toggleUnderline",
                     "~~" => "toggleStrike",
                     "`" => "toggleCode",
                     "==" => "toggleHighlight",
@@ -1867,7 +1896,19 @@ impl Writer {
                 }
             } else {
                 self.caret_placed = true;
-                self.editor.format_inline(marker);
+                if marker == "<u>" {
+                    let sel = self.editor.document.selection();
+                    let range = sel.range();
+                    let selected = self.editor.document.source()[range].to_owned();
+                    let replacement = if selected.starts_with("<u>") && selected.ends_with("</u>") {
+                        selected[3..selected.len() - 4].to_owned()
+                    } else {
+                        format!("<u>{selected}</u>")
+                    };
+                    let _ = self.editor.insert(&replacement);
+                } else {
+                    self.editor.format_inline(marker);
+                }
                 self.changed(window, cx);
             }
         }
@@ -1901,6 +1942,134 @@ impl Writer {
             self.after_prose_edit(window, cx);
         }
         self.focus(window, cx);
+    }
+    pub fn duplicate_active_block(
+        &mut self,
+        up: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only {
+            return;
+        }
+        if self.is_prose_mode() {
+            if self.prose.duplicate_active_block(up) {
+                self.after_prose_edit(window, cx);
+            }
+            self.focus(window, cx);
+            return;
+        }
+        // Source mode: duplicate the current line above or below in one undoable edit.
+        self.editor.cancel_composition();
+        let text = self.editor.text().to_owned();
+        let head = self.editor.selection().head.min(text.len());
+        let line_start = text[..head].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = text[head..].find('\n').map_or(text.len(), |i| head + i);
+        let line = text[line_start..line_end].to_owned();
+        let (ins_at, payload) = if up {
+            (line_start, format!("{line}\n"))
+        } else {
+            (line_end, format!("\n{line}"))
+        };
+        let _ = self.editor.select(Selection {
+            anchor: ins_at,
+            head: ins_at,
+        });
+        let _ = self.editor.insert(&payload);
+        self.changed(window, cx);
+    }
+    fn delete_to_line_edge(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        if let Some(img_pos) = self.selected_image.take() {
+            if self.is_prose_mode() && self.prose.delete_block_at(img_pos) {
+                self.after_prose_edit(window, cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        }
+        if self.is_prose_mode() {
+            if self.prose.delete_to_line_edge(forward) {
+                self.after_prose_edit(window, cx);
+            }
+            return;
+        }
+        self.caret_placed = true;
+        self.editor.cancel_composition();
+        let sel = self.editor.selection();
+        if !sel.range().is_empty() {
+            let _ = self.editor.insert("");
+            self.changed(window, cx);
+            return;
+        }
+        let text = self.editor.text().to_owned();
+        let head = sel.head.min(text.len());
+        let (from, to) = if !forward {
+            let start = text[..head].rfind('\n').map_or(0, |i| i + 1);
+            (start, head)
+        } else {
+            let end = text[head..].find('\n').map_or(text.len(), |i| head + i);
+            (head, end)
+        };
+        if from < to {
+            let _ = self.editor.select(Selection {
+                anchor: from,
+                head: to,
+            });
+            let _ = self.editor.insert("");
+        } else {
+            self.editor.delete(forward);
+        }
+        self.changed(window, cx);
+    }
+    fn delete_active_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        if let Some(img_pos) = self.selected_image.take() {
+            if self.is_prose_mode() && self.prose.delete_block_at(img_pos) {
+                self.after_prose_edit(window, cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        }
+        if self.is_prose_mode() {
+            if self.prose.delete_active_block() {
+                self.after_prose_edit(window, cx);
+            }
+            return;
+        }
+        self.caret_placed = true;
+        self.editor.cancel_composition();
+        let text = self.editor.text().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let head = self.editor.selection().head.min(text.len());
+        let line_start = text[..head].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = text[head..].find('\n').map_or(text.len(), |i| head + i);
+        let (del_from, del_to) = if line_end < text.len() {
+            (line_start, line_end + 1)
+        } else if line_start > 0 {
+            (line_start - 1, line_end)
+        } else {
+            (0, text.len())
+        };
+        let _ = self.editor.select(Selection {
+            anchor: del_from,
+            head: del_to,
+        });
+        let _ = self.editor.insert("");
+        self.changed(window, cx);
+    }
+    fn move_page(&mut self, down: bool, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        const PAGE_LINES: usize = 12;
+        for _ in 0..PAGE_LINES {
+            self.move_vertical(down, extend, window, cx);
+        }
     }
     pub fn block(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if !self.read_only {
@@ -2835,6 +3004,16 @@ impl Writer {
             self.prose.cancel_preedit();
             let text = self.prose.selected_markdown();
             if text.is_empty() {
+                // VS Code / Typora ergonomics: Copy or Cut with empty selection targets the active block.
+                if let Some(pos) = self.prose.active_top_block_pos()
+                    && let Some(md) = self.prose.block_markdown_at(pos)
+                    && !md.is_empty()
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(md));
+                    if cut && !self.read_only && self.prose.delete_block_at(pos) {
+                        self.after_prose_edit(window, cx);
+                    }
+                }
                 return;
             }
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -2846,6 +3025,33 @@ impl Writer {
         self.editor.cancel_composition();
         let selection = self.editor.document.selection();
         if selection.range().is_empty() {
+            let text = self.editor.document.source().to_owned();
+            if text.is_empty() {
+                return;
+            }
+            let head = selection.head.min(text.len());
+            let line_start = text[..head].rfind('\n').map_or(0, |i| i + 1);
+            let line_end = text[head..].find('\n').map_or(text.len(), |i| head + i);
+            let copied = text[line_start..line_end].to_owned();
+            if copied.is_empty() && line_start == line_end {
+                return;
+            }
+            cx.write_to_clipboard(ClipboardItem::new_string(copied));
+            if cut && !self.read_only {
+                let (del_from, del_to) = if line_end < text.len() {
+                    (line_start, line_end + 1)
+                } else if line_start > 0 {
+                    (line_start - 1, line_end)
+                } else {
+                    (0, text.len())
+                };
+                let _ = self.editor.select(Selection {
+                    anchor: del_from,
+                    head: del_to,
+                });
+                let _ = self.editor.insert("");
+                self.changed(window, cx);
+            }
             return;
         }
         cx.write_to_clipboard(ClipboardItem::new_string(
@@ -3350,6 +3556,16 @@ impl Render for Writer {
                 cx.listener(|s, _: &DocumentHome, w, c| s.line_edge(false, false, true, w, c)),
             )
             .on_action(cx.listener(|s, _: &DocumentEnd, w, c| s.line_edge(true, false, true, w, c)))
+            .on_action(
+                cx.listener(|s, _: &SelectDocumentHome, w, c| s.line_edge(false, true, true, w, c)),
+            )
+            .on_action(
+                cx.listener(|s, _: &SelectDocumentEnd, w, c| s.line_edge(true, true, true, w, c)),
+            )
+            .on_action(cx.listener(|s, _: &PageUp, w, c| s.move_page(false, false, w, c)))
+            .on_action(cx.listener(|s, _: &PageDown, w, c| s.move_page(true, false, w, c)))
+            .on_action(cx.listener(|s, _: &SelectPageUp, w, c| s.move_page(false, true, w, c)))
+            .on_action(cx.listener(|s, _: &SelectPageDown, w, c| s.move_page(true, true, w, c)))
             .on_action(cx.listener(|s, _: &SelectAll, w, c| {
                 s.selected_image = None;
                 if s.uses_prose_canvas() {
@@ -3496,6 +3712,13 @@ impl Render for Writer {
                     s.changed(w, c);
                 }
             }))
+            .on_action(
+                cx.listener(|s, _: &DeleteToLineStart, w, c| s.delete_to_line_edge(false, w, c)),
+            )
+            .on_action(
+                cx.listener(|s, _: &DeleteToLineEnd, w, c| s.delete_to_line_edge(true, w, c)),
+            )
+            .on_action(cx.listener(|s, _: &DeleteBlock, w, c| s.delete_active_block(w, c)))
             .on_action(cx.listener(|s, _: &Enter, w, c| s.enter(w, c)))
             .on_action(cx.listener(|s, _: &Tab, w, c| {
                 if s.ghost_ink.as_ref().is_some_and(|g| !g.text.is_empty()) {
@@ -3593,7 +3816,9 @@ impl Render for Writer {
             .on_action(cx.listener(|s, _: &Redo, w, c| s.history(true, w, c)))
             .on_action(cx.listener(|s, _: &Bold, w, c| s.format("**", w, c)))
             .on_action(cx.listener(|s, _: &Italic, w, c| s.format("*", w, c)))
+            .on_action(cx.listener(|s, _: &Underline, w, c| s.format("<u>", w, c)))
             .on_action(cx.listener(|s, _: &Strike, w, c| s.format("~~", w, c)))
+            .on_action(cx.listener(|s, _: &Highlight, w, c| s.format("==", w, c)))
             .on_action(cx.listener(|s, _: &InlineCode, w, c| s.format("`", w, c)));
         root = root
             .on_action(cx.listener(|s, _: &Paragraph, w, c| s.block(0, w, c)))
@@ -3605,6 +3830,14 @@ impl Render for Writer {
             .on_action(cx.listener(|s, _: &HeadingSix, w, c| s.heading_level(6, w, c)))
             .on_action(cx.listener(|s, _: &MoveBlockUp, w, c| s.move_active_block(true, w, c)))
             .on_action(cx.listener(|s, _: &MoveBlockDown, w, c| s.move_active_block(false, w, c)))
+            .on_action(
+                cx.listener(|s, _: &DuplicateBlockUp, w, c| s.duplicate_active_block(true, w, c)),
+            )
+            .on_action(
+                cx.listener(|s, _: &DuplicateBlockDown, w, c| {
+                    s.duplicate_active_block(false, w, c)
+                }),
+            )
             .on_action(
                 cx.listener(|s, _: &PastePlainText, w, c| s.paste_from_clipboard(true, w, c)),
             )

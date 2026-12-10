@@ -2596,6 +2596,114 @@ impl ProseEngine {
         if changed { self.apply(tr) } else { false }
     }
 
+    /// Return the document position of the top-level block containing the current caret.
+    pub fn active_top_block_pos(&self) -> Option<usize> {
+        let rpos = self
+            .state
+            .doc()
+            .resolve(self.state.selection().head())
+            .ok()?;
+        (rpos.depth >= 1).then(|| rpos.before(1))
+    }
+
+    /// Delete the entire top-level block containing the current caret in one undoable transaction.
+    pub fn delete_active_block(&mut self) -> bool {
+        self.cancel_preedit();
+        self.active_top_block_pos()
+            .is_some_and(|pos| self.delete_block_at(pos))
+    }
+
+    /// Duplicate the top-level block containing the current caret above (`up = true`) or below.
+    pub fn duplicate_active_block(&mut self, up: bool) -> bool {
+        self.cancel_preedit();
+        let Some(node_pos) = self.active_top_block_pos() else {
+            return false;
+        };
+        let Some(node) = self.state.doc().node_at(node_pos) else {
+            return false;
+        };
+        self.close_history();
+        let insert_at = if up {
+            node_pos
+        } else {
+            node_pos + node.node_size()
+        };
+        let mut tr = self.state.tr();
+        let _ = tr.insert(insert_at, Fragment::from(node));
+        if let Ok(r) = tr
+            .doc()
+            .resolve((insert_at + 1).min(tr.doc().content().size()))
+        {
+            tr.set_selection(Selection::near(&r, 1));
+        }
+        self.apply(tr)
+    }
+
+    /// Delete from the caret to the start (`forward = false`) or end (`forward = true`) of the
+    /// current line/textblock in one undoable transaction.
+    ///
+    /// Inside a code block, stops at the nearest `\n` line boundary instead of clearing the whole
+    /// fence. If the caret is already at the line edge, delegates to backward/forward delete.
+    pub fn delete_to_line_edge(&mut self, forward: bool) -> bool {
+        self.cancel_preedit();
+        let sel = self.state.selection();
+        if !sel.empty() {
+            return self.delete_selection();
+        }
+        let head = sel.head();
+        let Ok(rpos) = self.state.doc().resolve(head) else {
+            return false;
+        };
+        let block_start = rpos.start(rpos.depth);
+        let block_end = rpos.end(rpos.depth);
+
+        let (del_from, del_to) = if rpos.parent().ty().name() == "codeBlock" {
+            let text = rpos.parent().text_content();
+            let offset_utf16 = head.saturating_sub(block_start);
+            let mut byte_idx = 0usize;
+            let mut seen_u16 = 0usize;
+            for (b, ch) in text.char_indices() {
+                if seen_u16 >= offset_utf16 {
+                    byte_idx = b;
+                    break;
+                }
+                seen_u16 += ch.len_utf16();
+                byte_idx = b + ch.len_utf8();
+            }
+            if !forward {
+                let line_start_b = text[..byte_idx].rfind('\n').map_or(0, |i| i + 1);
+                let line_start_u16: usize = text[..line_start_b].chars().map(char::len_utf16).sum();
+                (block_start + line_start_u16, head)
+            } else {
+                let line_end_b = text[byte_idx..]
+                    .find('\n')
+                    .map_or(text.len(), |i| byte_idx + i);
+                let line_end_u16: usize = text[..line_end_b].chars().map(char::len_utf16).sum();
+                (head, block_start + line_end_u16)
+            }
+        } else if !forward {
+            (block_start, head)
+        } else {
+            (head, block_end)
+        };
+
+        if del_from >= del_to {
+            return if forward {
+                self.delete_forward()
+            } else {
+                self.delete_backward()
+            };
+        }
+
+        self.close_history();
+        let mut tr = self.state.tr();
+        let _ = tr.delete(del_from, del_to);
+        if let Ok(r) = tr.doc().resolve(del_from.min(tr.doc().content().size())) {
+            tr.set_selection(Selection::near(&r, -1));
+        }
+        self.apply(tr)
+    }
+
     /// Delete the top-level block at `node_pos`.
     pub fn delete_block_at(&mut self, node_pos: usize) -> bool {
         let Some(node) = self.state.doc().node_at(node_pos) else {
@@ -5418,5 +5526,40 @@ mod tests {
         let all_md = eng.selected_markdown();
         assert!(all_md.contains("```mermaid"));
         assert!(all_md.contains("正文段落"));
+    }
+
+    #[test]
+    fn line_edge_delete_active_block_delete_and_duplicate_undo_cleanly() {
+        let mut eng = ProseEngine::from_markdown("Hello world!\n\nSecond paragraph.\n");
+        // Place caret after "Hello " (doc pos 1 + 6 = 7).
+        eng.set_text_selection(7, 7);
+        assert!(eng.delete_to_line_edge(false));
+        assert_eq!(eng.doc().child(0).text_content(), "world!");
+        assert!(eng.undo());
+        assert_eq!(eng.doc().child(0).text_content(), "Hello world!");
+
+        // Delete to line end from pos 6 ("Hello| world!").
+        eng.set_text_selection(6, 6);
+        assert!(eng.delete_to_line_edge(true));
+        assert_eq!(eng.doc().child(0).text_content(), "Hello");
+        assert!(eng.undo());
+        assert_eq!(eng.doc().child(0).text_content(), "Hello world!");
+
+        // Delete entire active block in one undoable transaction.
+        eng.set_text_selection(3, 3);
+        assert!(eng.delete_active_block());
+        assert_eq!(eng.doc().child_count(), 1);
+        assert_eq!(eng.doc().child(0).text_content(), "Second paragraph.");
+        assert!(eng.undo());
+        assert_eq!(eng.doc().child_count(), 2);
+
+        // Duplicate active block below and undo cleanly.
+        eng.set_text_selection(3, 3);
+        assert!(eng.duplicate_active_block(false));
+        assert_eq!(eng.doc().child_count(), 3);
+        assert_eq!(eng.doc().child(0).text_content(), "Hello world!");
+        assert_eq!(eng.doc().child(1).text_content(), "Hello world!");
+        assert!(eng.undo());
+        assert_eq!(eng.doc().child_count(), 2);
     }
 }
