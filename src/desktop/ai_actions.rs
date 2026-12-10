@@ -1,11 +1,13 @@
-//! AI assistant settings actions for [`Workbench`]: per-preset OS Keyring API key sync,
-//! preset switching, temperature & model controls, and cancellable live connectivity probing.
+//! AI assistant multi-channel settings actions for [`Workbench`]: per-channel OS Keyring
+//! API key sync, channel CRUD, protocol & base URL editing, per-channel `/models` fetching
+//! and user-curated model checklists, cross-channel primary/fast model bindings, and
+//! cancellable live connectivity probing.
 
 use super::{workbench::Workbench, writer::Writer};
 use crate::{
-    ai::{AbortHandle, AiError, AiManager, ChatMessage, StreamEvent, ai_preset},
+    ai::{AbortHandle, AiError, AiManager, AiProtocol, ChatMessage, StreamEvent},
     preferences::AiProviderPresetId,
-    secrets::{MemorySecretStore, SecretStore, ai_api_key_secret_name},
+    secrets::{OverlaySecretStore, SecretStore, ai_api_key_secret_name},
 };
 use gpui_kit::*;
 use std::sync::{Arc, mpsc};
@@ -22,13 +24,18 @@ pub(super) struct WriterAiJob {
 }
 
 impl Workbench {
-    /// Load the active AI provider preset's API key from the OS Keyring on a background worker.
-    /// Uses a monotonic generation guard so rapid preset switching never writes a stale key.
-    pub(super) fn load_ai_api_key(&mut self, w: &mut Window, c: &mut Context<Self>) {
+    /// Load the expanded AI channel's API key from the OS Keyring on a background worker.
+    /// Uses a monotonic generation guard so rapid accordion switching never writes a stale key.
+    pub(super) fn load_ai_api_key_for_channel(
+        &mut self,
+        channel_id: &str,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
         self.ai_key_generation = self.ai_key_generation.wrapping_add(1);
         let generation = self.ai_key_generation;
-        let preset_id = self.prefs.ai.preset;
-        let secret_name = ai_api_key_secret_name(preset_id.as_str());
+        let ch_id = channel_id.to_owned();
+        let secret_name = ai_api_key_secret_name(&ch_id);
 
         if self.ephemeral {
             let val = self
@@ -37,7 +44,8 @@ impl Workbench {
                 .ok()
                 .flatten()
                 .unwrap_or_default();
-            self.ai_key_has_saved = !val.trim().is_empty();
+            self.ai_channel_keys_saved
+                .insert(ch_id, !val.trim().is_empty());
             self.ai_api_key.update(c, |input, c| {
                 input.set_value(val, w, c);
             });
@@ -55,7 +63,8 @@ impl Workbench {
                     return;
                 }
                 let val = result.ok().flatten().unwrap_or_default();
-                s.ai_key_has_saved = !val.trim().is_empty();
+                s.ai_channel_keys_saved
+                    .insert(ch_id, !val.trim().is_empty());
                 s.ai_api_key.update(c, |input, c| {
                     input.set_value(val, w, c);
                 });
@@ -65,13 +74,57 @@ impl Workbench {
         .detach();
     }
 
-    /// Persist the current AI API key input for the active provider preset into the OS Keyring.
+    /// Asynchronously check which configured channels have a saved API key in OS Keyring
+    /// so collapsed channel cards can display accurate key badges without blocking the UI thread.
+    pub(super) fn refresh_all_ai_channel_key_status(&mut self, c: &mut Context<Self>) {
+        let ids: Vec<String> = self
+            .prefs
+            .ai
+            .channels
+            .iter()
+            .map(|ch| ch.id.clone())
+            .collect();
+        if self.ephemeral {
+            self.ai_channel_keys_saved.clear();
+            for id in ids {
+                let has = self.secrets.has(&ai_api_key_secret_name(&id));
+                self.ai_channel_keys_saved.insert(id, has);
+            }
+            return;
+        }
+        let secrets = self.secrets.clone();
+        let worker = c.background_executor().spawn(async move {
+            ids.into_iter()
+                .map(|id| {
+                    let has = secrets.has(&ai_api_key_secret_name(&id));
+                    (id, has)
+                })
+                .collect::<Vec<_>>()
+        });
+        c.spawn(async move |this, c| {
+            let statuses = worker.await;
+            let _ = this.update(c, |s, c| {
+                for (id, has) in statuses {
+                    s.ai_channel_keys_saved.insert(id, has);
+                }
+                c.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Persist the current AI API key input for the expanded channel into the OS Keyring.
     /// Never writes credentials into `appearance.conf`.
     pub(super) fn persist_ai_api_key(&mut self, c: &mut Context<Self>) {
-        let preset_id = self.prefs.ai.preset;
-        let secret_name = ai_api_key_secret_name(preset_id.as_str());
+        let Some(ch_id) = self.ai_expanded_channel.clone() else {
+            return;
+        };
+        if self.prefs.ai.channel(&ch_id).is_none() {
+            return;
+        }
+        let secret_name = ai_api_key_secret_name(&ch_id);
         let val = self.ai_api_key.read(c).value().trim().to_owned();
-        self.ai_key_has_saved = !val.is_empty();
+        self.ai_channel_keys_saved.insert(ch_id, !val.is_empty());
 
         if self.ephemeral {
             if val.is_empty() {
@@ -105,33 +158,68 @@ impl Workbench {
         .detach();
     }
 
-    /// Build a live [`SecretStore`] snapshot reflecting any just-typed API key for the active preset.
+    /// Build a live [`SecretStore`] snapshot overlaying any just-typed API key for the expanded
+    /// channel on top of the persistent store so every channel's Keyring entry remains accessible.
     pub(super) fn effective_ai_secret_store(&self, cx: &App) -> Arc<dyn SecretStore> {
-        let typed = self.ai_api_key.read(cx).value().trim().to_owned();
-        if !typed.is_empty() {
-            let key_name = ai_api_key_secret_name(self.prefs.ai.preset.as_str());
-            let mem = MemorySecretStore::new();
-            let _ = mem.set(&key_name, &typed);
-            Arc::new(mem)
-        } else {
-            self.secrets.clone()
+        if let Some(ch_id) = self.ai_expanded_channel.as_deref() {
+            let typed = self.ai_api_key.read(cx).value().trim().to_owned();
+            if !typed.is_empty() {
+                return Arc::new(OverlaySecretStore::with_override(
+                    self.secrets.clone(),
+                    ai_api_key_secret_name(ch_id),
+                    typed,
+                ));
+            }
+        }
+        self.secrets.clone()
+    }
+
+    /// Populate the expanded channel's editor inputs from `self.prefs.ai` and reload its Keyring key.
+    fn load_expanded_channel_inputs(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        let expanded = self.ai_expanded_channel.clone();
+        if let Some(ch_id) = expanded
+            && let Some(ch) = self.prefs.ai.channel(&ch_id).cloned()
+        {
+            let name = ch.display_name().to_owned();
+            let url = ch.effective_base_url().to_owned();
+            let default_url = ch.preset.default_base_url();
+            self.ai_channel_name
+                .update(c, |i, c| i.set_value(name, w, c));
+            self.ai_base_url.update(c, |i, c| {
+                i.set_placeholder(default_url, w, c);
+                i.set_value(url, w, c);
+            });
+            self.ai_api_key.update(c, |i, c| i.set_value("", w, c));
+            self.ai_custom_model_input
+                .update(c, |i, c| i.set_value("", w, c));
+            self.ai_model_filter_input
+                .update(c, |i, c| i.set_value("", w, c));
+            self.ai_fetched_models_scroll
+                .set_offset(point(px(0.), px(0.)));
+            self.load_ai_api_key_for_channel(&ch_id, w, c);
         }
     }
 
-    /// Sync AI Settings `InputState` controls from `self.prefs.ai` and reload the preset's Keyring key.
+    /// Sync AI Settings `InputState` controls from `self.prefs.ai` and reload Keyring statuses.
     pub(super) fn sync_ai_inputs_from_prefs(&mut self, w: &mut Window, c: &mut Context<Self>) {
-        let ai = self.prefs.ai.clone();
-        let preset = ai_preset(ai.preset);
-        let display_url = if ai.base_url.trim().is_empty() {
-            preset.default_base_url.to_owned()
-        } else {
-            ai.base_url.clone()
-        };
-        self.ai_base_url
-            .update(c, |i, c| i.set_value(display_url, w, c));
+        self.prefs.ai.ensure_valid_bindings();
+        let expanded_valid = self
+            .ai_expanded_channel
+            .as_deref()
+            .is_some_and(|id| self.prefs.ai.channel(id).is_some());
+        if !expanded_valid {
+            self.ai_expanded_channel = self
+                .prefs
+                .ai
+                .resolved_primary()
+                .map(|(ch, _)| ch.id.clone())
+                .or_else(|| self.prefs.ai.channels.first().map(|ch| ch.id.clone()));
+        }
+        let sys_prompt = self.prefs.ai.system_prompt.clone();
         self.ai_system_prompt
-            .update(c, |i, c| i.set_value(ai.system_prompt, w, c));
-        self.load_ai_api_key(w, c);
+            .update(c, |i, c| i.set_value(sys_prompt, w, c));
+        self.load_expanded_channel_inputs(w, c);
+        self.refresh_all_ai_channel_key_status(c);
     }
 
     pub(super) fn toggle_ai_enabled(&mut self, c: &mut Context<Self>) {
@@ -144,53 +232,278 @@ impl Workbench {
         self.persist_preferences(c);
     }
 
-    pub(super) fn select_ai_preset(
+    /// Toggle accordion expansion for a channel card (flushing any unsaved key first).
+    pub(super) fn toggle_expand_ai_channel(
         &mut self,
-        preset_id: AiProviderPresetId,
+        channel_id: String,
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
-        if self.prefs.ai.preset == preset_id {
+        self.persist_ai_api_key(c);
+        if self.ai_expanded_channel.as_deref() == Some(channel_id.as_str()) {
+            self.ai_expanded_channel = None;
+            c.notify();
             return;
         }
-        // Flush any unsaved key input for the outgoing preset before switching.
+        if self.prefs.ai.channel(&channel_id).is_some() {
+            self.ai_expanded_channel = Some(channel_id);
+            self.load_expanded_channel_inputs(w, c);
+            c.notify();
+        }
+    }
+
+    /// Create a new channel from a curated preset and expand it immediately for editing.
+    pub(super) fn add_ai_channel(
+        &mut self,
+        preset: AiProviderPresetId,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
         self.persist_ai_api_key(c);
-        self.cancel_ai_probe(c);
-        self.ai_probe_status = None;
-        self.ai_models_generation = self.ai_models_generation.wrapping_add(1);
-        self.ai_models_busy = false;
-        self.ai_models_fetched.clear();
-        self.ai_models_status = None;
-
-        let preset = ai_preset(preset_id);
-        self.prefs.ai.preset = preset_id;
-        // Reset base URL and primary model to the newly selected provider's curated defaults.
-        self.prefs.ai.base_url.clear();
-        self.prefs.ai.model.clear();
-        self.prefs.ai.fast_model.clear();
-
-        self.ai_base_url
-            .update(c, |i, c| i.set_value(preset.default_base_url, w, c));
-        self.ai_api_key.update(c, |i, c| i.set_value("", w, c));
-        self.ai_key_has_saved = false;
         self.font_picker = None;
+        let label = crate::i18n::t(self.prefs.language).ai_preset_label(preset);
+        if let Some(new_id) = self.prefs.ai.add_channel_from_preset(preset, label) {
+            self.ai_expanded_channel = Some(new_id);
+            self.load_expanded_channel_inputs(w, c);
+            c.notify();
+            self.persist_preferences(c);
+        }
+    }
 
-        self.load_ai_api_key(w, c);
+    /// Delete a configured channel (preserving at least one channel) and purge its Keyring key.
+    pub(super) fn delete_ai_channel(
+        &mut self,
+        channel_id: String,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        if self.prefs.ai.channels.len() <= 1 {
+            return;
+        }
+        if self.ai_expanded_channel.as_deref() != Some(channel_id.as_str()) {
+            self.persist_ai_api_key(c);
+        }
+        let before = self.prefs.ai.channels.len();
+        self.prefs.ai.channels.retain(|ch| ch.id != channel_id);
+        if self.prefs.ai.channels.len() == before {
+            return;
+        }
+        if self.ai_probe_channel_id.as_deref() == Some(channel_id.as_str()) {
+            self.cancel_ai_probe(c);
+        }
+        if self
+            .ai_probe_status
+            .as_ref()
+            .is_some_and(|(id, _, _)| id == &channel_id)
+        {
+            self.ai_probe_status = None;
+        }
+        if self
+            .ai_models_status
+            .as_ref()
+            .is_some_and(|(id, _, _)| id == &channel_id)
+        {
+            self.ai_models_status = None;
+        }
+        self.ai_channel_keys_saved.remove(&channel_id);
+        self.ai_fetched_by_channel.remove(&channel_id);
+
+        // Cleanly delete its secret from the OS Keyring.
+        let secret_name = ai_api_key_secret_name(&channel_id);
+        if self.ephemeral {
+            let _ = self.secrets.delete(&secret_name);
+        } else {
+            let secrets = self.secrets.clone();
+            c.background_executor()
+                .spawn(async move {
+                    let _ = secrets.delete(&secret_name);
+                })
+                .detach();
+        }
+
+        self.prefs.ai.ensure_valid_bindings();
+        if self.ai_expanded_channel.as_deref() == Some(channel_id.as_str()) {
+            self.ai_expanded_channel = self
+                .prefs
+                .ai
+                .resolved_primary()
+                .map(|(ch, _)| ch.id.clone());
+            self.load_expanded_channel_inputs(w, c);
+        }
         c.notify();
         self.persist_preferences(c);
     }
 
-    pub(super) fn apply_ai_model_name(&mut self, model: String, fast: bool, c: &mut Context<Self>) {
+    pub(super) fn toggle_ai_channel_enabled(&mut self, channel_id: String, c: &mut Context<Self>) {
+        if let Some(ch) = self.prefs.ai.channel_mut(&channel_id) {
+            ch.enabled = !ch.enabled;
+            self.prefs.ai.ensure_valid_bindings();
+            c.notify();
+            self.persist_preferences(c);
+        }
+    }
+
+    pub(super) fn set_ai_channel_protocol(
+        &mut self,
+        channel_id: String,
+        protocol: AiProtocol,
+        c: &mut Context<Self>,
+    ) {
+        if let Some(ch) = self.prefs.ai.channel_mut(&channel_id)
+            && ch.protocol != protocol
+        {
+            ch.protocol = protocol;
+            if self
+                .ai_probe_status
+                .as_ref()
+                .is_some_and(|(id, _, _)| id == &channel_id)
+            {
+                self.ai_probe_status = None;
+            }
+            c.notify();
+            self.persist_preferences(c);
+        }
+    }
+
+    pub(super) fn reset_ai_channel_base_url(
+        &mut self,
+        channel_id: String,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        let Some(ch) = self.prefs.ai.channel_mut(&channel_id) else {
+            return;
+        };
+        let def = ch.preset.default_base_url();
+        ch.base_url.clear();
+        if self.ai_expanded_channel.as_deref() == Some(channel_id.as_str()) {
+            self.ai_base_url.update(c, |i, c| i.set_value(def, w, c));
+        }
+        if self
+            .ai_probe_status
+            .as_ref()
+            .is_some_and(|(id, _, _)| id == &channel_id)
+        {
+            self.ai_probe_status = None;
+        }
+        c.notify();
+        self.persist_preferences(c);
+    }
+
+    /// Toggle whether `model` is included in `channel_id`'s curated model list.
+    pub(super) fn toggle_ai_channel_model(
+        &mut self,
+        channel_id: String,
+        model: String,
+        c: &mut Context<Self>,
+    ) {
+        let trimmed = model.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(ch) = self.prefs.ai.channel_mut(&channel_id) else {
+            return;
+        };
+        let was_empty = ch.models.is_empty();
+        let added = ch.toggle_model(&trimmed);
+        if added && was_empty && self.prefs.ai.primary_channel_id == channel_id {
+            self.prefs.ai.primary_model = trimmed;
+        }
+        c.notify();
+        self.persist_preferences(c);
+    }
+
+    /// Add a custom model ID typed in `ai_custom_model_input` to `channel_id`.
+    pub(super) fn add_custom_ai_model_from_input(
+        &mut self,
+        channel_id: String,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        let raw = self.ai_custom_model_input.read(c).value().trim().to_owned();
+        if raw.is_empty() {
+            return;
+        }
+        if let Some(ch) = self.prefs.ai.channel_mut(&channel_id) {
+            let was_empty = ch.models.is_empty();
+            ch.add_model(&raw);
+            if was_empty && self.prefs.ai.primary_channel_id == channel_id {
+                self.prefs.ai.primary_model = raw;
+            }
+        }
+        self.ai_custom_model_input
+            .update(c, |i, c| i.set_value("", w, c));
+        c.notify();
+        self.persist_preferences(c);
+    }
+
+    /// Select all currently filtered fetched models for `channel_id`.
+    pub(super) fn select_filtered_ai_models(&mut self, channel_id: String, c: &mut Context<Self>) {
+        let query = self
+            .ai_model_filter_input
+            .read(c)
+            .value()
+            .trim()
+            .to_lowercase();
+        let Some(fetched) = self.ai_fetched_by_channel.get(&channel_id).cloned() else {
+            return;
+        };
+        let mut first_added: Option<String> = None;
+        if let Some(ch) = self.prefs.ai.channel_mut(&channel_id) {
+            let was_empty = ch.models.is_empty();
+            for m in fetched {
+                if query.is_empty() || m.to_lowercase().contains(&query) {
+                    ch.add_model(&m);
+                }
+            }
+            if was_empty {
+                first_added = ch.models.first().cloned();
+            }
+        } else {
+            return;
+        }
+        if let Some(first) = first_added
+            && self.prefs.ai.primary_channel_id == channel_id
+        {
+            self.prefs.ai.primary_model = first;
+        }
+        c.notify();
+        self.persist_preferences(c);
+    }
+
+    /// Clear all curated models for `channel_id`.
+    pub(super) fn clear_ai_channel_models(&mut self, channel_id: String, c: &mut Context<Self>) {
+        if let Some(ch) = self.prefs.ai.channel_mut(&channel_id) {
+            ch.models.clear();
+            c.notify();
+            self.persist_preferences(c);
+        }
+    }
+
+    /// Bind primary or fast model to an explicit `(channel_id, model)` pair (or clear fast when empty).
+    pub(super) fn bind_ai_model(
+        &mut self,
+        channel_id: String,
+        model: String,
+        fast: bool,
+        c: &mut Context<Self>,
+    ) {
         let trimmed = model.trim().to_owned();
         if fast {
-            self.prefs.ai.fast_model = trimmed;
-        } else {
-            let preset = ai_preset(self.prefs.ai.preset);
-            self.prefs.ai.model = if trimmed == preset.default_model {
-                String::new()
+            if trimmed.is_empty() {
+                self.prefs.ai.fast_channel_id.clear();
+                self.prefs.ai.fast_model.clear();
             } else {
-                trimmed
-            };
+                self.prefs.ai.fast_channel_id = channel_id;
+                self.prefs.ai.fast_model = trimmed;
+            }
+        } else if !trimmed.is_empty() {
+            if let Some(ch) = self.prefs.ai.channel_mut(&channel_id) {
+                // Ensure the chosen model is recorded under its channel.
+                ch.add_model(&trimmed);
+            }
+            self.prefs.ai.primary_channel_id = channel_id;
+            self.prefs.ai.primary_model = trimmed;
             self.ai_probe_status = None;
         }
         self.font_picker = None;
@@ -198,24 +511,147 @@ impl Workbench {
         self.persist_preferences(c);
     }
 
-    /// Actively fetch the provider's live `/models` list on a background worker.
-    pub(super) fn fetch_ai_models(&mut self, c: &mut Context<Self>) {
+    fn apply_fetched_ai_models_for_channel(
+        &mut self,
+        channel_id: String,
+        models: Vec<String>,
+        c: &mut Context<Self>,
+    ) {
+        let count = models.len();
+        if let Some(first) = models.first().cloned()
+            && let Some(ch) = self.prefs.ai.channel_mut(&channel_id)
+        {
+            // For channels without curated models (or untouched preset defaults),
+            // make the first live model immediately ready without clobbering user picks.
+            let is_untouched_default = ch.models.is_empty()
+                || (ch.models.len() == 1
+                    && ch.models[0] == ch.preset.default_model()
+                    && !models.iter().any(|m| m == &ch.models[0]));
+            if is_untouched_default {
+                ch.models.clear();
+                ch.add_model(&first);
+                if self.prefs.ai.primary_channel_id == channel_id {
+                    self.prefs.ai.primary_model = first;
+                }
+                self.persist_preferences(c);
+            }
+        }
+        self.ai_fetched_by_channel
+            .insert(channel_id.clone(), models);
+        self.ai_models_status = Some((
+            channel_id,
+            true,
+            crate::i18n::t(self.prefs.language).ai_models_fetched(count),
+        ));
+        c.notify();
+    }
+
+    #[cfg(feature = "render-check")]
+    pub fn complete_ai_models_fixture(&mut self, models: &[&str], c: &mut Context<Self>) -> String {
+        let ch_id = self
+            .ai_expanded_channel
+            .clone()
+            .unwrap_or_else(|| self.prefs.ai.primary_channel_id.clone());
+        self.apply_fetched_ai_models_for_channel(
+            ch_id,
+            models.iter().map(|m| (*m).to_owned()).collect(),
+            c,
+        );
+        self.prefs
+            .ai
+            .resolved_primary()
+            .map(|(_, m)| m)
+            .unwrap_or_default()
+    }
+
+    #[cfg(feature = "render-check")]
+    pub fn add_ai_channel_fixture(
+        &mut self,
+        preset: AiProviderPresetId,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) -> String {
+        self.add_ai_channel(preset, w, c);
+        self.ai_expanded_channel.clone().unwrap_or_default()
+    }
+
+    #[cfg(feature = "render-check")]
+    pub fn ai_fetched_models_max_scroll_y(&self) -> f32 {
+        f32::from(self.ai_fetched_models_scroll.max_offset().y)
+    }
+
+    #[cfg(feature = "render-check")]
+    pub fn active_ai_primary_target(&self) -> (String, String) {
+        self.prefs
+            .ai
+            .resolved_primary()
+            .map(|(ch, m)| (ch.id.clone(), m))
+            .unwrap_or_default()
+    }
+
+    #[cfg(feature = "render-check")]
+    pub fn seed_ai_drawer_models_fixture(
+        &mut self,
+        ch0_models: &[&str],
+        ch1_models: &[&str],
+        c: &mut Context<Self>,
+    ) {
+        if let Some(ch0) = self.prefs.ai.channels.get_mut(0) {
+            ch0.models = ch0_models.iter().map(|s| (*s).to_owned()).collect();
+        }
+        if let Some(ch1) = self.prefs.ai.channels.get_mut(1) {
+            ch1.models = ch1_models.iter().map(|s| (*s).to_owned()).collect();
+        }
+        if let Some(ch0) = self.prefs.ai.channels.first() {
+            self.prefs.ai.primary_channel_id = ch0.id.clone();
+            if let Some(first) = ch0.models.first() {
+                self.prefs.ai.primary_model = first.clone();
+            }
+        }
+        c.notify();
+    }
+
+    /// Flush any just-typed Base URL for the expanded channel into `self.prefs.ai` before network calls.
+    fn flush_expanded_channel_base_url(&mut self, c: &mut Context<Self>) {
+        let Some(ch_id) = self.ai_expanded_channel.clone() else {
+            return;
+        };
+        let val = self.ai_base_url.read(c).value().trim().to_owned();
+        if let Some(ch) = self.prefs.ai.channel_mut(&ch_id) {
+            let def = ch.preset.default_base_url();
+            let normalized = if val == def { String::new() } else { val };
+            if ch.base_url != normalized {
+                ch.base_url = normalized;
+                self.persist_preferences(c);
+            }
+        }
+    }
+
+    /// Actively fetch a specific channel's live `/models` list on a background worker.
+    pub(super) fn fetch_ai_models_for_channel(
+        &mut self,
+        channel_id: String,
+        c: &mut Context<Self>,
+    ) {
         if self.ai_models_busy {
             return;
         }
+        self.flush_expanded_channel_base_url(c);
         self.persist_ai_api_key(c);
         self.ai_models_generation = self.ai_models_generation.wrapping_add(1);
         let generation = self.ai_models_generation;
         self.ai_models_busy = true;
+        self.ai_models_channel_id = Some(channel_id.clone());
         self.ai_models_status = None;
         c.notify();
 
         let ai_prefs = self.prefs.ai.clone();
         let secrets = self.effective_ai_secret_store(c);
         let abort = AbortHandle::new();
+        let worker_ch_id = channel_id.clone();
         let worker = c.background_executor().spawn(async move {
             let mgr = AiManager::new(ai_prefs, secrets);
-            mgr.list_models(&abort)
+            mgr.list_models_for_channel(&worker_ch_id, &abort)
         });
 
         c.spawn(async move |this, c| {
@@ -225,32 +661,17 @@ impl Workbench {
                     return;
                 }
                 s.ai_models_busy = false;
+                s.ai_models_channel_id = None;
                 match result {
-                    Ok(models) => {
-                        let count = models.len();
-                        s.ai_models_fetched = models;
-                        s.ai_models_status = Some((
-                            true,
-                            crate::i18n::t(s.prefs.language).ai_models_fetched(count),
-                        ));
-                    }
+                    Ok(models) => s.apply_fetched_ai_models_for_channel(channel_id, models, c),
                     Err(err) => {
-                        s.ai_models_status = Some((false, err.to_string()));
+                        s.ai_models_status = Some((channel_id, false, err.to_string()));
                     }
                 }
                 c.notify();
             });
         })
         .detach();
-    }
-
-    pub(super) fn reset_ai_base_url(&mut self, w: &mut Window, c: &mut Context<Self>) {
-        let def = ai_preset(self.prefs.ai.preset).default_base_url;
-        self.prefs.ai.base_url.clear();
-        self.ai_base_url.update(c, |i, c| i.set_value(def, w, c));
-        self.ai_probe_status = None;
-        c.notify();
-        self.persist_preferences(c);
     }
 
     pub(super) fn set_ai_temperature(&mut self, temp_x100: u16, c: &mut Context<Self>) {
@@ -263,53 +684,62 @@ impl Workbench {
         if let Some(handle) = self.ai_probe_abort.take() {
             handle.abort();
         }
+        let ch_id = self.ai_probe_channel_id.take();
         if self.ai_probe_busy {
             self.ai_probe_busy = false;
-            self.ai_probe_status = Some((
-                false,
-                crate::i18n::t(self.prefs.language)
-                    .notice_probe_cancelled
-                    .into(),
-            ));
+            if let Some(id) = ch_id {
+                self.ai_probe_status = Some((
+                    id,
+                    false,
+                    crate::i18n::t(self.prefs.language)
+                        .notice_probe_cancelled
+                        .into(),
+                ));
+            }
             c.notify();
         }
     }
 
-    /// Run a live streaming connectivity test against the active AI provider on a background worker.
-    pub(super) fn probe_ai_connection(&mut self, c: &mut Context<Self>) {
+    /// Run a live streaming connectivity test against a specific AI channel on a background worker.
+    pub(super) fn probe_ai_channel(&mut self, channel_id: String, c: &mut Context<Self>) {
         if self.ai_probe_busy {
             self.cancel_ai_probe(c);
             return;
         }
+        self.flush_expanded_channel_base_url(c);
         self.persist_ai_api_key(c);
 
         let abort = AbortHandle::new();
         self.ai_probe_busy = true;
+        self.ai_probe_channel_id = Some(channel_id.clone());
         self.ai_probe_abort = Some(abort.clone());
         self.ai_probe_status = None;
         c.notify();
 
         let ai_prefs = self.prefs.ai.clone();
         let secrets = self.effective_ai_secret_store(c);
+        let worker_ch_id = channel_id.clone();
         let worker = c.background_executor().spawn(async move {
             let mgr = AiManager::new(ai_prefs, secrets);
-            mgr.probe(&abort)
+            mgr.probe_channel(&worker_ch_id, None, &abort)
         });
 
         c.spawn(async move |this, c| {
             let result = worker.await;
             let _ = this.update(c, |s, c| {
                 s.ai_probe_busy = false;
+                s.ai_probe_channel_id = None;
                 s.ai_probe_abort = None;
                 let t = crate::i18n::t(s.prefs.language);
-                s.ai_probe_status = Some(match result {
+                let (ok, msg) = match result {
                     Ok(info) => (
                         true,
                         t.ai_probe_ok(info.latency_ms, &info.model, &info.reply_preview),
                     ),
                     Err(AiError::Cancelled) => (false, t.notice_probe_cancelled.into()),
                     Err(err) => (false, err.to_string()),
-                });
+                };
+                s.ai_probe_status = Some((channel_id, ok, msg));
                 c.notify();
             });
         })

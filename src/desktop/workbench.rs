@@ -116,7 +116,7 @@ pub(super) enum FontPickerTarget {
     Prose,
     Code,
     S3Preset,
-    AiProvider,
+    AiAddChannel,
     AiPrimaryModel,
     AiFastModel,
     Language,
@@ -129,7 +129,7 @@ impl FontPickerTarget {
             Self::Prose => 1,
             Self::Code => 2,
             Self::S3Preset => 3,
-            Self::AiProvider => 4,
+            Self::AiAddChannel => 4,
             Self::AiPrimaryModel => 5,
             Self::AiFastModel => 6,
             Self::Language => 7,
@@ -271,17 +271,25 @@ pub struct Workbench {
     pub(super) s3_public_domain: Entity<InputState>,
     pub(super) s3_access_key: Entity<InputState>,
     pub(super) s3_secret_key: Entity<InputState>,
+    pub(super) ai_expanded_channel: Option<String>,
     pub(super) ai_key_generation: u64,
-    pub(super) ai_key_has_saved: bool,
+    pub(super) ai_channel_keys_saved: std::collections::HashMap<String, bool>,
     pub(super) ai_probe_busy: bool,
+    pub(super) ai_probe_channel_id: Option<String>,
     pub(super) ai_probe_abort: Option<crate::ai::AbortHandle>,
-    pub(super) ai_probe_status: Option<(bool, String)>,
+    pub(super) ai_probe_status: Option<(String, bool, String)>,
     pub(super) ai_models_busy: bool,
+    pub(super) ai_models_channel_id: Option<String>,
     pub(super) ai_models_generation: u64,
-    pub(super) ai_models_fetched: Vec<String>,
-    pub(super) ai_models_status: Option<(bool, String)>,
+    pub(super) ai_fetched_by_channel: std::collections::HashMap<String, Vec<String>>,
+    pub(super) ai_models_status: Option<(String, bool, String)>,
+    pub(super) ai_channel_name: Entity<InputState>,
     pub(super) ai_base_url: Entity<InputState>,
     pub(super) ai_api_key: Entity<InputState>,
+    pub(super) ai_custom_model_input: Entity<InputState>,
+    pub(super) ai_model_filter_input: Entity<InputState>,
+    pub(super) ai_fetched_models_scroll: ScrollHandle,
+    pub(super) ai_model_picker_scroll: ScrollHandle,
     pub(super) ai_system_prompt: Entity<TextareaState>,
     pub(super) ai_drawer_open: bool,
     pub(super) ai_drawer_width: f32,
@@ -464,6 +472,8 @@ impl Workbench {
                 .masked(true)
                 .placeholder(t.ph_secret_keychain)
         });
+        let ai_channel_name =
+            cx.new(|c| InputState::new(window, c).placeholder(t.set_ai_channel_name_ph));
         let ai_base_url =
             cx.new(|c| InputState::new(window, c).placeholder("https://api.deepseek.com/v1"));
         let ai_api_key = cx.new(|c| {
@@ -471,6 +481,10 @@ impl Workbench {
                 .masked(true)
                 .placeholder(t.ph_secret_keychain)
         });
+        let ai_custom_model_input =
+            cx.new(|c| InputState::new(window, c).placeholder(t.set_ai_add_model_ph));
+        let ai_model_filter_input =
+            cx.new(|c| InputState::new(window, c).placeholder(t.set_ai_filter_models_ph));
         let ai_system_prompt =
             cx.new(|c| TextareaState::new(window, c).placeholder(t.ph_ai_system_prompt));
         let ai_chat_input = cx.new(|c| {
@@ -638,22 +652,75 @@ impl Workbench {
                     s.persist_s3_secret(c);
                 }
             }),
-            cx.subscribe(&ai_base_url, |s, state, event: &InputEvent, c| {
-                if matches!(event, InputEvent::Change | InputEvent::Blur) {
+            cx.subscribe(&ai_channel_name, |s, state, event: &InputEvent, c| {
+                if matches!(event, InputEvent::Change | InputEvent::Blur)
+                    && let Some(ch_id) = s.ai_expanded_channel.clone()
+                {
                     let val = state.read(c).value().trim().to_owned();
-                    let def = crate::ai::ai_preset(s.prefs.ai.preset).default_base_url;
-                    let normalized = if val == def { String::new() } else { val };
-                    if s.prefs.ai.base_url != normalized {
-                        s.prefs.ai.base_url = normalized;
-                        s.ai_probe_status = None;
+                    if let Some(ch) = s.prefs.ai.channel_mut(&ch_id)
+                        && ch.name != val
+                    {
+                        ch.name = val;
+                        c.notify();
+                        s.persist_preferences(c);
+                    }
+                }
+            }),
+            cx.subscribe(&ai_base_url, |s, state, event: &InputEvent, c| {
+                if matches!(event, InputEvent::Change | InputEvent::Blur)
+                    && let Some(ch_id) = s.ai_expanded_channel.clone()
+                {
+                    let val = state.read(c).value().trim().to_owned();
+                    let changed = if let Some(ch) = s.prefs.ai.channel_mut(&ch_id) {
+                        let def = ch.preset.default_base_url();
+                        let normalized = if val == def { String::new() } else { val };
+                        if ch.base_url != normalized {
+                            ch.base_url = normalized;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if changed {
+                        if s.ai_probe_status
+                            .as_ref()
+                            .is_some_and(|(id, _, _)| id == &ch_id)
+                        {
+                            s.ai_probe_status = None;
+                        }
                         s.persist_preferences(c);
                     }
                 }
             }),
             cx.subscribe(&ai_api_key, |s, _, event: &InputEvent, c| {
                 if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                    s.ai_probe_status = None;
+                    if let Some(ch_id) = s.ai_expanded_channel.as_deref()
+                        && s.ai_probe_status
+                            .as_ref()
+                            .is_some_and(|(id, _, _)| id == ch_id)
+                    {
+                        s.ai_probe_status = None;
+                    }
                     s.persist_ai_api_key(c);
+                }
+            }),
+            cx.subscribe_in(
+                &ai_custom_model_input,
+                window,
+                |s, _, event: &InputEvent, w, c| {
+                    if matches!(event, InputEvent::PressEnter { .. })
+                        && let Some(ch_id) = s.ai_expanded_channel.clone()
+                    {
+                        s.add_custom_ai_model_from_input(ch_id, w, c);
+                    }
+                },
+            ),
+            cx.subscribe(&ai_model_filter_input, |s, _, event: &InputEvent, c| {
+                if matches!(event, InputEvent::Change) {
+                    s.ai_fetched_models_scroll.set_offset(point(px(0.), px(0.)));
+                    c.notify();
                 }
             }),
             cx.subscribe(&ai_system_prompt, |s, state, event: &InputEvent, c| {
@@ -796,17 +863,25 @@ impl Workbench {
             s3_public_domain,
             s3_access_key,
             s3_secret_key,
+            ai_expanded_channel: Some(Preferences::default().ai.primary_channel_id),
             ai_key_generation: 0,
-            ai_key_has_saved: false,
+            ai_channel_keys_saved: std::collections::HashMap::new(),
             ai_probe_busy: false,
+            ai_probe_channel_id: None,
             ai_probe_abort: None,
             ai_probe_status: None,
             ai_models_busy: false,
+            ai_models_channel_id: None,
             ai_models_generation: 0,
-            ai_models_fetched: Vec::new(),
+            ai_fetched_by_channel: std::collections::HashMap::new(),
             ai_models_status: None,
+            ai_channel_name,
             ai_base_url,
             ai_api_key,
+            ai_custom_model_input,
+            ai_model_filter_input,
+            ai_fetched_models_scroll: ScrollHandle::new(),
+            ai_model_picker_scroll: ScrollHandle::new(),
             ai_system_prompt,
             ai_drawer_open: false,
             ai_drawer_width: super::ai_drawer::AI_DRAWER_WIDTH_DEFAULT,
@@ -2633,8 +2708,14 @@ impl Workbench {
             .update(c, |i, c| i.set_placeholder(t.ph_s3_public_domain, w, c));
         self.s3_secret_key
             .update(c, |i, c| i.set_placeholder(t.ph_secret_keychain, w, c));
+        self.ai_channel_name
+            .update(c, |i, c| i.set_placeholder(t.set_ai_channel_name_ph, w, c));
         self.ai_api_key
             .update(c, |i, c| i.set_placeholder(t.ph_secret_keychain, w, c));
+        self.ai_custom_model_input
+            .update(c, |i, c| i.set_placeholder(t.set_ai_add_model_ph, w, c));
+        self.ai_model_filter_input
+            .update(c, |i, c| i.set_placeholder(t.set_ai_filter_models_ph, w, c));
         self.ai_system_prompt
             .update(c, |i, c| i.set_placeholder(t.ph_ai_system_prompt, w, c));
         self.ai_chat_input

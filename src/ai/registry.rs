@@ -3,18 +3,8 @@
 //! Adding a new provider is a single declarative [`AiProviderPreset`] entry
 //! pointing at one of the built-in wire protocols ([`AiProtocol`]).
 
+pub use crate::preferences::AiProtocol;
 use crate::preferences::AiProviderPresetId;
-
-/// Wire protocol family spoken by an AI endpoint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AiProtocol {
-    /// OpenAI Chat Completions SSE (`POST /chat/completions`).
-    OpenAiCompat,
-    /// Anthropic Messages API SSE (`POST /v1/messages`).
-    Anthropic,
-    /// Google Gemini Generative Language API SSE (`POST /models/{model}:streamGenerateContent?alt=sse`).
-    Gemini,
-}
 
 /// Declarative metadata for a supported AI provider preset.
 #[derive(Clone, Copy, Debug)]

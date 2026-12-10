@@ -538,6 +538,52 @@ impl Default for MediaPreferences {
     }
 }
 
+/// Wire protocol family spoken by an AI endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AiProtocol {
+    /// OpenAI Chat Completions SSE (`POST /chat/completions`).
+    OpenAiCompat,
+    /// Anthropic Messages API SSE (`POST /v1/messages`).
+    Anthropic,
+    /// Google Gemini Generative Language API SSE (`POST /models/{model}:streamGenerateContent?alt=sse`).
+    Gemini,
+}
+
+impl AiProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAiCompat => "openai-compat",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "openai" | "openai-compat" | "openai_compat" => Some(Self::OpenAiCompat),
+            "anthropic" | "claude" => Some(Self::Anthropic),
+            "gemini" | "google" => Some(Self::Gemini),
+            _ => None,
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::OpenAiCompat => "OpenAI",
+            Self::Anthropic => "Anthropic",
+            Self::Gemini => "Gemini",
+        }
+    }
+
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            Self::OpenAiCompat => "OpenAI Chat SSE",
+            Self::Anthropic => "Anthropic Messages SSE",
+            Self::Gemini => "Gemini Stream SSE",
+        }
+    }
+}
+
 /// Curated AI provider preset identifiers (non-secret; API keys live in [`crate::secrets::SecretStore`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AiProviderPresetId {
@@ -581,19 +627,186 @@ impl AiProviderPresetId {
             _ => None,
         }
     }
+
+    pub fn default_protocol(self) -> AiProtocol {
+        match self {
+            Self::Anthropic => AiProtocol::Anthropic,
+            Self::Gemini => AiProtocol::Gemini,
+            _ => AiProtocol::OpenAiCompat,
+        }
+    }
+
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "https://api.deepseek.com/v1",
+            Self::OpenAi => "https://api.openai.com/v1",
+            Self::Anthropic => "https://api.anthropic.com",
+            Self::Gemini => "https://generativelanguage.googleapis.com/v1beta",
+            Self::Qwen => "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            Self::Moonshot => "https://api.moonshot.cn/v1",
+            Self::OpenRouter => "https://openrouter.ai/api/v1",
+            Self::Ollama => "http://127.0.0.1:11434/v1",
+            Self::Custom => "https://api.openai.com/v1",
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "deepseek-chat",
+            Self::OpenAi => "gpt-4.1-mini",
+            Self::Anthropic => "claude-sonnet-4-5",
+            Self::Gemini => "gemini-2.5-flash",
+            Self::Qwen => "qwen-plus",
+            Self::Moonshot => "kimi-k2-0711-preview",
+            Self::OpenRouter => "anthropic/claude-sonnet-4",
+            Self::Ollama => "qwen2.5:7b",
+            Self::Custom => "gpt-4.1-mini",
+        }
+    }
+
+    pub fn default_display_name(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "DeepSeek",
+            Self::OpenAi => "OpenAI",
+            Self::Anthropic => "Claude",
+            Self::Gemini => "Gemini",
+            Self::Qwen => "通义千问",
+            Self::Moonshot => "Kimi",
+            Self::OpenRouter => "OpenRouter",
+            Self::Ollama => "Ollama 本地",
+            Self::Custom => "自定义兼容",
+        }
+    }
+
+    pub fn requires_api_key_by_default(self) -> bool {
+        !matches!(self, Self::Ollama | Self::Custom)
+    }
+}
+
+/// Maximum number of AI channels persisted in `appearance.conf`.
+pub const MAX_AI_CHANNELS: usize = 24;
+/// Maximum number of selected models persisted per AI channel.
+pub const MAX_AI_MODELS_PER_CHANNEL: usize = 64;
+
+/// Single AI channel configuration (API key stored independently in OS Keyring under
+/// `ai.<id>.api_key`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiChannelConfig {
+    /// Stable ASCII identifier used for bindings and Keyring isolation.
+    pub id: String,
+    /// User-editable display name shown in Settings and the AI drawer switcher.
+    pub name: String,
+    /// Curated provider preset origin.
+    pub preset: AiProviderPresetId,
+    /// Wire protocol spoken by this channel.
+    pub protocol: AiProtocol,
+    /// Optional override for the base URL (empty = preset default).
+    pub base_url: String,
+    /// Whether this channel is enabled and selectable for chat/inline assistance.
+    pub enabled: bool,
+    /// User-curated list of enabled model IDs for this channel (persisted).
+    pub models: Vec<String>,
+}
+
+impl AiChannelConfig {
+    pub fn from_preset(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        preset: AiProviderPresetId,
+    ) -> Self {
+        let initial_models = match preset {
+            AiProviderPresetId::Custom => Vec::new(),
+            _ => vec![preset.default_model().to_owned()],
+        };
+        Self {
+            id: id.into(),
+            name: name.into(),
+            preset,
+            protocol: preset.default_protocol(),
+            base_url: String::new(),
+            enabled: true,
+            models: initial_models,
+        }
+    }
+
+    pub fn display_name(&self) -> &str {
+        let trimmed = self.name.trim();
+        if trimmed.is_empty() {
+            self.preset.default_display_name()
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn effective_base_url(&self) -> &str {
+        let trimmed = self.base_url.trim();
+        if trimmed.is_empty() {
+            self.preset.default_base_url()
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn is_local_endpoint(&self) -> bool {
+        let url = self.effective_base_url().to_ascii_lowercase();
+        url.starts_with("http://127.0.0.1")
+            || url.starts_with("http://localhost")
+            || url.starts_with("http://[::1]")
+            || url.starts_with("https://127.0.0.1")
+            || url.starts_with("https://localhost")
+    }
+
+    pub fn requires_api_key(&self) -> bool {
+        self.preset.requires_api_key_by_default() && !self.is_local_endpoint()
+    }
+
+    pub fn has_model(&self, model: &str) -> bool {
+        let trimmed = model.trim();
+        self.models.iter().any(|m| m == trimmed)
+    }
+
+    pub fn add_model(&mut self, model: &str) -> bool {
+        let trimmed = sanitize_setting_str(model);
+        if trimmed.is_empty()
+            || self.models.len() >= MAX_AI_MODELS_PER_CHANNEL
+            || self.models.iter().any(|m| m == &trimmed)
+        {
+            return false;
+        }
+        self.models.push(trimmed);
+        true
+    }
+
+    pub fn remove_model(&mut self, model: &str) -> bool {
+        let before = self.models.len();
+        self.models.retain(|m| m != model);
+        self.models.len() != before
+    }
+
+    pub fn toggle_model(&mut self, model: &str) -> bool {
+        if self.has_model(model) {
+            self.remove_model(model);
+            false
+        } else {
+            self.add_model(model)
+        }
+    }
 }
 
 /// Non-secret AI assistant configuration persisted in `appearance.conf`.
-/// API keys are stored separately per preset in the OS Keyring via [`crate::secrets::SecretStore`].
+/// API keys are stored separately per channel ID in the OS Keyring via [`crate::secrets::SecretStore`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AiPreferences {
     pub enabled: bool,
-    pub preset: AiProviderPresetId,
-    /// Optional override for the provider's base URL (empty = preset default).
-    pub base_url: String,
-    /// Primary model ID for chat & inline rewriting (empty = preset default).
-    pub model: String,
-    /// Optional lightweight model ID for fast inline continuation (empty = reuse `model`).
+    /// Multi-channel provider configurations.
+    pub channels: Vec<AiChannelConfig>,
+    /// Channel ID bound to the primary chat & inline rewriting model.
+    pub primary_channel_id: String,
+    /// Primary model ID for chat & inline rewriting.
+    pub primary_model: String,
+    /// Optional channel ID bound to the fast continuation model (empty = same as primary).
+    pub fast_channel_id: String,
+    /// Optional lightweight model ID for fast inline continuation (empty = reuse primary).
     pub fast_model: String,
     /// Sampling temperature scaled by 100 (`0..=200`, e.g. `70` = 0.70).
     pub temperature_x100: u16,
@@ -606,15 +819,180 @@ pub struct AiPreferences {
 
 impl Default for AiPreferences {
     fn default() -> Self {
+        let default_channel = AiChannelConfig::from_preset(
+            AiProviderPresetId::DeepSeek.as_str(),
+            AiProviderPresetId::DeepSeek.default_display_name(),
+            AiProviderPresetId::DeepSeek,
+        );
+        let primary_channel_id = default_channel.id.clone();
+        let primary_model = AiProviderPresetId::DeepSeek.default_model().to_owned();
         Self {
             enabled: false,
-            preset: AiProviderPresetId::DeepSeek,
-            base_url: String::new(),
-            model: String::new(),
+            channels: vec![default_channel],
+            primary_channel_id,
+            primary_model,
+            fast_channel_id: String::new(),
             fast_model: String::new(),
             temperature_x100: 70,
             system_prompt: String::new(),
             enter_to_send: true,
+        }
+    }
+}
+
+impl AiPreferences {
+    pub fn channel(&self, id: &str) -> Option<&AiChannelConfig> {
+        self.channels.iter().find(|ch| ch.id == id)
+    }
+
+    pub fn channel_mut(&mut self, id: &str) -> Option<&mut AiChannelConfig> {
+        self.channels.iter_mut().find(|ch| ch.id == id)
+    }
+
+    /// Generate a unique, valid ASCII channel ID derived from `base` (e.g. `"openai"`, `"openai-2"`).
+    pub fn next_unique_channel_id(&self, base: &str) -> String {
+        let slug: String = base
+            .bytes()
+            .filter(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            .map(|b| (b as char).to_ascii_lowercase())
+            .take(36)
+            .collect();
+        let root = if slug.is_empty() {
+            "channel".to_owned()
+        } else {
+            slug
+        };
+        if !self.channels.iter().any(|ch| ch.id == root) {
+            return root;
+        }
+        for n in 2..=999 {
+            let candidate = format!("{root}-{n}");
+            if !self.channels.iter().any(|ch| ch.id == candidate) {
+                return candidate;
+            }
+        }
+        format!("{root}-extra")
+    }
+
+    /// Add a new channel from a curated preset, returning its newly allocated stable ID.
+    pub fn add_channel_from_preset(
+        &mut self,
+        preset: AiProviderPresetId,
+        localized_label: &str,
+    ) -> Option<String> {
+        if self.channels.len() >= MAX_AI_CHANNELS {
+            return None;
+        }
+        let id = self.next_unique_channel_id(preset.as_str());
+        let same_preset_count = self.channels.iter().filter(|c| c.preset == preset).count();
+        let name = if same_preset_count == 0 {
+            localized_label.to_owned()
+        } else {
+            format!("{localized_label} {}", same_preset_count + 1)
+        };
+        self.channels
+            .push(AiChannelConfig::from_preset(id.clone(), name, preset));
+        Some(id)
+    }
+
+    /// Resolve the active primary `(channel, model_id)` pair with graceful fallbacks.
+    pub fn resolved_primary(&self) -> Option<(&AiChannelConfig, String)> {
+        let ch = self
+            .channel(&self.primary_channel_id)
+            .filter(|c| c.enabled)
+            .or_else(|| self.channels.iter().find(|c| c.enabled))
+            .or_else(|| self.channel(&self.primary_channel_id))
+            .or_else(|| self.channels.first())?;
+        let model = if ch.id == self.primary_channel_id && !self.primary_model.trim().is_empty() {
+            self.primary_model.trim().to_owned()
+        } else if let Some(first) = ch.models.first() {
+            first.clone()
+        } else {
+            ch.preset.default_model().to_owned()
+        };
+        Some((ch, model))
+    }
+
+    /// Resolve the optional fast continuation `(channel, model_id)` pair (`None` = reuse primary).
+    pub fn resolved_fast(&self) -> Option<(&AiChannelConfig, String)> {
+        let fast_model = self.fast_model.trim();
+        if fast_model.is_empty() {
+            return None;
+        }
+        let target_id = if self.fast_channel_id.trim().is_empty() {
+            self.primary_channel_id.as_str()
+        } else {
+            self.fast_channel_id.as_str()
+        };
+        let ch = self.channel(target_id).filter(|c| c.enabled)?;
+        Some((ch, fast_model.to_owned()))
+    }
+
+    /// Resolve the effective `(channel, model_id)` pair for a request (`fast == true` uses the
+    /// configured fast channel+model if present & enabled, otherwise falls back to primary).
+    pub fn effective_target(&self, fast: bool) -> Option<(&AiChannelConfig, String)> {
+        if fast && let Some(pair) = self.resolved_fast() {
+            return Some(pair);
+        }
+        self.resolved_primary()
+    }
+
+    /// Ensure at least one channel exists and primary/fast bindings reference valid channels.
+    pub fn ensure_valid_bindings(&mut self) {
+        if self.channels.is_empty() {
+            let def = AiChannelConfig::from_preset(
+                AiProviderPresetId::DeepSeek.as_str(),
+                AiProviderPresetId::DeepSeek.default_display_name(),
+                AiProviderPresetId::DeepSeek,
+            );
+            self.primary_channel_id = def.id.clone();
+            self.primary_model = AiProviderPresetId::DeepSeek.default_model().to_owned();
+            self.channels.push(def);
+        }
+
+        let primary_valid = self
+            .channel(&self.primary_channel_id)
+            .is_some_and(|c| c.enabled);
+        if !primary_valid {
+            if let Some(first_enabled) = self.channels.iter().find(|c| c.enabled) {
+                self.primary_channel_id = first_enabled.id.clone();
+                if let Some(first_model) = first_enabled.models.first() {
+                    self.primary_model = first_model.clone();
+                } else {
+                    self.primary_model = first_enabled.preset.default_model().to_owned();
+                }
+            } else if let Some(first) = self.channels.first() {
+                self.primary_channel_id = first.id.clone();
+                if self.primary_model.trim().is_empty() {
+                    self.primary_model = first
+                        .models
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| first.preset.default_model().to_owned());
+                }
+            }
+        } else if self.primary_model.trim().is_empty()
+            && let Some(ch) = self.channel(&self.primary_channel_id)
+        {
+            self.primary_model = ch
+                .models
+                .first()
+                .cloned()
+                .unwrap_or_else(|| ch.preset.default_model().to_owned());
+        }
+
+        if !self.fast_model.trim().is_empty() {
+            let target_id = if self.fast_channel_id.trim().is_empty() {
+                self.primary_channel_id.as_str()
+            } else {
+                self.fast_channel_id.as_str()
+            };
+            if self.channel(target_id).is_none_or(|c| !c.enabled) {
+                self.fast_channel_id.clear();
+                self.fast_model.clear();
+            }
+        } else {
+            self.fast_channel_id.clear();
         }
     }
 }
@@ -789,6 +1167,11 @@ impl Preferences {
         let mut explicit_font = false;
         let mut explicit_appearance = false;
         let mut legacy_dark_theme = false;
+        let mut has_ai_channels = false;
+        let mut legacy_ai_preset: Option<AiProviderPresetId> = None;
+        let mut legacy_ai_base_url = String::new();
+        let mut legacy_ai_model = String::new();
+        let mut legacy_ai_fast_model = String::new();
         for line in lines {
             if line.trim().is_empty() {
                 continue;
@@ -1003,27 +1386,48 @@ impl Preferences {
                 "ai_enabled" => {
                     result.ai.enabled = value.parse().map_err(io::Error::other)?;
                 }
+                "ai_channels" => {
+                    result.ai.channels = decode_ai_channels(value)
+                        .ok_or_else(|| io::Error::other("AI 多渠道配置无效"))?;
+                    has_ai_channels = true;
+                }
+                "ai_primary_channel" => {
+                    if !value.is_empty() && !valid_channel_id(value) {
+                        return Err(io::Error::other("AI 主渠道标识无效"));
+                    }
+                    result.ai.primary_channel_id = value.to_owned();
+                }
+                "ai_fast_channel" => {
+                    if !value.is_empty() && !valid_channel_id(value) {
+                        return Err(io::Error::other("AI 续写渠道标识无效"));
+                    }
+                    result.ai.fast_channel_id = value.to_owned();
+                }
                 "ai_preset" => {
-                    result.ai.preset = AiProviderPresetId::parse(value)
-                        .ok_or_else(|| io::Error::other("未知 AI 服务商预设"))?;
+                    legacy_ai_preset = Some(
+                        AiProviderPresetId::parse(value)
+                            .ok_or_else(|| io::Error::other("未知 AI 服务商预设"))?,
+                    );
                 }
                 "ai_base_url" => {
                     if !valid_setting_str(value) {
                         return Err(io::Error::other("AI 接口地址配置无效"));
                     }
-                    result.ai.base_url = value.to_owned();
+                    legacy_ai_base_url = value.to_owned();
                 }
                 "ai_model" => {
                     if !valid_setting_str(value) {
                         return Err(io::Error::other("AI 主模型配置无效"));
                     }
-                    result.ai.model = value.to_owned();
+                    result.ai.primary_model = value.to_owned();
+                    legacy_ai_model = value.to_owned();
                 }
                 "ai_fast_model" => {
                     if !valid_setting_str(value) {
                         return Err(io::Error::other("AI 续写模型配置无效"));
                     }
                     result.ai.fast_model = value.to_owned();
+                    legacy_ai_fast_model = value.to_owned();
                 }
                 "ai_temperature" => {
                     result.ai.temperature_x100 = value.parse().map_err(io::Error::other)?;
@@ -1080,6 +1484,43 @@ impl Preferences {
         if !explicit_appearance && !result.system && legacy_dark_theme {
             result.appearance = AppearanceMode::Dark;
         }
+        if !has_ai_channels {
+            // Migrate legacy single-provider settings into one channel preserving its Keyring ID (`ai.<preset>.api_key`).
+            let preset = legacy_ai_preset.unwrap_or(AiProviderPresetId::DeepSeek);
+            let mut models = Vec::new();
+            let primary_model = if !legacy_ai_model.trim().is_empty() {
+                legacy_ai_model.trim().to_owned()
+            } else {
+                preset.default_model().to_owned()
+            };
+            if !primary_model.is_empty() {
+                models.push(primary_model.clone());
+            }
+            let fast_model = legacy_ai_fast_model.trim().to_owned();
+            if !fast_model.is_empty() && !models.iter().any(|m| m == &fast_model) {
+                models.push(fast_model.clone());
+            }
+            let ch = AiChannelConfig {
+                id: preset.as_str().to_owned(),
+                name: preset.default_display_name().to_owned(),
+                preset,
+                protocol: preset.default_protocol(),
+                base_url: legacy_ai_base_url,
+                enabled: true,
+                models,
+            };
+            result.ai.primary_channel_id = ch.id.clone();
+            result.ai.primary_model = primary_model;
+            if !fast_model.is_empty() {
+                result.ai.fast_channel_id = ch.id.clone();
+                result.ai.fast_model = fast_model;
+            } else {
+                result.ai.fast_channel_id.clear();
+                result.ai.fast_model.clear();
+            }
+            result.ai.channels = vec![ch];
+        }
+        result.ai.ensure_valid_bindings();
         Ok(result)
     }
 
@@ -1137,9 +1578,10 @@ media_s3_access_key_id={}\n\
 media_s3_path_style={}\n\
 media_s3_fallback_local={}\n\
 ai_enabled={}\n\
-ai_preset={}\n\
-ai_base_url={}\n\
+ai_channels={}\n\
+ai_primary_channel={}\n\
 ai_model={}\n\
+ai_fast_channel={}\n\
 ai_fast_model={}\n\
 ai_temperature={}\n\
 ai_system_prompt={}\n\
@@ -1197,9 +1639,10 @@ update_auto_check={}\n",
             self.media.s3.force_path_style,
             self.media.s3.fallback_to_local,
             self.ai.enabled,
-            self.ai.preset.as_str(),
-            sanitize_setting_str(&self.ai.base_url),
-            sanitize_setting_str(&self.ai.model),
+            encode_ai_channels(&self.ai.channels),
+            sanitize_channel_id(&self.ai.primary_channel_id),
+            sanitize_setting_str(&self.ai.primary_model),
+            sanitize_channel_id(&self.ai.fast_channel_id),
             sanitize_setting_str(&self.ai.fast_model),
             self.ai.temperature_x100.min(200),
             encode_multiline_setting(&self.ai.system_prompt),
@@ -1232,6 +1675,107 @@ fn valid_custom_theme_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+fn valid_channel_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 48
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+fn sanitize_channel_id(value: &str) -> String {
+    value
+        .bytes()
+        .filter(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        .map(|b| (b as char).to_ascii_lowercase())
+        .take(48)
+        .collect()
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedAiChannel {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    preset: String,
+    #[serde(default)]
+    protocol: String,
+    #[serde(default)]
+    base_url: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    models: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn encode_ai_channels(channels: &[AiChannelConfig]) -> String {
+    let payload: Vec<PersistedAiChannel> = channels
+        .iter()
+        .take(MAX_AI_CHANNELS)
+        .map(|ch| PersistedAiChannel {
+            id: sanitize_channel_id(&ch.id),
+            name: sanitize_setting_str(&ch.name),
+            preset: ch.preset.as_str().to_owned(),
+            protocol: ch.protocol.as_str().to_owned(),
+            base_url: sanitize_setting_str(&ch.base_url),
+            enabled: ch.enabled,
+            models: ch
+                .models
+                .iter()
+                .take(MAX_AI_MODELS_PER_CHANNEL)
+                .map(|m| sanitize_setting_str(m))
+                .filter(|m| !m.is_empty())
+                .collect(),
+        })
+        .collect();
+    serde_json::to_string(&payload).unwrap_or_else(|_| "[]".into())
+}
+
+fn decode_ai_channels(value: &str) -> Option<Vec<AiChannelConfig>> {
+    if value.len() > 32_768 || value.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let raw: Vec<PersistedAiChannel> = serde_json::from_str(value).ok()?;
+    let mut channels = Vec::with_capacity(raw.len().min(MAX_AI_CHANNELS));
+    for item in raw.into_iter().take(MAX_AI_CHANNELS) {
+        let id = sanitize_channel_id(&item.id);
+        if id.is_empty() || channels.iter().any(|c: &AiChannelConfig| c.id == id) {
+            continue;
+        }
+        let preset = AiProviderPresetId::parse(&item.preset).unwrap_or(AiProviderPresetId::Custom);
+        let protocol =
+            AiProtocol::parse(&item.protocol).unwrap_or_else(|| preset.default_protocol());
+        let name = sanitize_setting_str(&item.name);
+        let base_url = sanitize_setting_str(&item.base_url);
+        let mut models = Vec::new();
+        for m in item.models.into_iter().take(MAX_AI_MODELS_PER_CHANNEL) {
+            let clean = sanitize_setting_str(&m);
+            if !clean.is_empty() && !models.iter().any(|x| x == &clean) {
+                models.push(clean);
+            }
+        }
+        channels.push(AiChannelConfig {
+            id,
+            name: if name.is_empty() {
+                preset.default_display_name().to_owned()
+            } else {
+                name
+            },
+            preset,
+            protocol,
+            base_url,
+            enabled: item.enabled,
+            models,
+        });
+    }
+    Some(channels)
 }
 
 fn valid_font_name(value: &str) -> bool {
@@ -1511,10 +2055,30 @@ mod tests {
             },
             ai: AiPreferences {
                 enabled: true,
-                preset: AiProviderPresetId::Anthropic,
-                base_url: "https://api.anthropic.com".into(),
-                model: "claude-sonnet-4-5".into(),
-                fast_model: "claude-3-5-haiku-latest".into(),
+                channels: vec![
+                    AiChannelConfig {
+                        id: "anthropic".into(),
+                        name: "Claude 官方".into(),
+                        preset: AiProviderPresetId::Anthropic,
+                        protocol: AiProtocol::Anthropic,
+                        base_url: "https://api.anthropic.com".into(),
+                        enabled: true,
+                        models: vec!["claude-sonnet-4-5".into(), "claude-3-5-haiku-latest".into()],
+                    },
+                    AiChannelConfig {
+                        id: "custom-relay".into(),
+                        name: "本地代理 3425".into(),
+                        preset: AiProviderPresetId::Custom,
+                        protocol: AiProtocol::OpenAiCompat,
+                        base_url: "http://127.0.0.1:3425/v1".into(),
+                        enabled: true,
+                        models: vec!["239/qwen4-35b-a3b".into()],
+                    },
+                ],
+                primary_channel_id: "anthropic".into(),
+                primary_model: "claude-sonnet-4-5".into(),
+                fast_channel_id: "custom-relay".into(),
+                fast_model: "239/qwen4-35b-a3b".into(),
                 temperature_x100: 30,
                 system_prompt:
                     "保持克制简洁的中文技术写作风格\n- 优先使用短句\n- 路径用 C:\\Docs 示例".into(),
@@ -1634,5 +2198,58 @@ mod tests {
         assert!(Preferences::parse("markverse-appearance-v2\ntheme=UpperCase\n").is_err());
         let too_long = format!("markverse-appearance-v2\ntheme={}\n", "a".repeat(65));
         assert!(Preferences::parse(&too_long).is_err());
+    }
+
+    #[test]
+    fn legacy_single_channel_migrates_preserving_keyring_id_and_model() {
+        let legacy = "markverse-appearance-v2\n\
+            ai_enabled=true\n\
+            ai_preset=custom\n\
+            ai_base_url=http://127.0.0.1:3425/v1\n\
+            ai_model=239/qwen4-35b-a3b\n\
+            ai_fast_model=fast/qwen-mini\n";
+        let parsed = Preferences::parse(legacy).unwrap();
+        assert!(parsed.ai.enabled);
+        assert_eq!(parsed.ai.channels.len(), 1);
+        let ch = &parsed.ai.channels[0];
+        // Preserves `custom` ID so existing OS Keyring secret `ai.custom.api_key` stays bound.
+        assert_eq!(ch.id, "custom");
+        assert_eq!(ch.preset, AiProviderPresetId::Custom);
+        assert_eq!(ch.protocol, AiProtocol::OpenAiCompat);
+        assert_eq!(ch.base_url, "http://127.0.0.1:3425/v1");
+        assert_eq!(ch.models, vec!["239/qwen4-35b-a3b", "fast/qwen-mini"]);
+        assert_eq!(parsed.ai.primary_channel_id, "custom");
+        assert_eq!(parsed.ai.primary_model, "239/qwen4-35b-a3b");
+        assert_eq!(parsed.ai.fast_channel_id, "custom");
+        assert_eq!(parsed.ai.fast_model, "fast/qwen-mini");
+    }
+
+    #[test]
+    fn multi_channel_cross_binding_and_disable_fallback() {
+        let mut ai = AiPreferences::default();
+        let relay_id = ai
+            .add_channel_from_preset(AiProviderPresetId::Custom, "本地中转")
+            .unwrap();
+        assert_eq!(relay_id, "custom");
+        ai.channel_mut(&relay_id)
+            .unwrap()
+            .add_model("239/qwen4-35b-a3b");
+        ai.fast_channel_id = relay_id.clone();
+        ai.fast_model = "239/qwen4-35b-a3b".into();
+
+        // Primary resolves to deepseek, fast resolves to custom relay.
+        let (p_ch, p_m) = ai.effective_target(false).unwrap();
+        assert_eq!(p_ch.id, "deepseek");
+        assert_eq!(p_m, "deepseek-chat");
+        let (f_ch, f_m) = ai.effective_target(true).unwrap();
+        assert_eq!(f_ch.id, "custom");
+        assert_eq!(f_m, "239/qwen4-35b-a3b");
+
+        // Disabling the fast channel gracefully falls back to primary.
+        ai.channel_mut(&relay_id).unwrap().enabled = false;
+        ai.ensure_valid_bindings();
+        let (f_ch2, f_m2) = ai.effective_target(true).unwrap();
+        assert_eq!(f_ch2.id, "deepseek");
+        assert_eq!(f_m2, "deepseek-chat");
     }
 }

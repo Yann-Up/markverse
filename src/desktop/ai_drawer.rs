@@ -12,7 +12,7 @@ use super::{
 use crate::{
     ai::{
         AbortHandle, AiError, AiManager, ChatAttachment, ChatRole, ContextKind, DiffRow,
-        DocProposalOp, ProposalStatus, ProposalViewMode, StreamEvent, ai_preset, compute_line_diff,
+        DocProposalOp, ProposalStatus, ProposalViewMode, StreamEvent, compute_line_diff,
         extract_insertable_markdown, parse_assistant_reply,
     },
     storage,
@@ -619,12 +619,19 @@ impl Workbench {
         let p = self.p();
         let fp = p.floating();
         let t = crate::i18n::t(self.prefs.language);
-        let preset = ai_preset(self.prefs.ai.preset);
-        let active_model = if self.prefs.ai.model.trim().is_empty() {
-            preset.default_model
-        } else {
-            self.prefs.ai.model.trim()
-        };
+        let resolved_primary = self.prefs.ai.resolved_primary();
+        let active_channel_id = resolved_primary
+            .as_ref()
+            .map(|(ch, _)| ch.id.clone())
+            .unwrap_or_default();
+        let active_channel_name = resolved_primary
+            .as_ref()
+            .map(|(ch, _)| ch.display_name().to_owned())
+            .unwrap_or_default();
+        let active_model = resolved_primary
+            .as_ref()
+            .map(|(_, m)| m.clone())
+            .unwrap_or_default();
         let active_writer = self.active_writer().map(|w| w.read(cx));
         let is_read_only = active_writer.as_ref().is_none_or(|w| w.read_only);
         let has_selection = active_writer.as_ref().is_some_and(|w| {
@@ -1891,110 +1898,143 @@ impl Workbench {
             );
         }
 
-        // ── Inline Upward Model Switcher Popover ────────────────────────────
+        // ── Inline Upward Multi-Channel Model Switcher Popover ──────────────
         let model_picker = if self.ai_model_picker_open {
-            let mut candidates: Vec<String> = Vec::new();
-            if !active_model.is_empty() {
-                candidates.push(active_model.to_owned());
-            }
-            for m in &self.ai_models_fetched {
-                if !m.trim().is_empty() && !candidates.iter().any(|c| c == m) {
-                    candidates.push(m.clone());
-                }
-            }
-            for m in preset.suggested_models {
-                if !m.trim().is_empty() && !candidates.iter().any(|c| c == m) {
-                    candidates.push((*m).to_owned());
-                }
-            }
-
-            let provider_label = match self.prefs.language {
-                crate::preferences::UiLanguage::ZhCn | crate::preferences::UiLanguage::ZhTw => {
-                    preset.label_zh
-                }
-                _ => preset.label_en,
-            };
-
             let mut list = div()
                 .id("ai-model-picker-list")
-                .max_h(px(210.))
+                .w_full()
+                .max_h(px(240.))
                 .overflow_y_scroll()
+                .track_scroll(&self.ai_model_picker_scroll)
+                .pr(px(8.))
                 .flex()
                 .flex_col()
                 .gap(px(2.));
 
-            if self.ai_models_busy {
+            let mut row_idx: usize = 0;
+            let mut any_rendered = false;
+            for ch in self.prefs.ai.channels.iter().filter(|c| c.enabled) {
+                let mut ch_models = ch.models.clone();
+                if ch.id == active_channel_id
+                    && !active_model.is_empty()
+                    && !ch_models.iter().any(|m| m == &active_model)
+                {
+                    ch_models.insert(0, active_model.clone());
+                }
+                if ch_models.is_empty() {
+                    continue;
+                }
+                any_rendered = true;
                 list = list.child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .px(px(8.))
-                        .py(px(5.))
-                        .text_size(px(11.))
-                        .text_color(rgb(fp.muted))
-                        .child(Spinner::new().xsmall().color(rgb(fp.accent).into()))
-                        .child(t.set_ai_fetching),
-                );
-            }
-
-            for (idx, model_name) in candidates.into_iter().enumerate() {
-                let is_selected = model_name == active_model;
-                let row_bg: Hsla = if is_selected {
-                    fp.accent_soft(if fp.dark { 0.18 } else { 0.09 })
-                } else {
-                    transparent_black()
-                };
-                let hover_bg: Hsla = if is_selected {
-                    fp.accent_soft(if fp.dark { 0.24 } else { 0.13 })
-                } else {
-                    rgb(fp.hover).into()
-                };
-                let chosen = model_name.clone();
-                list = list.child(
-                    div()
-                        .id(("ai-model-opt", idx))
-                        .w_full()
-                        .h(px(30.))
-                        .px(px(8.))
-                        .rounded(px(6.))
-                        .bg(row_bg)
-                        .hover(move |s| s.bg(hover_bg))
-                        .active(move |s| s.bg(rgb(fp.pressed)))
-                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .pt(px(if row_idx == 0 { 2. } else { 6. }))
+                        .pb(px(2.))
+                        .px(px(6.))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.))
-                        .on_click(cx.listener(move |s, _, _, c| {
-                            s.apply_ai_model_name(chosen.clone(), false, c);
-                            s.ai_model_picker_open = false;
-                            c.notify();
-                        }))
+                        .gap(px(6.))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(fp.muted))
                                 .truncate()
-                                .text_size(px(12.))
-                                .font_weight(if is_selected {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(rgb(if is_selected { fp.accent } else { fp.ink }))
-                                .child(model_name),
+                                .child(ch.display_name().to_owned()),
                         )
-                        .when(is_selected, |d| {
-                            d.child(
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.))
+                                .text_color(Hsla {
+                                    a: 0.72,
+                                    ..rgb(fp.muted).into()
+                                })
+                                .child(ch.protocol.short_label()),
+                        ),
+                );
+                for model_name in ch_models {
+                    let is_selected = ch.id == active_channel_id && model_name == active_model;
+                    let row_bg: Hsla = if is_selected {
+                        fp.accent_soft(if fp.dark { 0.18 } else { 0.09 })
+                    } else {
+                        transparent_black()
+                    };
+                    let chosen_ch = ch.id.clone();
+                    let chosen_model = model_name.clone();
+                    let idx = row_idx;
+                    row_idx += 1;
+                    list = list.child(
+                        Button::new(("ai-model-opt", idx))
+                            .ghost()
+                            .w_full()
+                            .h(px(30.))
+                            .flex_shrink_0()
+                            .px(px(8.))
+                            .rounded(px(6.))
+                            .justify_start()
+                            .bg(row_bg)
+                            .on_click(cx.listener(move |s, _, _, c| {
+                                s.bind_ai_model(chosen_ch.clone(), chosen_model.clone(), false, c);
+                                s.ai_model_picker_open = false;
+                                c.notify();
+                            }))
+                            .child(
                                 div()
-                                    .flex_shrink_0()
-                                    .text_color(rgb(fp.accent))
-                                    .child(icon("check").with_size(px(12.5))),
-                            )
-                        }),
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .font_weight(if is_selected {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(rgb(if is_selected {
+                                                fp.accent
+                                            } else {
+                                                fp.ink
+                                            }))
+                                            .child(model_name),
+                                    )
+                                    .when(is_selected, |d| {
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_color(rgb(fp.accent))
+                                                .child(icon("check").with_size(px(12.5))),
+                                        )
+                                    }),
+                            ),
+                    );
+                }
+            }
+
+            if !any_rendered {
+                list = list.child(
+                    div()
+                        .px(px(8.))
+                        .py(px(10.))
+                        .text_size(px(11.5))
+                        .text_color(rgb(fp.muted))
+                        .child(t.set_ai_no_channel_models),
                 );
             }
+
+            let header_label: SharedString = if self.prefs.ai.channels.len() > 1 {
+                t.set_ai_sec_channels.into()
+            } else {
+                active_channel_name.clone().into()
+            };
 
             Some(
                 div()
@@ -2020,29 +2060,13 @@ impl Workbench {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(fp.muted))
                                     .truncate()
-                                    .child(provider_label),
+                                    .child(header_label),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap(px(2.))
-                                    .child(
-                                        button(
-                                            "model-picker-refresh",
-                                            "refresh",
-                                            t.set_ai_fetch_models,
-                                            fp,
-                                            cx,
-                                        )
-                                        .compact()
-                                        .quiet()
-                                        .on_click(
-                                            cx.listener(|s, _, _, c| {
-                                                s.fetch_ai_models(c);
-                                            }),
-                                        ),
-                                    )
                                     .child(
                                         button(
                                             "model-picker-settings",
@@ -2071,7 +2095,14 @@ impl Workbench {
                                     ),
                             ),
                     )
-                    .child(list),
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .on_scroll(|_, _, c| c.stop_propagation())
+                            .child(list)
+                            .vertical_scrollbar(&self.ai_model_picker_scroll),
+                    ),
             )
         } else {
             None
@@ -2209,14 +2240,6 @@ impl Workbench {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .on_mouse_down_out(cx.listener(|s, _, _, c| {
-                if s.ai_model_picker_open || s.ai_context_picker_open || s.ai_send_picker_open {
-                    s.ai_model_picker_open = false;
-                    s.ai_context_picker_open = false;
-                    s.ai_send_picker_open = false;
-                    c.notify();
-                }
-            }))
             .child(
                 // Unified floating studio composer card (Cursor / Claude style)
                 div()
@@ -2272,6 +2295,7 @@ impl Workbench {
                                 d.child(
                                     deferred(
                                         div()
+                                            .id("ai-context-picker-popover")
                                             .absolute()
                                             .bottom(px(34.))
                                             .left_0()
@@ -2280,6 +2304,13 @@ impl Workbench {
                                             .on_mouse_down(MouseButton::Left, |_, _, c| {
                                                 c.stop_propagation()
                                             })
+                                            .on_mouse_down_out(cx.listener(|s, _, _, c| {
+                                                if s.ai_context_picker_open {
+                                                    s.ai_context_picker_open = false;
+                                                    c.stop_propagation();
+                                                    c.notify();
+                                                }
+                                            }))
                                             .child(picker),
                                     )
                                     .with_priority(2),
@@ -2290,6 +2321,7 @@ impl Workbench {
                                 d.child(
                                     deferred(
                                         div()
+                                            .id("ai-model-picker-popover")
                                             .absolute()
                                             .bottom(px(34.))
                                             .left_0()
@@ -2298,6 +2330,13 @@ impl Workbench {
                                             .on_mouse_down(MouseButton::Left, |_, _, c| {
                                                 c.stop_propagation()
                                             })
+                                            .on_mouse_down_out(cx.listener(|s, _, _, c| {
+                                                if s.ai_model_picker_open {
+                                                    s.ai_model_picker_open = false;
+                                                    c.stop_propagation();
+                                                    c.notify();
+                                                }
+                                            }))
                                             .child(picker),
                                     )
                                     .with_priority(2),
@@ -2307,6 +2346,7 @@ impl Workbench {
                                 d.child(
                                     deferred(
                                         div()
+                                            .id("ai-send-picker-popover")
                                             .absolute()
                                             .bottom(px(34.))
                                             .right_0()
@@ -2315,6 +2355,13 @@ impl Workbench {
                                             .on_mouse_down(MouseButton::Left, |_, _, c| {
                                                 c.stop_propagation()
                                             })
+                                            .on_mouse_down_out(cx.listener(|s, _, _, c| {
+                                                if s.ai_send_picker_open {
+                                                    s.ai_send_picker_open = false;
+                                                    c.stop_propagation();
+                                                    c.notify();
+                                                }
+                                            }))
                                             .child(picker),
                                     )
                                     .with_priority(2),
@@ -2359,8 +2406,8 @@ impl Workbench {
                                             })),
                                     )
                                     .child(
-                                        div()
-                                            .id("ai-composer-model-pill")
+                                        Button::new("ai-composer-model-pill")
+                                            .ghost()
                                             .min_w_0()
                                             .h(px(24.))
                                             .px(px(8.))
@@ -2379,48 +2426,47 @@ impl Workbench {
                                                     ..rgb(p.edge).into()
                                                 }
                                             })
-                                            .hover(move |s| s.bg(rgb(p.hover)))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|s, _, _, c| {
-                                                    s.ai_model_picker_open =
-                                                        !s.ai_model_picker_open;
-                                                    if s.ai_model_picker_open {
-                                                        s.ai_context_picker_open = false;
-                                                        if s.ai_models_fetched.is_empty()
-                                                            && !s.ai_models_busy
-                                                        {
-                                                            s.fetch_ai_models(c);
-                                                        }
-                                                    }
-                                                    c.notify();
-                                                }),
-                                            )
+                                            .on_click(cx.listener(|s, _, _, c| {
+                                                s.ai_model_picker_open = !s.ai_model_picker_open;
+                                                if s.ai_model_picker_open {
+                                                    s.ai_context_picker_open = false;
+                                                    s.ai_send_picker_open = false;
+                                                }
+                                                c.notify();
+                                            }))
                                             .child(
                                                 div()
-                                                    .flex_shrink_0()
-                                                    .text_color(rgb(p.accent))
-                                                    .child(icon("sparkles").with_size(px(11.5))),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
                                                     .min_w_0()
-                                                    .text_size(px(11.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(p.ink))
-                                                    .truncate()
-                                                    .child(active_model.to_owned()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .text_color(rgb(p.muted))
-                                                    .child(icon("chevron").with_size(px(10.))),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.))
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_color(rgb(p.accent))
+                                                            .child(
+                                                                icon("sparkles")
+                                                                    .with_size(px(11.5)),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_size(px(11.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(p.ink))
+                                                            .truncate()
+                                                            .child(active_model.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_color(rgb(p.muted))
+                                                            .child(
+                                                                icon("chevron").with_size(px(10.)),
+                                                            ),
+                                                    ),
                                             ),
                                     ),
                             )
