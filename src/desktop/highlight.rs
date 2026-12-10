@@ -65,6 +65,57 @@ fn highlight(language: &str, code: &str, dark: bool) -> Vec<Token> {
     tokens
 }
 
+/// Render a fenced code block into static HTML `<span style="...">` markup for HTML/PDF export.
+pub fn highlight_html(language: &str, code: &str, dark: bool) -> Option<String> {
+    if language.trim().is_empty() || code.len() > MAX_BODY {
+        return None;
+    }
+    let tokens = highlight(language, code, dark);
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(code.len() * 2);
+    let mut cursor = 0usize;
+    let push_escaped = |buf: &mut String, s: &str| {
+        for ch in s.chars() {
+            match ch {
+                '&' => buf.push_str("&amp;"),
+                '<' => buf.push_str("&lt;"),
+                '>' => buf.push_str("&gt;"),
+                '"' => buf.push_str("&quot;"),
+                '\'' => buf.push_str("&#39;"),
+                _ => buf.push(ch),
+            }
+        }
+    };
+    for tok in tokens {
+        if tok.range.start > cursor && tok.range.start <= code.len() {
+            push_escaped(&mut out, &code[cursor..tok.range.start]);
+        }
+        if tok.range.start <= tok.range.end && tok.range.end <= code.len() {
+            let slice = &code[tok.range.clone()];
+            if !slice.is_empty() {
+                use std::fmt::Write as _;
+                let _ = write!(out, "<span style=\"color:#{:06x}", tok.rgb & 0xffffff);
+                if tok.bold {
+                    out.push_str(";font-weight:600");
+                }
+                if tok.italic {
+                    out.push_str(";font-style:italic");
+                }
+                out.push_str("\">");
+                push_escaped(&mut out, slice);
+                out.push_str("</span>");
+            }
+            cursor = tok.range.end;
+        }
+    }
+    if cursor < code.len() {
+        push_escaped(&mut out, &code[cursor..]);
+    }
+    Some(out)
+}
+
 fn hash(text: &str) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
     for byte in text.as_bytes() {

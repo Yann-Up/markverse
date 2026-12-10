@@ -226,7 +226,6 @@ fn render_mermaid_svg_inner(
 }
 
 /// Compile a Mermaid source block into a themed SVG string and natural dimensions.
-#[cfg(test)]
 pub(super) fn render_mermaid_svg(source: &str, p: Palette) -> Option<(String, f32, f32)> {
     render_mermaid_svg_inner(source, p, false)
 }

@@ -432,8 +432,11 @@ impl MediaManager {
         }
     }
 
-    /// Store an image using the active preference, falling back safely to Local
-    /// storage when S3 fails and `fallback_to_local` is enabled so images are never lost.
+    /// Store an image using the active preference.
+    ///
+    /// Cloud upload errors are surfaced directly to the caller so the user can explicitly
+    /// choose whether to fix hosting settings or save the image locally instead of silently
+    /// mixing local paths into a cloud-backed document.
     pub fn store_image(
         prefs: &MediaPreferences,
         secrets: &Arc<dyn SecretStore>,
@@ -447,21 +450,7 @@ impl MediaManager {
             return Err("图片体积超过 20 MB 上限，请压缩后再插入".into());
         }
         let primary = Self::build_store(prefs, secrets)?;
-        match primary.put(payload, ctx) {
-            Ok(stored) => Ok(stored),
-            Err(err) if prefs.storage == ImageStorageMode::S3 && prefs.s3.fallback_to_local => {
-                let local = LocalMediaStore::new(
-                    prefs.local_layout,
-                    prefs.local_custom_dir.clone(),
-                    prefs.naming,
-                );
-                let mut fallback = local.put(payload, ctx)?;
-                fallback.fell_back_to_local = true;
-                fallback.warning = Some(format!("S3 上传失败，已自动回退存到本地：{err}"));
-                Ok(fallback)
-            }
-            Err(err) => Err(err),
-        }
+        primary.put(payload, ctx)
     }
 
     /// Probe the currently configured S3 backend directly.

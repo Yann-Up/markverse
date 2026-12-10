@@ -1761,18 +1761,6 @@ impl Workbench {
                             )
                             .on_click(cx.listener(|s, _, _, c| s.toggle_s3_path_style(c))),
                         ))
-                        .child(setting_row(
-                            t.set_s3_fallback,
-                            t.set_s3_fallback_desc,
-                            fp,
-                            UiSwitch::new(
-                                "pref-s3-fallback",
-                                media.s3.fallback_to_local,
-                                t.set_s3_fallback,
-                                fp,
-                            )
-                            .on_click(cx.listener(|s, _, _, c| s.toggle_s3_fallback(c))),
-                        ))
                         .child(
                             div()
                                 .pt(px(12.))

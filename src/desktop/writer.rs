@@ -2758,7 +2758,8 @@ impl Writer {
         for entry in item.entries() {
             if let ClipboardEntry::Image(img) = entry
                 && !img.bytes.is_empty()
-                && let Some(format) =
+            {
+                let payload = if let Some(format) =
                     crate::media::MediaFormat::sniff(&img.bytes, None).or(match img.format {
                         ImageFormat::Png => Some(crate::media::MediaFormat::Png),
                         ImageFormat::Jpeg => Some(crate::media::MediaFormat::Jpeg),
@@ -2766,16 +2767,24 @@ impl Writer {
                         ImageFormat::Gif => Some(crate::media::MediaFormat::Gif),
                         ImageFormat::Svg => Some(crate::media::MediaFormat::Svg),
                         _ => None,
-                    })
-            {
-                self.slash = None;
-                c.emit(Changed::PasteImage(crate::media::ImagePayload {
-                    bytes: img.bytes.clone(),
-                    format,
-                    alt: String::new(),
-                    original_name: None,
-                }));
-                return;
+                    }) {
+                    Some((img.bytes.clone(), format))
+                } else if img.format == ImageFormat::Bmp || img.bytes.starts_with(b"BM") {
+                    transcode_bmp_to_png(&img.bytes)
+                        .map(|png| (png, crate::media::MediaFormat::Png))
+                } else {
+                    None
+                };
+                if let Some((bytes, format)) = payload {
+                    self.slash = None;
+                    c.emit(Changed::PasteImage(crate::media::ImagePayload {
+                        bytes,
+                        format,
+                        alt: String::new(),
+                        original_name: None,
+                    }));
+                    return;
+                }
             }
         }
         // 2. Copied image file(s) from Finder / File Explorer
@@ -5889,9 +5898,117 @@ fn selection_rects(rows: &[Row], range: Range<usize>) -> Vec<Bounds<Pixels>> {
     rects
 }
 
+/// Transcode a Windows clipboard BMP (`CF_DIB` wrapped with a 14-byte `BM` header)
+/// into a compact lossless PNG so direct screenshot pastes work seamlessly.
+fn transcode_bmp_to_png(bmp: &[u8]) -> Option<Vec<u8>> {
+    if bmp.len() < 54 || &bmp[0..2] != b"BM" {
+        return None;
+    }
+    let pixel_offset = u32::from_le_bytes(bmp[10..14].try_into().ok()?) as usize;
+    let dib_size = u32::from_le_bytes(bmp[14..18].try_into().ok()?) as usize;
+    if dib_size < 40 || pixel_offset >= bmp.len() {
+        return None;
+    }
+    let width_i32 = i32::from_le_bytes(bmp[18..22].try_into().ok()?);
+    let height_i32 = i32::from_le_bytes(bmp[22..26].try_into().ok()?);
+    if width_i32 <= 0 || height_i32 == 0 {
+        return None;
+    }
+    let width = width_i32 as u32;
+    let height = height_i32.unsigned_abs();
+    if width > 16_384 || height > 16_384 {
+        return None;
+    }
+    let top_down = height_i32 < 0;
+    let bit_count = u16::from_le_bytes(bmp[28..30].try_into().ok()?);
+    let compression = u32::from_le_bytes(bmp[30..34].try_into().ok()?);
+    if !matches!((bit_count, compression), (24, 0) | (32, 0 | 3)) {
+        return None;
+    }
+
+    let bpp = (bit_count / 8) as usize;
+    let row_stride = ((width as usize) * bpp).div_ceil(4) * 4;
+    let required = pixel_offset.checked_add(row_stride.checked_mul(height as usize)?)?;
+    if bmp.len() < required {
+        return None;
+    }
+
+    let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+    let mut any_nonzero_alpha = false;
+    for y in 0..(height as usize) {
+        let src_row_idx = if top_down {
+            y
+        } else {
+            (height as usize) - 1 - y
+        };
+        let src_row = &bmp[pixel_offset + src_row_idx * row_stride..];
+        let dst_row = &mut rgba[y * (width as usize) * 4..(y + 1) * (width as usize) * 4];
+        for x in 0..(width as usize) {
+            let s = x * bpp;
+            let d = x * 4;
+            dst_row[d] = src_row[s + 2]; // R
+            dst_row[d + 1] = src_row[s + 1]; // G
+            dst_row[d + 2] = src_row[s]; // B
+            let a = if bpp == 4 { src_row[s + 3] } else { 255 };
+            if a != 0 {
+                any_nonzero_alpha = true;
+            }
+            dst_row[d + 3] = a;
+        }
+    }
+    // Windows CF_DIB screenshots (Snipping Tool / PrintScreen / WeChat) commonly leave
+    // the alpha channel zeroed on 32-bit bitmaps; treat an all-zero alpha channel as opaque.
+    if bpp == 4 && !any_nonzero_alpha {
+        for chunk in rgba.as_chunks_mut::<4>().0 {
+            chunk[3] = 255;
+        }
+    }
+
+    let mut png_bytes = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
+    image::ImageEncoder::write_image(
+        encoder,
+        &rgba,
+        width,
+        height,
+        image::ExtendedColorType::Rgba8,
+    )
+    .ok()?;
+    Some(png_bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn transcodes_windows_32bit_zero_alpha_bmp_screenshot_to_opaque_png() {
+        // Minimal 2x1 32-bit bottom-up BMP with alpha=0 (typical Windows CF_DIB screenshot)
+        let mut bmp = Vec::new();
+        let pixel_offset: u32 = 54;
+        let file_size: u32 = pixel_offset + 8;
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&file_size.to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 4]);
+        bmp.extend_from_slice(&pixel_offset.to_le_bytes());
+        // BITMAPINFOHEADER (40 bytes)
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&2i32.to_le_bytes()); // width = 2
+        bmp.extend_from_slice(&1i32.to_le_bytes()); // height = 1
+        bmp.extend_from_slice(&1u16.to_le_bytes()); // planes = 1
+        bmp.extend_from_slice(&32u16.to_le_bytes()); // bpp = 32
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        bmp.extend_from_slice(&[0u8; 20]);
+        // Pixels: BGRA (red pixel, blue pixel, both with alpha=0)
+        bmp.extend_from_slice(&[0, 0, 255, 0, 255, 0, 0, 0]);
+
+        let png = transcode_bmp_to_png(&bmp).expect("BMP should transcode to PNG");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 1));
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(decoded.get_pixel(1, 0).0, [0, 0, 255, 255]);
+    }
 
     #[::core::prelude::v1::test]
     fn column_layout_tiers_stay_distinct_on_compact_and_wide_screens() {

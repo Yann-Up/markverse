@@ -1,6 +1,66 @@
-//! Self-contained, theme-matched standalone HTML export for Markdown documents.
+//! Self-contained, theme-matched standalone HTML & print-ready PDF export for Markdown documents.
 use crate::{i18n, markdown, preferences::UiLanguage};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Parser, Tag, TagEnd};
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PdfPageSize {
+    #[default]
+    A4,
+    Letter,
+}
+
+impl PdfPageSize {
+    pub const fn css_size(self) -> &'static str {
+        match self {
+            Self::A4 => "A4",
+            Self::Letter => "letter",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PdfMargin {
+    Compact,
+    #[default]
+    Normal,
+    Wide,
+}
+
+impl PdfMargin {
+    pub const fn css_margin(self) -> &'static str {
+        match self {
+            Self::Compact => "12mm",
+            Self::Normal => "18mm",
+            Self::Wide => "24mm",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PdfColorMode {
+    #[default]
+    LightPrint,
+    MatchTheme,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct PdfExportConfig {
+    pub page_size: PdfPageSize,
+    pub margin: PdfMargin,
+    pub color_mode: PdfColorMode,
+}
+
+pub type CodeHighlightHook<'a> = &'a dyn Fn(&str, &str) -> Option<String>;
+pub type MermaidRenderHook<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+#[derive(Default)]
+pub struct ExportRenderHooks<'a> {
+    pub base_dir: Option<&'a Path>,
+    pub highlight_code: Option<CodeHighlightHook<'a>>,
+    pub render_mermaid: Option<MermaidRenderHook<'a>>,
+    pub pdf: Option<PdfExportConfig>,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct ExportTheme {
@@ -55,12 +115,36 @@ fn escape_html(input: &str) -> String {
 /// Render a Markdown document into a complete, offline-ready HTML5 file with
 /// MarkVerse's active theme colors, responsive table of contents and print styles.
 pub fn to_html(title: &str, source: &str, theme: ExportTheme) -> String {
+    to_html_with_options(title, source, theme, ExportRenderHooks::default())
+}
+
+/// Render a Markdown document into HTML5 with optional syntax highlighting,
+/// inline Mermaid vector SVGs, local image resolution, native MathML, and PDF `@page` rules.
+pub fn to_html_with_options(
+    title: &str,
+    source: &str,
+    mut theme: ExportTheme,
+    hooks: ExportRenderHooks<'_>,
+) -> String {
+    if let Some(pdf) = hooks.pdf
+        && pdf.color_mode == PdfColorMode::LightPrint
+    {
+        theme.paper = 0xffffff;
+        theme.rail = 0xf5f4f0;
+        theme.edge = 0xe2dfd7;
+        theme.ink = 0x1a1917;
+        theme.muted = 0x5c5850;
+        theme.accent = 0x244c7a;
+        theme.dark = false;
+    }
+
     let mut body = String::with_capacity(source.len() * 2);
     let mut toc: Vec<(u8, String, String)> = Vec::new();
     let mut heading_open: Option<(u8, String)> = None;
     let mut heading_text = String::new();
     let mut in_code_block: Option<String> = None;
     let mut code_buf = String::new();
+    let mut in_image: Option<(String, String, String)> = None;
     let mut alignments: Vec<Alignment> = Vec::new();
     let mut in_table_head = false;
     let mut col_idx = 0usize;
@@ -70,21 +154,52 @@ pub fn to_html(title: &str, source: &str, theme: ExportTheme) -> String {
             match event {
                 Event::Text(text) => code_buf.push_str(&text),
                 Event::End(TagEnd::CodeBlock) => {
-                    let lang_label = if lang.is_empty() {
-                        String::new()
+                    let lang_token = lang.split_whitespace().next().unwrap_or("");
+                    if lang_token.eq_ignore_ascii_case("mermaid")
+                        && let Some(render_svg) = hooks.render_mermaid
+                        && let Some(svg) = render_svg(&code_buf)
+                    {
+                        body.push_str("<div class=\"mermaid-card\">");
+                        body.push_str(&svg);
+                        body.push_str("</div>\n");
                     } else {
-                        format!(
-                            "<div class=\"code-lang\">{}</div>",
-                            escape_html(lang.split_whitespace().next().unwrap_or(""))
-                        )
-                    };
-                    body.push_str("<div class=\"code-card\">");
-                    body.push_str(&lang_label);
-                    body.push_str("<pre><code>");
-                    body.push_str(&escape_html(&code_buf));
-                    body.push_str("</code></pre></div>\n");
+                        let lang_label = if lang_token.is_empty() {
+                            String::new()
+                        } else {
+                            format!("<div class=\"code-lang\">{}</div>", escape_html(lang_token))
+                        };
+                        let code_html = hooks
+                            .highlight_code
+                            .and_then(|hl| hl(lang_token, &code_buf))
+                            .unwrap_or_else(|| escape_html(&code_buf));
+                        body.push_str("<div class=\"code-card\">");
+                        body.push_str(&lang_label);
+                        body.push_str("<pre><code>");
+                        body.push_str(&code_html);
+                        body.push_str("</code></pre></div>\n");
+                    }
                     in_code_block = None;
                     code_buf.clear();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if let Some((ref src, ref title_attr, ref mut alt_buf)) = in_image {
+            match event {
+                Event::Text(text) | Event::Code(text) => alt_buf.push_str(&text),
+                Event::End(TagEnd::Image) => {
+                    let alt = if alt_buf.is_empty() {
+                        title_attr.as_str()
+                    } else {
+                        alt_buf.as_str()
+                    };
+                    body.push_str(&format!(
+                        "<figure><img src=\"{}\" alt=\"{}\" /></figure>",
+                        escape_html(src),
+                        escape_html(alt)
+                    ));
+                    in_image = None;
                 }
                 _ => {}
             }
@@ -167,15 +282,8 @@ pub fn to_html(title: &str, source: &str, theme: ExportTheme) -> String {
                 Tag::Image {
                     dest_url, title, ..
                 } => {
-                    let safe = sanitize_image_url(dest_url.as_ref());
-                    body.push_str(&format!(
-                        "<figure><img src=\"{}\" alt=\"",
-                        escape_html(safe)
-                    ));
-                    if !title.is_empty() {
-                        body.push_str(&escape_html(&title));
-                    }
-                    body.push_str("\" /></figure>");
+                    let safe = resolve_image_src(dest_url.as_ref(), hooks.base_dir);
+                    in_image = Some((safe, title.into_string(), String::new()));
                 }
                 _ => {}
             },
@@ -221,10 +329,13 @@ pub fn to_html(title: &str, source: &str, theme: ExportTheme) -> String {
                 body.push_str(&escape_html(&code));
                 body.push_str("</code>");
             }
-            Event::InlineMath(math) | Event::DisplayMath(math) => {
-                body.push_str("<code class=\"math\">");
-                body.push_str(&escape_html(&math));
-                body.push_str("</code>");
+            Event::InlineMath(math) => {
+                body.push_str(&latex_to_mathml(&math, false));
+            }
+            Event::DisplayMath(math) => {
+                body.push_str("<div class=\"math-block\">");
+                body.push_str(&latex_to_mathml(&math, true));
+                body.push_str("</div>\n");
             }
             Event::SoftBreak => body.push('\n'),
             Event::HardBreak => body.push_str("<br />\n"),
@@ -240,22 +351,44 @@ pub fn to_html(title: &str, source: &str, theme: ExportTheme) -> String {
         }
     }
 
+    let body = upgrade_callouts(body);
+
     let t = i18n::t(theme.language);
-    let toc_html = if toc.len() >= 2 {
-        let mut nav = format!(
-            "<aside class=\"toc\"><div class=\"toc-title\">{}</div><ul>",
-            escape_html(t.export_toc_title)
-        );
+    let toc_items_html: String = if toc.len() >= 2 {
+        let mut items = String::new();
         for (level, id, label) in &toc {
-            nav.push_str(&format!(
+            items.push_str(&format!(
                 "<li class=\"l{level}\"><a href=\"#{id}\">{}</a></li>",
                 escape_html(label)
             ));
         }
-        nav.push_str("</ul></aside>");
-        nav
+        items
     } else {
         String::new()
+    };
+    let toc_html = if !toc_items_html.is_empty() && hooks.pdf.is_none() {
+        format!(
+            "<aside class=\"toc\"><div class=\"toc-title\">{}</div><ul>{toc_items_html}</ul></aside>",
+            escape_html(t.export_toc_title)
+        )
+    } else {
+        String::new()
+    };
+    let page_size_css = hooks
+        .pdf
+        .map(|cfg| cfg.page_size.css_size())
+        .unwrap_or("A4");
+    let page_margin_css = hooks
+        .pdf
+        .map(|cfg| cfg.margin.css_margin())
+        .unwrap_or("18mm");
+    let print_bg_css = if hooks
+        .pdf
+        .is_some_and(|cfg| cfg.color_mode == PdfColorMode::MatchTheme)
+    {
+        "var(--paper)"
+    } else {
+        "#ffffff"
     };
 
     let font_stack = if theme.serif {
@@ -408,18 +541,78 @@ th {{
 }}
 tr:last-child td {{ border-bottom: 0; }}
 figure {{ margin: 1.4em 0; text-align: center; }}
-figure img {{ max-width: 100%; border-radius: 10px; border: 1px solid var(--edge); }}
+figure img {{ max-width: 100%; height: auto; border-radius: 10px; border: 1px solid var(--edge); }}
+.mermaid-card {{
+  margin: 1.4em 0;
+  padding: 14px 16px;
+  background: var(--paper);
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  text-align: center;
+  overflow-x: auto;
+}}
+.mermaid-card svg {{
+  max-width: 100%;
+  height: auto;
+  display: block;
+  margin: 0 auto;
+}}
+.mermaid-card svg > rect.background {{
+  fill: transparent !important;
+}}
+.math-block {{
+  margin: 1.2em 0;
+  padding: 8px 0;
+  text-align: center;
+  overflow-x: auto;
+}}
+math {{
+  font-size: 1.05em;
+}}
+.callout {{
+  margin: 1.25em 0;
+  padding: 12px 16px;
+  border-left: 3.5px solid var(--callout-accent, var(--accent));
+  background: var(--callout-bg, var(--rail));
+  border-radius: 0 8px 8px 0;
+}}
+.callout-title {{
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--callout-accent, var(--accent));
+  margin-bottom: 4px;
+}}
+.callout p {{ margin: 0 0 0.5em; color: var(--ink); }}
+.callout p:last-child {{ margin-bottom: 0; }}
+.callout-note {{ --callout-accent: #2d6cdf; --callout-bg: rgba(45, 108, 223, 0.07); }}
+.callout-tip {{ --callout-accent: #1d8a56; --callout-bg: rgba(29, 138, 86, 0.07); }}
+.callout-important {{ --callout-accent: #7c4dff; --callout-bg: rgba(124, 77, 255, 0.07); }}
+.callout-warning {{ --callout-accent: #c97a16; --callout-bg: rgba(201, 122, 22, 0.08); }}
+.callout-caution {{ --callout-accent: #cf3a3a; --callout-bg: rgba(207, 58, 58, 0.07); }}
+li:has(> input[type="checkbox"]) {{
+  list-style: none;
+  margin-left: -1.35em;
+}}
+li > input[type="checkbox"] {{
+  margin-right: 0.4em;
+  vertical-align: -1px;
+  accent-color: var(--accent);
+}}
+thead {{ display: table-header-group; }}
 @media (max-width: 980px) {{
   aside.toc {{ display: none; }}
 }}
 @media print {{
-  @page {{ margin: 18mm; }}
-  body {{ background: #ffffff; }}
+  @page {{ size: {page_size_css}; margin: {page_margin_css}; background-color: {print_bg_css}; }}
+  * {{ -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
+  html, body {{ background: {print_bg_css}; font-size: 14.5px; line-height: 1.72; }}
   aside.toc {{ display: none; }}
-  .layout {{ padding: 0; }}
+  .layout {{ padding: 0; display: block; }}
   article {{ max-width: 100%; }}
   h1, h2, h3, h4 {{ break-after: avoid; page-break-after: avoid; }}
-  pre, blockquote, table, figure, img {{ break-inside: avoid; page-break-inside: avoid; }}
+  .code-card, .mermaid-card, .math-block, .callout, blockquote, figure, img, tr {{ break-inside: avoid; page-break-inside: avoid; }}
+  .code-card pre {{ white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: visible; }}
 }}
 </style>
 </head>
@@ -433,6 +626,59 @@ figure img {{ max-width: 100%; border-radius: 10px; border: 1px solid var(--edge
 </html>
 "#
     )
+}
+
+fn upgrade_callouts(body: String) -> String {
+    const KINDS: [(&str, &str, &str); 5] = [
+        ("[!NOTE]", "note", "NOTE"),
+        ("[!TIP]", "tip", "TIP"),
+        ("[!IMPORTANT]", "important", "IMPORTANT"),
+        ("[!WARNING]", "warning", "WARNING"),
+        ("[!CAUTION]", "caution", "CAUTION"),
+    ];
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body.as_str();
+    while let Some(bq_start) = rest.find("<blockquote><p>") {
+        out.push_str(&rest[..bq_start]);
+        let after_open = &rest[bq_start + "<blockquote><p>".len()..];
+        let matched = KINDS.iter().find_map(|&(marker, cls, title)| {
+            let tail = after_open.strip_prefix(marker)?;
+            // Must be followed by whitespace, newline, `<br />`, or `</p>`.
+            let trimmed = if let Some(t) = tail.strip_prefix("<br />\n") {
+                t
+            } else if let Some(t) = tail.strip_prefix("<br />") {
+                t
+            } else if let Some(t) = tail.strip_prefix("</p>\n") {
+                return Some((cls, title, t, false));
+            } else if let Some(t) = tail.strip_prefix("</p>") {
+                return Some((cls, title, t, false));
+            } else if tail.starts_with(char::is_whitespace) {
+                tail.trim_start()
+            } else {
+                return None;
+            };
+            Some((cls, title, trimmed, true))
+        });
+        if let Some((cls, title, after_marker, keep_p)) = matched
+            && let Some(bq_end) = after_marker.find("</blockquote>")
+        {
+            let inner = &after_marker[..bq_end];
+            out.push_str(&format!(
+                "<div class=\"callout callout-{cls}\"><div class=\"callout-title\">{title}</div>"
+            ));
+            if keep_p {
+                out.push_str("<p>");
+            }
+            out.push_str(inner);
+            out.push_str("</div>");
+            rest = &after_marker[bq_end + "</blockquote>".len()..];
+            continue;
+        }
+        out.push_str("<blockquote><p>");
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn normalized_url_scheme(raw: &str) -> String {
@@ -482,6 +728,361 @@ fn sanitize_image_url(raw: &str) -> &str {
     }
 }
 
+fn resolve_image_src(raw: &str, base_dir: Option<&Path>) -> String {
+    let safe = sanitize_image_url(raw);
+    if safe.is_empty() {
+        return String::new();
+    }
+    let norm = normalized_url_scheme(safe);
+    if norm.starts_with("http://")
+        || norm.starts_with("https://")
+        || norm.starts_with("data:image/")
+    {
+        return safe.to_owned();
+    }
+    let Some(base) = base_dir else {
+        return safe.to_owned();
+    };
+    let candidate = Path::new(safe);
+    let resolved = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        base.join(candidate)
+    };
+    let final_path = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    path_to_file_url(&final_path)
+}
+
+/// Convert a local filesystem path into a properly percent-encoded `file:///` URL.
+pub fn path_to_file_url(path: &Path) -> String {
+    let display = crate::storage::display_path(path);
+    let slashed = display.replace('\\', "/");
+    let mut out = String::from("file://");
+    if !slashed.starts_with('/') {
+        out.push('/');
+    }
+    for byte in slashed.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                out.push(*byte as char);
+            }
+            b => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// Lightweight, zero-JS LaTeX-to-MathML converter for offline HTML/PDF vector math rendering.
+pub fn latex_to_mathml(latex: &str, display: bool) -> String {
+    let trimmed = latex.trim();
+    let mode = if display { "block" } else { "inline" };
+    let inner = MathMlParser::new(trimmed).parse_until(None);
+    format!(
+        "<math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\"{mode}\"><mrow>{inner}</mrow></math>"
+    )
+}
+
+struct MathMlParser<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> MathMlParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { src, pos: 0 }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(ch) = self.peek() {
+            if ch.is_whitespace() {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_until(&mut self, stop: Option<char>) -> String {
+        let mut out = String::new();
+        while let Some(ch) = self.peek() {
+            if stop == Some(ch) {
+                self.bump();
+                break;
+            }
+            if ch.is_whitespace() {
+                self.bump();
+                continue;
+            }
+            if let Some(atom) = self.parse_scripted_atom() {
+                out.push_str(&atom);
+            } else {
+                self.bump();
+            }
+        }
+        out
+    }
+
+    fn parse_scripted_atom(&mut self) -> Option<String> {
+        let base = self.parse_atom()?;
+        let mut sub: Option<String> = None;
+        let mut sup: Option<String> = None;
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some('_') if sub.is_none() => {
+                    self.bump();
+                    sub = Some(self.parse_atom().unwrap_or_else(|| "<mrow></mrow>".into()));
+                }
+                Some('^') if sup.is_none() => {
+                    self.bump();
+                    sup = Some(self.parse_atom().unwrap_or_else(|| "<mrow></mrow>".into()));
+                }
+                _ => break,
+            }
+        }
+        Some(match (sub, sup) {
+            (Some(lo), Some(hi)) => format!("<msubsup>{base}{lo}{hi}</msubsup>"),
+            (Some(lo), None) => format!("<msub>{base}{lo}</msub>"),
+            (None, Some(hi)) => format!("<msup>{base}{hi}</msup>"),
+            (None, None) => base,
+        })
+    }
+
+    fn parse_group(&mut self) -> String {
+        self.skip_ws();
+        if self.peek() == Some('{') {
+            self.bump();
+            format!("<mrow>{}</mrow>", self.parse_until(Some('}')))
+        } else {
+            self.parse_atom().unwrap_or_else(|| "<mrow></mrow>".into())
+        }
+    }
+
+    fn parse_bracket_opt(&mut self) -> Option<String> {
+        self.skip_ws();
+        if self.peek() == Some('[') {
+            self.bump();
+            Some(format!("<mrow>{}</mrow>", self.parse_until(Some(']'))))
+        } else {
+            None
+        }
+    }
+
+    fn parse_atom(&mut self) -> Option<String> {
+        self.skip_ws();
+        let ch = self.peek()?;
+        match ch {
+            '{' => {
+                self.bump();
+                Some(format!("<mrow>{}</mrow>", self.parse_until(Some('}'))))
+            }
+            '}' => None,
+            '\\' => {
+                self.bump();
+                Some(self.parse_command())
+            }
+            '0'..='9' => {
+                let start = self.pos;
+                while let Some(c) = self.peek() {
+                    if c.is_ascii_digit() || c == '.' {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                Some(format!(
+                    "<mn>{}</mn>",
+                    escape_html(&self.src[start..self.pos])
+                ))
+            }
+            c if c.is_alphabetic() => {
+                self.bump();
+                Some(format!("<mi>{}</mi>", escape_html(&c.to_string())))
+            }
+            c => {
+                self.bump();
+                Some(format!("<mo>{}</mo>", escape_html(&c.to_string())))
+            }
+        }
+    }
+
+    fn parse_command(&mut self) -> String {
+        let Some(first) = self.peek() else {
+            return String::new();
+        };
+        if !first.is_ascii_alphabetic() {
+            self.bump();
+            return match first {
+                '\\' => "<mspace linebreak=\"newline\" />".into(),
+                ',' | ';' | ':' | ' ' => "<mspace width=\"0.2em\" />".into(),
+                '!' => String::new(),
+                other => format!("<mo>{}</mo>", escape_html(&other.to_string())),
+            };
+        }
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if c.is_ascii_alphabetic() {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        let cmd = &self.src[start..self.pos];
+        match cmd {
+            "frac" | "dfrac" | "tfrac" => {
+                let num = self.parse_group();
+                let den = self.parse_group();
+                format!("<mfrac>{num}{den}</mfrac>")
+            }
+            "sqrt" => {
+                if let Some(root) = self.parse_bracket_opt() {
+                    let body = self.parse_group();
+                    format!("<mroot>{body}{root}</mroot>")
+                } else {
+                    let body = self.parse_group();
+                    format!("<msqrt>{body}</msqrt>")
+                }
+            }
+            "text" | "textrm" | "operatorname" => {
+                self.skip_ws();
+                if self.peek() == Some('{') {
+                    self.bump();
+                    let raw_start = self.pos;
+                    let mut depth = 1usize;
+                    while let Some(c) = self.bump() {
+                        if c == '{' {
+                            depth += 1;
+                        } else if c == '}' {
+                            depth -= 1;
+                            if depth == 0 {
+                                let text = &self.src[raw_start..self.pos - 1];
+                                return format!("<mtext>{}</mtext>", escape_html(text));
+                            }
+                        }
+                    }
+                    format!("<mtext>{}</mtext>", escape_html(&self.src[raw_start..]))
+                } else {
+                    String::new()
+                }
+            }
+            "mathbf" | "boldsymbol" => {
+                let inner = self.parse_group();
+                format!("<mstyle mathvariant=\"bold\">{inner}</mstyle>")
+            }
+            "mathrm" => {
+                let inner = self.parse_group();
+                format!("<mstyle mathvariant=\"normal\">{inner}</mstyle>")
+            }
+            "left" | "right" => {
+                self.skip_ws();
+                match self.peek() {
+                    Some('.') => {
+                        self.bump();
+                        String::new()
+                    }
+                    Some('\\') => {
+                        self.bump();
+                        self.parse_command()
+                    }
+                    Some(c) => {
+                        self.bump();
+                        format!("<mo stretchy=\"true\">{}</mo>", escape_html(&c.to_string()))
+                    }
+                    None => String::new(),
+                }
+            }
+            "quad" => "<mspace width=\"1em\" />".into(),
+            "qquad" => "<mspace width=\"2em\" />".into(),
+            "alpha" => "<mi>α</mi>".into(),
+            "beta" => "<mi>β</mi>".into(),
+            "gamma" => "<mi>γ</mi>".into(),
+            "delta" => "<mi>δ</mi>".into(),
+            "epsilon" | "varepsilon" => "<mi>ε</mi>".into(),
+            "zeta" => "<mi>ζ</mi>".into(),
+            "eta" => "<mi>η</mi>".into(),
+            "theta" | "vartheta" => "<mi>θ</mi>".into(),
+            "lambda" => "<mi>λ</mi>".into(),
+            "mu" => "<mi>μ</mi>".into(),
+            "nu" => "<mi>ν</mi>".into(),
+            "xi" => "<mi>ξ</mi>".into(),
+            "pi" => "<mi>π</mi>".into(),
+            "rho" => "<mi>ρ</mi>".into(),
+            "sigma" => "<mi>σ</mi>".into(),
+            "tau" => "<mi>τ</mi>".into(),
+            "phi" | "varphi" => "<mi>φ</mi>".into(),
+            "chi" => "<mi>χ</mi>".into(),
+            "psi" => "<mi>ψ</mi>".into(),
+            "omega" => "<mi>ω</mi>".into(),
+            "Gamma" => "<mi>Γ</mi>".into(),
+            "Delta" => "<mi>Δ</mi>".into(),
+            "Theta" => "<mi>Θ</mi>".into(),
+            "Lambda" => "<mi>Λ</mi>".into(),
+            "Pi" => "<mi>Π</mi>".into(),
+            "Sigma" => "<mi>Σ</mi>".into(),
+            "Phi" => "<mi>Φ</mi>".into(),
+            "Psi" => "<mi>Ψ</mi>".into(),
+            "Omega" => "<mi>Ω</mi>".into(),
+            "infty" => "<mi>∞</mi>".into(),
+            "partial" => "<mo>∂</mo>".into(),
+            "nabla" => "<mo>∇</mo>".into(),
+            "sum" => "<mo>∑</mo>".into(),
+            "prod" => "<mo>∏</mo>".into(),
+            "int" => "<mo>∫</mo>".into(),
+            "iint" => "<mo>∬</mo>".into(),
+            "oint" => "<mo>∮</mo>".into(),
+            "pm" => "<mo>±</mo>".into(),
+            "mp" => "<mo>∓</mo>".into(),
+            "times" => "<mo>×</mo>".into(),
+            "div" => "<mo>÷</mo>".into(),
+            "cdot" => "<mo>·</mo>".into(),
+            "cdots" => "<mo>⋯</mo>".into(),
+            "ldots" | "dots" => "<mo>…</mo>".into(),
+            "le" | "leq" => "<mo>≤</mo>".into(),
+            "ge" | "geq" => "<mo>≥</mo>".into(),
+            "ne" | "neq" => "<mo>≠</mo>".into(),
+            "approx" => "<mo>≈</mo>".into(),
+            "equiv" => "<mo>≡</mo>".into(),
+            "sim" => "<mo>∼</mo>".into(),
+            "propto" => "<mo>∝</mo>".into(),
+            "to" | "rightarrow" => "<mo>→</mo>".into(),
+            "leftarrow" => "<mo>←</mo>".into(),
+            "leftrightarrow" => "<mo>↔</mo>".into(),
+            "Rightarrow" | "implies" => "<mo>⇒</mo>".into(),
+            "Leftarrow" => "<mo>⇐</mo>".into(),
+            "Leftrightarrow" | "iff" => "<mo>⇔</mo>".into(),
+            "in" => "<mo>∈</mo>".into(),
+            "notin" => "<mo>∉</mo>".into(),
+            "subset" => "<mo>⊂</mo>".into(),
+            "subseteq" => "<mo>⊆</mo>".into(),
+            "cup" => "<mo>∪</mo>".into(),
+            "cap" => "<mo>∩</mo>".into(),
+            "forall" => "<mo>∀</mo>".into(),
+            "exists" => "<mo>∃</mo>".into(),
+            "emptyset" | "varnothing" => "<mi>∅</mi>".into(),
+            "sin" | "cos" | "tan" | "log" | "ln" | "exp" | "lim" | "max" | "min" | "sup"
+            | "inf" | "det" | "arg" => format!("<mi>{cmd}</mi>"),
+            _ => format!("<mi>{}</mi>", escape_html(cmd)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -520,5 +1121,32 @@ mod tests {
             "data:image/png;base64,iVBORw0KGgo="
         );
         assert_eq!(sanitize_image_url("./assets/pic.png"), "./assets/pic.png");
+    }
+
+    #[test]
+    fn pdf_html_export_renders_mathml_mermaid_code_and_page_rules() {
+        let md = "# 标题\n\n> [!TIP] 提示内容\n\n## 公式\n\n$E = mc^2$\n\n$$\\frac{a+b}{\\sqrt{c}}$$\n\n## 图表\n\n```mermaid\ngraph LR\nA-->B\n```\n";
+        let html = to_html_with_options(
+            "demo.md",
+            md,
+            ExportTheme::default(),
+            ExportRenderHooks {
+                base_dir: None,
+                highlight_code: None,
+                render_mermaid: Some(&|_| Some("<svg><rect/></svg>".into())),
+                pdf: Some(PdfExportConfig {
+                    page_size: PdfPageSize::Letter,
+                    margin: PdfMargin::Compact,
+                    color_mode: PdfColorMode::LightPrint,
+                }),
+            },
+        );
+        assert!(html.contains("@page { size: letter; margin: 12mm; background-color: #ffffff; }"));
+        assert!(!html.contains("<aside class=\"toc\">"));
+        assert!(html.contains("class=\"callout callout-tip\""));
+        assert!(html.contains("<div class=\"mermaid-card\"><svg><rect/></svg></div>"));
+        assert!(html.contains("<mfrac>"));
+        assert!(html.contains("<msqrt>"));
+        assert!(html.contains("<msup><mi>c</mi><mn>2</mn></msup>"));
     }
 }

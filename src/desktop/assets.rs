@@ -78,6 +78,7 @@ impl AssetSource for Assets {
             "chevrons-left",
             "undo",
             "read",
+            "export",
             "edit",
             "format",
             "h1",

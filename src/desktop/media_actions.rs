@@ -216,12 +216,6 @@ impl Workbench {
         self.persist_preferences(c);
     }
 
-    pub(super) fn toggle_s3_fallback(&mut self, c: &mut Context<Self>) {
-        self.prefs.media.s3.fallback_to_local = !self.prefs.media.s3.fallback_to_local;
-        c.notify();
-        self.persist_preferences(c);
-    }
-
     /// Test S3 connectivity on a background worker thread and show live latency / diagnostics.
     pub(super) fn probe_s3_connection(&mut self, w: &mut Window, c: &mut Context<Self>) {
         if self.s3_probe_busy {
@@ -335,11 +329,17 @@ impl Workbench {
         });
         c.notify();
 
+        let is_s3 = prefs.storage == ImageStorageMode::S3;
         let worker = c.background_executor().spawn(async move {
-            let payload = ImagePayload::from_file(&path)?;
-            MediaManager::store_image(&prefs, &secrets, &payload, &ctx)
+            let payload = match ImagePayload::from_file(&path) {
+                Ok(p) => p,
+                Err(e) => return (Err(e), None),
+            };
+            let res = MediaManager::store_image(&prefs, &secrets, &payload, &ctx);
+            let keep = res.is_err().then_some(payload);
+            (res, keep)
         });
-        self.finish_image_store_task(tab_id, worker, w, c);
+        self.finish_image_store_task(tab_id, is_s3, worker, w, c);
     }
 
     /// Store an in-memory [`ImagePayload`] (e.g. pasted screenshot) on a background worker and insert it.
@@ -373,21 +373,74 @@ impl Workbench {
         });
         c.notify();
 
-        let worker = c
-            .background_executor()
-            .spawn(async move { MediaManager::store_image(&prefs, &secrets, &payload, &ctx) });
-        self.finish_image_store_task(tab_id, worker, w, c);
+        let is_s3 = prefs.storage == ImageStorageMode::S3;
+        let worker = c.background_executor().spawn(async move {
+            let res = MediaManager::store_image(&prefs, &secrets, &payload, &ctx);
+            let keep = res.is_err().then_some(payload);
+            (res, keep)
+        });
+        self.finish_image_store_task(tab_id, is_s3, worker, w, c);
+    }
+
+    /// Explicitly save a previously failed cloud-upload image to local storage.
+    pub(super) fn save_failed_image_locally(
+        &mut self,
+        tab_id: usize,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        let Some(payload) = self.pending_failed_image.take() else {
+            self.dismiss(w, c);
+            return;
+        };
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            self.dismiss(w, c);
+            return;
+        };
+        let ctx = StoreContext {
+            doc_path: tab.path.clone(),
+            workspace_dir: self.folder.clone(),
+            ephemeral: self.ephemeral,
+        };
+        let mut prefs = self.prefs.media.clone();
+        prefs.storage = ImageStorageMode::Local;
+        let secrets = self.effective_secret_store(c);
+        self.dismiss(w, c);
+        self.media_uploading = true;
+        self.notice = Some(
+            crate::i18n::t(self.prefs.language)
+                .notice_img_saving_pasted
+                .into(),
+        );
+        c.notify();
+
+        let worker = c.background_executor().spawn(async move {
+            let res = MediaManager::store_image(&prefs, &secrets, &payload, &ctx);
+            (res, None)
+        });
+        self.finish_image_store_task(tab_id, false, worker, w, c);
+    }
+
+    /// Open Settings directly on the Media & Image Hosting tab.
+    pub(super) fn open_media_settings(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        self.pending_failed_image = None;
+        self.settings_tab = 3;
+        self.show_panel(Panel::Appearance, w, c);
     }
 
     fn finish_image_store_task(
         &mut self,
         tab_id: usize,
-        worker: Task<Result<crate::media::StoredImage, String>>,
+        is_s3: bool,
+        worker: Task<(
+            Result<crate::media::StoredImage, String>,
+            Option<ImagePayload>,
+        )>,
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
         c.spawn_in(w, async move |this, c| {
-            let result = worker.await;
+            let (result, failed_payload) = worker.await;
             let _ = this.update_in(c, |s, w, c| {
                 s.media_uploading = false;
                 let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id) else {
@@ -425,6 +478,12 @@ impl Workbench {
                         };
                     }
                     Err(err) => {
+                        if is_s3 && let Some(payload) = failed_payload {
+                            s.notice = None;
+                            s.pending_failed_image = Some(payload);
+                            s.show_panel(Panel::ImageUploadFailed { error: err, tab_id }, w, c);
+                            return;
+                        }
                         s.notice = Some(crate::i18n::t(s.prefs.language).img_insert_failed(&err));
                     }
                 }

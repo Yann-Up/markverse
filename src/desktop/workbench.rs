@@ -103,6 +103,11 @@ pub(super) enum Panel {
         url: String,
     },
     UpdateCenter,
+    ExportPdf,
+    ImageUploadFailed {
+        error: String,
+        tab_id: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -317,6 +322,9 @@ pub struct Workbench {
     pub(super) discard_on_exit: bool,
     pub(super) quit_after_close: bool,
     pub(super) pending_update_install: Option<(String, PathBuf)>,
+    pub(super) pdf_export_config: crate::export::PdfExportConfig,
+    pub(super) view_export_submenu: bool,
+    pub(super) pending_failed_image: Option<crate::media::ImagePayload>,
     _checkpoint: Task<()>,
 }
 impl Workbench {
@@ -838,6 +846,9 @@ impl Workbench {
             discard_on_exit: false,
             quit_after_close: false,
             pending_update_install: None,
+            pdf_export_config: crate::export::PdfExportConfig::default(),
+            view_export_submenu: false,
+            pending_failed_image: None,
             _checkpoint: cx.spawn_in(window, async move |this, c| {
                 loop {
                     c.background_executor()
@@ -1218,6 +1229,8 @@ impl Workbench {
         self.typing_quiet = false;
         self.toc_narrow_open = false;
         self.toc_hover = false;
+        self.view_export_submenu = false;
+        self.pending_failed_image = None;
         if let Some(writer) = self.active_writer() {
             writer.update(c, |writer, c| writer.cancel_composition(w, c));
         }
@@ -1250,6 +1263,7 @@ impl Workbench {
         self.cancel_input(w, c);
         self.panel_anchor = w.mouse_position();
         self.panel_highlight = None;
+        self.view_export_submenu = false;
         self.panel = Some(panel);
         w.focus(&self.panel_focus, c);
         c.notify();
@@ -1297,6 +1311,8 @@ impl Workbench {
         self.typing_quiet = false;
         self.toc_narrow_open = false;
         self.toc_hover = false;
+        self.view_export_submenu = false;
+        self.pending_failed_image = None;
         self.save_and_exit = false;
         self.exit_after_checkpoint = false;
         self.discard_on_exit = false;
@@ -3694,95 +3710,6 @@ accent = "#88c0d0"
             c.notify();
         }
     }
-    pub(super) fn export_pdf(&mut self, w: &mut Window, c: &mut Context<Self>) {
-        if self.ephemeral {
-            self.notice = Some(
-                crate::i18n::t(self.prefs.language)
-                    .notice_preview_no_pdf
-                    .into(),
-            );
-            self.dismiss(w, c);
-            return;
-        }
-        let p = self.p();
-        let Some(tab) = self.active_tab() else {
-            self.dismiss(w, c);
-            return;
-        };
-        let title = tab.name.clone();
-        let source = tab.writer.read(c).editor.document.source().to_owned();
-        let base_dir = tab
-            .path
-            .as_ref()
-            .and_then(|p| p.parent())
-            .map(PathBuf::from);
-        let lang = self.prefs.language;
-        let mut html = crate::export::to_html(
-            &title,
-            &source,
-            crate::export::ExportTheme {
-                paper: p.paper,
-                ink: p.ink,
-                muted: p.muted,
-                accent: p.accent,
-                rail: p.rail,
-                edge: p.edge,
-                dark: p.dark,
-                serif: self.serif,
-                column: self.column.round() as u16,
-                language: lang,
-            },
-        );
-        if let Some(ref dir) = base_dir
-            && let Ok(base_url) = url::Url::from_directory_path(dir)
-            && let Some(pos) = html.find("<head>")
-        {
-            let tag = format!("<head>\n<base href=\"{base_url}\">");
-            html.replace_range(pos..pos + 6, &tag);
-        }
-        let default_name = format!("{}.pdf", title.trim_end_matches(".md"));
-        let directory = base_dir
-            .or_else(|| self.folder.clone())
-            .unwrap_or_else(default_user_dir);
-        self.dismiss(w, c);
-        let receiver = c.prompt_for_new_path(&directory, Some(&default_name));
-        c.spawn_in(w, async move |this, c| {
-            let Ok(Ok(Some(mut dest))) = receiver.await else {
-                return;
-            };
-            if dest.extension().is_none() {
-                dest.set_extension("pdf");
-            }
-            let _ = this.update_in(c, |s, _w, c| {
-                s.notice = Some(
-                    crate::i18n::t(s.prefs.language)
-                        .notice_generating_pdf
-                        .into(),
-                );
-                c.notify();
-            });
-            let dest_for_worker = dest.clone();
-            let result = c
-                .background_executor()
-                .spawn(async move { render_html_to_pdf(&html, &dest_for_worker, lang) })
-                .await;
-            let _ = this.update_in(c, |s, w, c| match result {
-                Ok(()) => {
-                    let fname = dest.file_name().unwrap_or_default().to_string_lossy();
-                    s.notice = Some(crate::i18n::t(s.prefs.language).exported_pdf(&fname));
-                    c.notify();
-                }
-                Err(error) => {
-                    s.show_panel(
-                        Panel::Error(crate::i18n::t(s.prefs.language).export_pdf_failed(&error)),
-                        w,
-                        c,
-                    );
-                }
-            });
-        })
-        .detach();
-    }
     pub(super) fn print_document(&mut self, w: &mut Window, c: &mut Context<Self>) {
         let p = self.p();
         let Some(tab) = self.active_tab() else {
@@ -3877,7 +3804,12 @@ accent = "#88c0d0"
         };
         let title = tab.name.clone();
         let source = tab.writer.read(c).editor.document.source().to_owned();
-        let html = crate::export::to_html(
+        let base_dir = tab
+            .path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(PathBuf::from);
+        let html = super::pdf_export::build_export_html(
             &title,
             &source,
             crate::export::ExportTheme {
@@ -3892,6 +3824,9 @@ accent = "#88c0d0"
                 column: self.column as u16,
                 language: self.prefs.language,
             },
+            p,
+            base_dir.as_deref(),
+            None,
         );
         if self.ephemeral {
             c.write_to_clipboard(ClipboardItem::new_string(html));
@@ -3932,6 +3867,112 @@ accent = "#88c0d0"
                         w,
                         c,
                     ),
+                });
+            }
+        })
+        .detach();
+    }
+    pub(super) fn open_export_pdf(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        if self.active_tab().is_none() {
+            self.dismiss(w, c);
+            return;
+        }
+        if self.ephemeral {
+            self.notice = Some(
+                crate::i18n::t(self.prefs.language)
+                    .notice_preview_pdf_disabled
+                    .into(),
+            );
+            self.dismiss(w, c);
+            return;
+        }
+        self.show_panel(Panel::ExportPdf, w, c);
+    }
+    pub(super) fn run_export_pdf(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        let p = self.p();
+        let Some(tab) = self.active_tab() else {
+            self.dismiss(w, c);
+            return;
+        };
+        if self.ephemeral {
+            self.notice = Some(
+                crate::i18n::t(self.prefs.language)
+                    .notice_preview_pdf_disabled
+                    .into(),
+            );
+            self.dismiss(w, c);
+            return;
+        }
+        let title = tab.name.clone();
+        let source = tab.writer.read(c).editor.document.source().to_owned();
+        let base_dir = tab
+            .path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(PathBuf::from);
+        let export_theme = crate::export::ExportTheme {
+            paper: p.paper,
+            rail: p.rail,
+            edge: p.edge,
+            ink: p.ink,
+            muted: p.muted,
+            accent: p.accent,
+            dark: p.dark,
+            serif: self.serif,
+            column: self.column as u16,
+            language: self.prefs.language,
+        };
+        let pdf_config = self.pdf_export_config;
+        let stem = title.trim_end_matches(".markdown").trim_end_matches(".md");
+        let default_name = format!("{stem}.pdf");
+        let directory = base_dir
+            .clone()
+            .or_else(|| self.folder.clone())
+            .unwrap_or_else(default_user_dir);
+        self.dismiss(w, c);
+        let receiver = c.prompt_for_new_path(&directory, Some(&default_name));
+        c.spawn_in(w, async move |this, c| {
+            if let Ok(Ok(Some(mut path))) = receiver.await {
+                if path
+                    .extension()
+                    .is_none_or(|ext| !ext.eq_ignore_ascii_case("pdf"))
+                {
+                    path.set_extension("pdf");
+                }
+                let _ = this.update(c, |s, c| {
+                    s.notice = Some(crate::i18n::t(s.prefs.language).pdf_exporting.into());
+                    c.notify();
+                });
+                let dest = path.clone();
+                let worker = c.background_executor().spawn(async move {
+                    let html = super::pdf_export::build_export_html(
+                        &title,
+                        &source,
+                        export_theme,
+                        p,
+                        base_dir.as_deref(),
+                        Some(pdf_config),
+                    );
+                    super::pdf_export::export_pdf_to_path(&html, &dest).map(|()| dest)
+                });
+                let result = worker.await;
+                let _ = this.update_in(c, |s, w, c| match result {
+                    Ok(saved_path) => {
+                        let fname = saved_path.file_name().unwrap_or_default().to_string_lossy();
+                        s.notice = Some(crate::i18n::t(s.prefs.language).exported_pdf(&fname));
+                        c.notify();
+                    }
+                    Err(error) => {
+                        s.notice = None;
+                        s.show_panel(
+                            Panel::Error(
+                                crate::i18n::t(s.prefs.language)
+                                    .export_pdf_failed(&error.to_string()),
+                            ),
+                            w,
+                            c,
+                        );
+                    }
                 });
             }
         })
@@ -4572,7 +4613,7 @@ accent = "#88c0d0"
                 }
             }
             CommandAction::CopyAsHtml => self.copy_as_html(w, c),
-            CommandAction::ExportPdf => self.export_pdf(w, c),
+            CommandAction::ExportPdf => self.open_export_pdf(w, c),
             CommandAction::PrintDocument => self.print_document(w, c),
             CommandAction::ExportHtml => self.export_html(w, c),
             CommandAction::ToggleSidebar => {
@@ -4677,48 +4718,6 @@ pub(super) enum CommandAction {
     SetAppearance(AppearanceMode),
 }
 
-fn find_headless_browser() -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
-    let candidates: &[&str] = &[
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        "msedge.exe",
-        "chrome.exe",
-    ];
-    #[cfg(target_os = "macos")]
-    let candidates: &[&str] = &[
-        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    ];
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    let candidates: &[&str] = &[
-        "chromium",
-        "chromium-browser",
-        "google-chrome",
-        "microsoft-edge",
-    ];
-    for c in candidates {
-        let p = PathBuf::from(c);
-        if p.is_absolute() {
-            if p.is_file() {
-                return Some(p);
-            }
-        } else if std::process::Command::new(c)
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok()
-        {
-            return Some(p);
-        }
-    }
-    None
-}
-
 fn write_private_temp_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
@@ -4754,94 +4753,6 @@ fn cleanup_stale_print_files() {
             let _ = std::fs::remove_file(entry.path());
         }
     }
-}
-
-fn render_html_to_pdf(html: &str, dest: &std::path::Path, lang: UiLanguage) -> Result<(), String> {
-    let t = crate::i18n::t(lang);
-    if dest.exists() {
-        return Err(t.err_pdf_dest_exists.to_owned());
-    }
-    let browser = find_headless_browser().ok_or_else(|| t.err_pdf_no_browser.to_owned())?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    let temp_html = std::env::temp_dir().join(format!("markverse-pdf-{pid}-{stamp}.html"));
-    let temp_pdf = std::env::temp_dir().join(format!("markverse-pdf-{pid}-{stamp}.pdf"));
-    write_private_temp_file(&temp_html, html).map_err(|e| t.export_pdf_failed(&e.to_string()))?;
-    let html_url = match url::Url::from_file_path(&temp_html) {
-        Ok(u) => u,
-        Err(()) => {
-            let _ = std::fs::remove_file(&temp_html);
-            return Err(t.err_pdf_temp_url.to_owned());
-        }
-    };
-
-    let mut cmd = std::process::Command::new(&browser);
-    cmd.arg("--headless=new")
-        .arg("--disable-gpu")
-        .arg("--no-pdf-header-footer")
-        .arg(format!("--print-to-pdf={}", temp_pdf.display()))
-        .arg(html_url.as_str())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = std::fs::remove_file(&temp_html);
-            return Err(t.export_pdf_failed(&e.to_string()));
-        }
-    };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Ok(st),
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err(t.err_pdf_timeout.to_owned());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            Err(e) => break Err(t.export_pdf_failed(&e.to_string())),
-        }
-    };
-    let _ = std::fs::remove_file(&temp_html);
-    let status = match status {
-        Ok(st) => st,
-        Err(err) => {
-            let _ = std::fs::remove_file(&temp_pdf);
-            return Err(err);
-        }
-    };
-    if !status.success() || !temp_pdf.is_file() {
-        let _ = std::fs::remove_file(&temp_pdf);
-        return Err(t.err_pdf_failed.into());
-    }
-    let write_res = (|| -> std::io::Result<()> {
-        let mut src = std::fs::File::open(&temp_pdf)?;
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dest)?;
-        std::io::copy(&mut src, &mut out)?;
-        out.sync_all()
-    })();
-    let _ = std::fs::remove_file(&temp_pdf);
-    write_res.map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            t.err_pdf_dest_exists.to_owned()
-        } else {
-            t.export_pdf_failed(&e.to_string())
-        }
-    })
 }
 
 impl Workbench {

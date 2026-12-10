@@ -509,7 +509,7 @@ impl Default for S3Config {
             public_domain: String::new(),
             access_key_id: String::new(),
             force_path_style: true,
-            fallback_to_local: true,
+            fallback_to_local: false,
         }
     }
 }

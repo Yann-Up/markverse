@@ -3410,6 +3410,9 @@ impl Render for Workbench {
             .on_action(cx.listener(|s, _: &ExportHtml, w, c| {
                 s.export_html(w, c);
             }))
+            .on_action(cx.listener(|s, _: &ExportPdf, w, c| {
+                s.open_export_pdf(w, c);
+            }))
             .on_action(cx.listener(|s, _: &ZoomIn, _, c| {
                 s.resize_prose(1.0, c);
             }))

@@ -9,6 +9,7 @@ mod media_actions;
 mod mermaid_preview;
 mod navigation;
 mod panels;
+mod pdf_export;
 pub(super) mod platform;
 mod prose_view;
 mod recovery;
@@ -53,6 +54,7 @@ actions!(
         ToggleTypewriter,
         ToggleFocusMode,
         ExportHtml,
+        ExportPdf,
         ZoomIn,
         ZoomOut,
         ZoomReset
@@ -423,6 +425,7 @@ pub(super) fn apply_menus(lang: crate::preferences::UiLanguage, cx: &mut App) {
             MenuItem::action(t.menu_save_all, SaveAllDocuments),
             MenuItem::action(t.menu_save_as, SaveAsDocument),
             MenuItem::action(t.menu_export_html, ExportHtml),
+            MenuItem::action(t.menu_export_pdf, ExportPdf),
             MenuItem::separator(),
             MenuItem::action(t.menu_close_doc, CloseDocument),
         ]),

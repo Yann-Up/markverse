@@ -171,7 +171,10 @@ impl Workbench {
                     }
                     6 => self.show_panel(Panel::Format, w, c),
                     7 => self.open_command_palette(w, c),
-                    8 => self.export_html(w, c),
+                    8 => {
+                        self.view_export_submenu = true;
+                        c.notify();
+                    }
                     9 => {
                         self.panel = None;
                         self.save(false, None, w, c);
@@ -611,12 +614,19 @@ impl Workbench {
             let weak = weak.clone();
             move |hovered: &bool, _w: &mut Window, c: &mut App| {
                 let _ = weak.update(c, |s, c| {
+                    let is_view = matches!(s.panel, Some(Panel::View));
                     if *hovered {
-                        if s.panel_highlight != Some(idx) {
+                        let want_sub = is_view && idx == 8;
+                        if s.panel_highlight != Some(idx)
+                            || (is_view && s.view_export_submenu != want_sub)
+                        {
                             s.panel_highlight = Some(idx);
+                            if is_view {
+                                s.view_export_submenu = want_sub;
+                            }
                             c.notify();
                         }
-                    } else if s.panel_highlight == Some(idx) {
+                    } else if !(is_view && idx == 8) && s.panel_highlight == Some(idx) {
                         s.panel_highlight = None;
                         c.notify();
                     }
@@ -632,14 +642,14 @@ impl Workbench {
 
             // ── Anchored floating menus (UiMenu + UiMenuRow + UiKbd) ─────────
             Panel::View => {
-                let width = 304.0;
+                let width = 240.0;
                 let left_x = platform::titlebar_left_inset(
                     cfg!(target_os = "macos"),
                     window.is_fullscreen(),
                     self.sidebar,
                     false,
                 );
-                let anchor = point(px(left_x), px(44.));
+                let anchor = point(px(left_x), px(42.));
                 let (source, reading) = if let Some(writer) = self.active_writer() {
                     let w = writer.read(cx);
                     (w.editor.source_mode(), w.read_only)
@@ -657,6 +667,8 @@ impl Workbench {
                     interactive,
                     make_dismiss(),
                 )
+                .headerless()
+                .compact()
                 .on_key_down(make_menu_keys(true));
 
                 for (index, label, ic, checked) in [
@@ -681,6 +693,7 @@ impl Workbench {
                 ] {
                     menu = menu.child(
                         UiMenuRow::new(("mode", index), label, p)
+                            .compact()
                             .icon(ic)
                             .shortcut(if index == 1 {
                                 platform::shift_shortcut("M")
@@ -704,6 +717,7 @@ impl Workbench {
                             crate::i18n::t(self.prefs.language).fullscreen_immersive,
                             p,
                         )
+                        .compact()
                         .icon("focus")
                         .shortcut("F11")
                         .checked(self.focus_mode)
@@ -720,6 +734,7 @@ impl Workbench {
                             crate::i18n::t(self.prefs.language).menu_paragraph_focus,
                             p,
                         )
+                        .compact()
                         .icon("focus")
                         .shortcut("F8")
                         .checked(self.paragraph_focus)
@@ -736,6 +751,7 @@ impl Workbench {
                             crate::i18n::t(self.prefs.language).typewriter_center_mode,
                             p,
                         )
+                        .compact()
                         .icon("edit")
                         .shortcut("F9")
                         .checked(self.typewriter)
@@ -752,6 +768,7 @@ impl Workbench {
                             crate::i18n::t(self.prefs.language).insert_block_ellipsis,
                             p,
                         )
+                        .compact()
                         .icon("plus")
                         .shortcut("/")
                         .highlighted(highlighted == Some(6))
@@ -764,6 +781,7 @@ impl Workbench {
                             crate::i18n::t(self.prefs.language).menu_command_palette,
                             p,
                         )
+                        .compact()
                         .icon("search")
                         .shortcut(platform::shortcut("P"))
                         .highlighted(highlighted == Some(7))
@@ -773,15 +791,19 @@ impl Workbench {
                     .separator(p)
                     .child(
                         UiMenuRow::new(
-                            "menu-export-html",
-                            crate::i18n::t(self.prefs.language).export_themed_html,
+                            "menu-export",
+                            crate::i18n::t(self.prefs.language).menu_export,
                             p,
                         )
-                        .icon("read")
-                        .shortcut(platform::shift_shortcut("E"))
-                        .highlighted(highlighted == Some(8))
+                        .compact()
+                        .icon("export")
+                        .submenu(true)
+                        .highlighted(highlighted == Some(8) || self.view_export_submenu)
                         .on_hover(hover_sync(8))
-                        .on_click(cx.listener(|s, _, w, c| s.export_html(w, c))),
+                        .on_click(cx.listener(|s, _, _, c| {
+                            s.view_export_submenu = !s.view_export_submenu;
+                            c.notify();
+                        })),
                     )
                     .child(
                         UiMenuRow::new(
@@ -789,6 +811,7 @@ impl Workbench {
                             crate::i18n::t(self.prefs.language).fmt_save_doc,
                             p,
                         )
+                        .compact()
                         .icon("save")
                         .shortcut(platform::shortcut("S"))
                         .highlighted(highlighted == Some(9))
@@ -804,6 +827,7 @@ impl Workbench {
                             crate::i18n::t(self.prefs.language).menu_save_all,
                             p,
                         )
+                        .compact()
                         .icon("save")
                         .shortcut(platform::alt_shortcut("S"))
                         .highlighted(highlighted == Some(10))
@@ -819,6 +843,7 @@ impl Workbench {
                             crate::i18n::t(self.prefs.language).open_doc_ellipsis,
                             p,
                         )
+                        .compact()
                         .icon("folder")
                         .shortcut(platform::shortcut("O"))
                         .highlighted(highlighted == Some(11))
@@ -831,6 +856,7 @@ impl Workbench {
                             crate::i18n::t(self.prefs.language).save_as_ellipsis,
                             p,
                         )
+                        .compact()
                         .icon("save")
                         .shortcut(platform::shift_shortcut("S"))
                         .highlighted(highlighted == Some(12))
@@ -843,13 +869,77 @@ impl Workbench {
                             crate::i18n::t(self.prefs.language).recent_ellipsis,
                             p,
                         )
+                        .compact()
                         .icon("recovery")
                         .highlighted(highlighted == Some(13))
                         .on_hover(hover_sync(13))
                         .on_click(cx.listener(|s, _, w, c| s.show_panel(Panel::Recent, w, c))),
                     );
 
-                menu.into_any_element()
+                let submenu_el = if self.view_export_submenu {
+                    let sub_w = 244.0_f32;
+                    let sub_left = (f32::from(anchor.x) + width - 2.0)
+                        .min((f32::from(viewport.width) - sub_w - 8.0).max(8.0));
+                    // UiPopover clamps top to >= 48px; 8 compact rows (28px) + 2 separators (9px) + 10 gaps (1px) = 252px.
+                    let clamped_y = f32::from(anchor.y).max(48.0);
+                    let sub_top =
+                        (clamped_y + 252.0).min((f32::from(viewport.height) - 76.0).max(8.0));
+                    let t = crate::i18n::t(self.prefs.language);
+                    Some(
+                        div()
+                            .id("menu-export-submenu-bridge")
+                            .absolute()
+                            .left(px(sub_left))
+                            .top(px(sub_top))
+                            .pl(px(5.))
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+                            .child(
+                                div()
+                                    .w(px(sub_w))
+                                    .p(px(4.))
+                                    .rounded(px(9.))
+                                    .bg(rgb(p.paper))
+                                    .border_1()
+                                    .border_color(Hsla {
+                                        a: 0.85,
+                                        ..rgb(p.edge).into()
+                                    })
+                                    .shadow_lg()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .child(
+                                        UiMenuRow::new("submenu-export-pdf", t.menu_export_pdf, p)
+                                            .compact()
+                                            .icon("file")
+                                            .on_click(
+                                                cx.listener(|s, _, w, c| s.open_export_pdf(w, c)),
+                                            ),
+                                    )
+                                    .child(
+                                        UiMenuRow::new(
+                                            "submenu-export-html",
+                                            t.export_themed_html,
+                                            p,
+                                        )
+                                        .compact()
+                                        .icon("read")
+                                        .shortcut(platform::shift_shortcut("E"))
+                                        .on_click(cx.listener(|s, _, w, c| s.export_html(w, c))),
+                                    ),
+                            ),
+                    )
+                } else {
+                    None
+                };
+
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(menu)
+                    .when_some(submenu_el, |d, sub| d.child(sub))
+                    .into_any_element()
             }
 
             Panel::Format => {
@@ -2294,6 +2384,257 @@ impl Workbench {
                     ),
             )
             .into_any_element(),
+
+            Panel::ExportPdf => {
+                use crate::export::{PdfColorMode, PdfMargin, PdfPageSize};
+                let t = crate::i18n::t(self.prefs.language);
+                let cfg = self.pdf_export_config;
+
+                let pill_btn = |id: &'static str, label: &'static str, active: bool| {
+                    div()
+                        .id(id)
+                        .h(px(28.))
+                        .px(px(12.))
+                        .rounded(px(6.5))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.5))
+                        .font_weight(if active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .bg(if active { rgb(p.paper) } else { rgb(p.rail) })
+                        .text_color(rgb(if active { p.ink } else { p.muted }))
+                        .border_1()
+                        .border_color(if active { rgb(p.edge) } else { rgb(p.rail) })
+                        .hover(move |s| {
+                            if active {
+                                s
+                            } else {
+                                s.text_color(rgb(p.ink)).bg(rgb(p.hover))
+                            }
+                        })
+                        .child(label)
+                };
+
+                let setting_row = |label: &'static str, control: AnyElement| {
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(p.ink))
+                                .child(label),
+                        )
+                        .child(control)
+                };
+
+                let page_size_ctrl = div()
+                    .p(px(2.))
+                    .rounded(px(8.))
+                    .bg(rgb(p.rail))
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(
+                        pill_btn("pdf-size-a4", "A4", cfg.page_size == PdfPageSize::A4).on_click(
+                            cx.listener(|s, _, _, c| {
+                                s.pdf_export_config.page_size = PdfPageSize::A4;
+                                c.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        pill_btn(
+                            "pdf-size-letter",
+                            "Letter",
+                            cfg.page_size == PdfPageSize::Letter,
+                        )
+                        .on_click(cx.listener(|s, _, _, c| {
+                            s.pdf_export_config.page_size = PdfPageSize::Letter;
+                            c.notify();
+                        })),
+                    )
+                    .into_any_element();
+
+                let color_ctrl = div()
+                    .p(px(2.))
+                    .rounded(px(8.))
+                    .bg(rgb(p.rail))
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(
+                        pill_btn(
+                            "pdf-color-light",
+                            t.pdf_color_light,
+                            cfg.color_mode == PdfColorMode::LightPrint,
+                        )
+                        .on_click(cx.listener(|s, _, _, c| {
+                            s.pdf_export_config.color_mode = PdfColorMode::LightPrint;
+                            c.notify();
+                        })),
+                    )
+                    .child(
+                        pill_btn(
+                            "pdf-color-theme",
+                            t.pdf_color_theme,
+                            cfg.color_mode == PdfColorMode::MatchTheme,
+                        )
+                        .on_click(cx.listener(|s, _, _, c| {
+                            s.pdf_export_config.color_mode = PdfColorMode::MatchTheme;
+                            c.notify();
+                        })),
+                    )
+                    .into_any_element();
+
+                let margin_ctrl = div()
+                    .p(px(2.))
+                    .rounded(px(8.))
+                    .bg(rgb(p.rail))
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(
+                        pill_btn(
+                            "pdf-margin-compact",
+                            t.pdf_margin_compact,
+                            cfg.margin == PdfMargin::Compact,
+                        )
+                        .on_click(cx.listener(|s, _, _, c| {
+                            s.pdf_export_config.margin = PdfMargin::Compact;
+                            c.notify();
+                        })),
+                    )
+                    .child(
+                        pill_btn(
+                            "pdf-margin-normal",
+                            t.pdf_margin_normal,
+                            cfg.margin == PdfMargin::Normal,
+                        )
+                        .on_click(cx.listener(|s, _, _, c| {
+                            s.pdf_export_config.margin = PdfMargin::Normal;
+                            c.notify();
+                        })),
+                    )
+                    .child(
+                        pill_btn(
+                            "pdf-margin-wide",
+                            t.pdf_margin_wide,
+                            cfg.margin == PdfMargin::Wide,
+                        )
+                        .on_click(cx.listener(|s, _, _, c| {
+                            s.pdf_export_config.margin = PdfMargin::Wide;
+                            c.notify();
+                        })),
+                    )
+                    .into_any_element();
+
+                UiDialog::new(
+                    t.pdf_export_title,
+                    p,
+                    self.panel_focus.clone(),
+                    progress,
+                    interactive,
+                    make_dismiss(),
+                )
+                .width(440.0)
+                .body_child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(rgb(p.muted))
+                                .child(t.pdf_export_subtitle),
+                        )
+                        .child(setting_row(t.pdf_page_size, page_size_ctrl))
+                        .child(setting_row(t.pdf_color_mode, color_ctrl))
+                        .child(setting_row(t.pdf_margin, margin_ctrl)),
+                )
+                .footer_right(
+                    UiButton::new("pdf-cancel", t.cancel, p)
+                        .tone(ButtonTone::Secondary)
+                        .scale(ButtonScale::Lg)
+                        .on_click(cx.listener(|s, _, w, c| s.dismiss(w, c))),
+                )
+                .footer_right(
+                    UiButton::new("pdf-confirm", t.pdf_export_confirm, p)
+                        .tone(ButtonTone::Primary)
+                        .scale(ButtonScale::Lg)
+                        .on_click(cx.listener(|s, _, w, c| s.run_export_pdf(w, c))),
+                )
+                .into_any_element()
+            }
+
+            Panel::ImageUploadFailed { error, tab_id } => {
+                let t = crate::i18n::t(self.prefs.language);
+                UiDialog::new(
+                    t.img_upload_failed_title,
+                    p,
+                    self.panel_focus.clone(),
+                    progress,
+                    interactive,
+                    make_dismiss(),
+                )
+                .tone(DialogTone::Danger)
+                .width(464.0)
+                .body_child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .line_height(px(20.))
+                                .text_color(rgb(p.ink))
+                                .child(error),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(18.))
+                                .text_color(rgb(p.muted))
+                                .child(t.img_upload_failed_hint),
+                        ),
+                )
+                .footer_left(
+                    UiButton::new("img-fail-settings", t.img_upload_open_settings, p)
+                        .tone(ButtonTone::Secondary)
+                        .scale(ButtonScale::Lg)
+                        .on_click(cx.listener(|s, _, w, c| s.open_media_settings(w, c))),
+                )
+                .footer_right(
+                    UiButton::new("img-fail-cancel", t.cancel, p)
+                        .tone(ButtonTone::Secondary)
+                        .scale(ButtonScale::Lg)
+                        .on_click(cx.listener(|s, _, w, c| s.dismiss(w, c))),
+                )
+                .footer_right(
+                    UiButton::new("img-fail-local", t.img_upload_save_local, p)
+                        .tone(ButtonTone::Primary)
+                        .scale(ButtonScale::Lg)
+                        .on_click(
+                            cx.listener(move |s, _, w, c| {
+                                s.save_failed_image_locally(tab_id, w, c)
+                            }),
+                        ),
+                )
+                .into_any_element()
+            }
 
             Panel::Error(message) => {
                 let can_retry = self.session_error.is_some() && self.journal.is_some();

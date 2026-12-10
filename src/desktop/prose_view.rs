@@ -21,12 +21,43 @@ use gpui_kit::{
         ActiveTheme, Selectable, Sizable,
         button::{Button, ButtonVariants},
         color_picker::ColorPicker,
+        scroll::ScrollableElement,
     },
     prelude::*,
     *,
 };
 use serde_json::{Value, json};
 use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
+
+#[derive(IntoElement)]
+struct CodeHorizontalScroll {
+    id: ElementId,
+    content: Div,
+}
+
+impl RenderOnce for CodeHorizontalScroll {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let handle = window
+            .use_keyed_state(self.id.clone(), cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .id(self.id)
+                    .w_full()
+                    .flex()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&handle)
+                    .child(self.content.flex_shrink_0()),
+            )
+            .horizontal_scrollbar(&handle)
+    }
+}
 
 /// Measured layout entry for one rendered ProseMirror textblock (paragraph,
 /// heading, code block, or paragraph inside a table cell / list item).
@@ -471,6 +502,7 @@ struct TextBlockElement {
     base_weight: FontWeight,
     is_code: bool,
     soft_wrap: bool,
+    gutter_width: Pixels,
     dimmed: bool,
     align: TextAlign,
     text_color: Hsla,
@@ -521,6 +553,7 @@ impl Element for TextBlockElement {
         let base_weight = self.base_weight;
         let is_code = self.is_code;
         let soft_wrap = self.soft_wrap;
+        let gutter_width = self.gutter_width;
         let dimmed = self.dimmed;
         let text_color = self.text_color;
         let view = self.writer.read(cx);
@@ -545,8 +578,9 @@ impl Element for TextBlockElement {
 
         let mut style = Style::default();
         if is_code && !soft_wrap {
-            // Leave width Auto so Taffy honors the measured `max_line_w` inside
-            // `.overflow_x_scroll()`, while still filling at least 100% width.
+            // Leave width Auto and disable flex shrinking so Taffy honors the measured
+            // `max_line_w` inside `.overflow_x_scroll()`, while filling at least 100% width.
+            style.flex_shrink = 0.0;
             style.min_size.width = relative(1.).into();
         } else {
             style.size.width = relative(1.).into();
@@ -562,10 +596,11 @@ impl Element for TextBlockElement {
                     AvailableSpace::MaxContent => px(640.),
                 })
                 .max(px(24.));
+            let content_width = (width - gutter_width).max(px(24.));
             let wrap_width = if is_code && !soft_wrap {
                 None
             } else {
-                Some(width)
+                Some(content_width)
             };
 
             let base_family = if is_code {
@@ -609,7 +644,7 @@ impl Element for TextBlockElement {
                         u16_range: 0..0,
                         pills: Vec::new(),
                         shape: Rc::new(shape),
-                        origin: point(px(0.), top),
+                        origin: point(gutter_width, top),
                         height: h,
                     });
                     top += h;
@@ -796,7 +831,7 @@ impl Element for TextBlockElement {
                                 u16_range: u16_cursor..u16_cursor + line_u16,
                                 pills: std::mem::take(&mut line_pills),
                                 shape: Rc::new(shape),
-                                origin: point(px(0.), top),
+                                origin: point(gutter_width, top),
                                 height: h,
                             });
                             top += h;
@@ -1910,6 +1945,7 @@ fn render_math_editor_card(
                     base_weight: FontWeight::NORMAL,
                     is_code: true,
                     soft_wrap: true,
+                    gutter_width: px(0.),
                     dimmed,
                     align: TextAlign::Left,
                     text_color: rgb(p.ink).into(),
@@ -3267,6 +3303,7 @@ fn render_block_node(
                     base_weight: weight,
                     is_code: false,
                     soft_wrap: true,
+                    gutter_width: px(0.),
                     dimmed,
                     align: TextAlign::Left,
                     text_color: heading_color,
@@ -3393,6 +3430,7 @@ fn render_block_node(
                     base_weight,
                     is_code: false,
                     soft_wrap: true,
+                    gutter_width: px(0.),
                     dimmed,
                     align: TextAlign::Left,
                     text_color,
@@ -3920,7 +3958,7 @@ fn render_block_node(
             });
             let copy_text = text.clone();
 
-            // Subtle line numbers gutter
+            // Subtle line numbers gutter (pinned on the left while code scrolls horizontally)
             let mut gutter = div()
                 .w(px(32.))
                 .pr(px(10.))
@@ -4063,14 +4101,11 @@ fn render_block_node(
                         .flex()
                         .items_start()
                         .when(!soft_wrap, |d| d.child(gutter))
-                        .child(
+                        .child(if soft_wrap {
                             div()
                                 .id(("code-scroll", block_id))
                                 .flex_1()
                                 .min_w_0()
-                                .when(!soft_wrap, |d| {
-                                    d.overflow_x_scroll().restrict_scroll_to_axis()
-                                })
                                 .child(TextBlockElement {
                                     writer: cx.entity(),
                                     layout: writer.prose_layout.clone(),
@@ -4083,12 +4118,37 @@ fn render_block_node(
                                     line_height,
                                     base_weight: FontWeight::NORMAL,
                                     is_code: true,
-                                    soft_wrap,
+                                    soft_wrap: true,
+                                    gutter_width: px(0.),
+                                    dimmed,
+                                    align: TextAlign::Left,
+                                    text_color: rgb(p.ink).into(),
+                                })
+                                .into_any_element()
+                        } else {
+                            CodeHorizontalScroll {
+                                id: ("code-scroll", block_id).into(),
+                                content: div().pb(px(10.)).child(TextBlockElement {
+                                    writer: cx.entity(),
+                                    layout: writer.prose_layout.clone(),
+                                    content_start,
+                                    content_end,
+                                    text,
+                                    runs_spec,
+                                    placeholder: Some(crate::i18n::current().ph_code_empty.into()),
+                                    font_size,
+                                    line_height,
+                                    base_weight: FontWeight::NORMAL,
+                                    is_code: true,
+                                    soft_wrap: false,
+                                    gutter_width: px(0.),
                                     dimmed,
                                     align: TextAlign::Left,
                                     text_color: rgb(p.ink).into(),
                                 }),
-                        ),
+                            }
+                            .into_any_element()
+                        }),
                 )
                 .into_any_element()
         }

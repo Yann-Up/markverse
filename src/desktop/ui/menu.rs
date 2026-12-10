@@ -197,6 +197,7 @@ pub(crate) struct UiMenuRow {
     palette: Palette,
     density: MenuRowDensity,
     checked: bool,
+    submenu: bool,
     highlighted: bool,
     danger: bool,
     disabled: bool,
@@ -216,6 +217,7 @@ impl UiMenuRow {
             palette,
             density: MenuRowDensity::Standard,
             checked: false,
+            submenu: false,
             highlighted: false,
             danger: false,
             disabled: false,
@@ -246,6 +248,11 @@ impl UiMenuRow {
 
     pub fn checked(mut self, checked: bool) -> Self {
         self.checked = checked;
+        self
+    }
+
+    pub fn submenu(mut self, has_submenu: bool) -> Self {
+        self.submenu = has_submenu;
         self
     }
 
@@ -385,6 +392,17 @@ impl RenderOnce for UiMenuRow {
                 .when_some(self.shortcut, |d, key| {
                     let kbd = UiKbd::new(key, p).active(active_vis);
                     d.child(if compact_kbd { kbd.compact() } else { kbd })
+                })
+                .when(self.submenu, |d| {
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(rgb(if active_vis { p.accent } else { p.muted }))
+                            .child(icon("chevron-right").with_size(px(13.))),
+                    )
                 })
                 .when_some(hover, |d, handler| {
                     d.on_hover(move |hovered, w, c| handler(hovered, w, c))
