@@ -8051,6 +8051,7 @@ fn render_inline_ai_panel(
                                 .id("inline-ai-stop")
                                 .h(px(24.))
                                 .px(px(8.))
+                                .flex_shrink_0()
                                 .rounded_full()
                                 .cursor_pointer()
                                 .flex()
@@ -8073,21 +8074,43 @@ fn render_inline_ai_panel(
             let rt = writer.inline_ai_refine_morph_t(cx);
             let pulse = (rt * std::f32::consts::PI).sin();
             let is_morphing = rt > 0.001 && rt < 0.999;
-            let actions_w: f32 = if session.is_draft() { 296.0 } else { 392.0 };
-            let refine_w: f32 = 456.0;
+            let t = crate::i18n::current();
+            let est_label_w = |s: &str| -> f32 {
+                s.chars()
+                    .map(|ch| if ch.is_ascii() { 7.4 } else { 12.6 })
+                    .sum()
+            };
+            let actions_w: f32 = {
+                // Accept (px 12*2 + icon 12 + gap 5) + Retry (px 9*2 + icon 11.5 + gap 4)
+                // + Refine (px 9*2 + icon 11 + gap 4) + Reject (px 9*2 + icon 11 + gap 4)
+                // + optional Append (px 10*2) & Diff (px 9*2) + hairline + gaps + shell px(6)*2.
+                let mut w = 14.0
+                    + (41.0 + est_label_w(t.inline_ai_accept))
+                    + (33.5 + est_label_w(t.inline_ai_retry_variant))
+                    + (33.0 + est_label_w(t.inline_ai_refine))
+                    + (33.0 + est_label_w(t.ai_proposal_reject))
+                    + 20.0;
+                if !session.is_draft() {
+                    w += (20.0 + est_label_w(t.inline_ai_append))
+                        + (18.0 + est_label_w(t.inline_ai_diff))
+                        + 6.0;
+                }
+                w.max(if session.is_draft() { 296.0 } else { 392.0 })
+            };
+            let refine_w: f32 = actions_w.max(456.0);
             let capsule_w = actions_w + (refine_w - actions_w) * rt;
             let act_stage_w = actions_w - 14.0;
             let refine_stage_w = refine_w - 14.0;
             let act_alpha = (1.0 - rt * 1.55).clamp(0.0, 1.0);
             let ref_alpha = ((rt - 0.12) / 0.88).clamp(0.0, 1.0);
 
-            let build_actions = |cx: &mut Context<Writer>| {
+            let build_actions = |fixed_w: Option<f32>, cx: &mut Context<Writer>| {
                 div()
-                    .w(px(act_stage_w))
-                    .flex_shrink_0()
+                    .when_some(fixed_w, |d, w| d.w(px(w)).flex_shrink_0())
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(4.))
                     .child(
                         div()
                             .flex()
@@ -8374,7 +8397,7 @@ fn render_inline_ai_panel(
             };
 
             let mut shell = div()
-                .w(px(capsule_w))
+                .when(is_morphing || rt > 0.001, |d| d.w(px(capsule_w)))
                 .max_w_full()
                 .min_h(px(40.))
                 .px(px(6.))
@@ -8397,7 +8420,7 @@ fn render_inline_ai_panel(
                 .items_start();
 
             if !is_morphing && rt <= 0.001 {
-                shell = shell.child(div().mt(px(1.)).child(build_actions(cx)));
+                shell = shell.child(div().mt(px(1.)).child(build_actions(None, cx)));
             } else if !is_morphing {
                 shell = shell.child(div().flex_1().min_w_0().child(build_refine_row(None, cx)));
             } else {
@@ -8423,7 +8446,7 @@ fn render_inline_ai_panel(
                             .top(px(1.))
                             .left(px(-30.0 * rt))
                             .opacity(act_alpha)
-                            .child(build_actions(cx)),
+                            .child(build_actions(Some(act_stage_w), cx)),
                     );
                 }
                 shell = shell.child(stage);
