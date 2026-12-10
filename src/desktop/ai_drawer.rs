@@ -175,33 +175,87 @@ impl Workbench {
         c.notify();
     }
 
-    /// Keep the auto-attached `ActiveDocument` chip in sync when switching or creating tabs,
-    /// and close any stale Diff Review Drawer belonging to a previous tab.
+    /// Reconcile the auto-attached `ActiveDocument` chip against the live active tab.
     ///
-    /// When `attach_if_missing` is `true` (on tab switch), switching from an empty tab back to
-    /// a non-empty file automatically restores its `ActiveDocument` chip. When `false` (right
-    /// before sending), a manually dismissed chip on the current tab stays dismissed.
-    pub(super) fn sync_ai_active_document(
-        &mut self,
-        attach_if_missing: bool,
-        c: &mut Context<Self>,
-    ) {
-        let active_id = self.active_tab().map(|t| format!("tab:{}", t.id));
-        let has_matching = self.ai_chat.attachments.iter().any(|a| {
-            a.kind == ContextKind::ActiveDocument && active_id.as_deref() == Some(a.id.as_str())
+    /// Runs O(1) at the top of `Workbench::render` (never calls `c.notify()`) so every tab
+    /// transition — opening from Recent Files, Sidebar, Command Palette, switching tabs,
+    /// closing all tabs to the Welcome screen, Save-As renaming, or changing UI language —
+    /// stays 100% in sync while still honoring manual `×` dismissal on the current tab.
+    pub(super) fn reconcile_ai_active_document(&mut self, c: &Context<Self>) {
+        let lang = self.prefs.language;
+        let Some(tab) = self.active_tab() else {
+            if self.ai_last_active_tab.is_some()
+                || self
+                    .ai_chat
+                    .attachments
+                    .iter()
+                    .any(|a| a.kind == ContextKind::ActiveDocument)
+            {
+                self.ai_chat
+                    .attachments
+                    .retain(|a| a.kind != ContextKind::ActiveDocument);
+                self.ai_review_pane = None;
+                self.ai_last_active_tab = None;
+            }
+            return;
+        };
+
+        let tab_id = tab.id;
+        let tab_name = tab.name.clone();
+        let tab_path = tab.path.clone();
+        let has_content = !tab
+            .writer
+            .read(c)
+            .editor
+            .document
+            .source()
+            .trim()
+            .is_empty();
+
+        let prev = self.ai_last_active_tab.as_ref();
+        let same_tab = prev.is_some_and(|(id, _, _, _)| *id == tab_id);
+        let became_non_empty = prev.is_some_and(|(id, _, _, prev_non_empty)| {
+            *id == tab_id && !*prev_non_empty && has_content
         });
-        let has_stale = self.ai_chat.attachments.iter().any(|a| {
-            a.kind == ContextKind::ActiveDocument && active_id.as_deref() != Some(a.id.as_str())
+        let same_meta = prev.is_some_and(|(id, name, l, prev_non_empty)| {
+            *id == tab_id && name == &tab_name && *l == lang && *prev_non_empty == has_content
         });
-        if has_stale {
+        if same_meta {
+            return;
+        }
+
+        let label = crate::i18n::t(lang).ai_ctx_doc_label(&tab_name);
+        if !same_tab || became_non_empty {
+            let content = tab.writer.read(c).editor.document.source().to_owned();
             self.ai_chat
                 .attachments
                 .retain(|a| a.kind != ContextKind::ActiveDocument);
-            self.ai_review_pane = None;
+            if !same_tab {
+                self.ai_review_pane = None;
+            }
+            if has_content {
+                self.ai_chat.add_attachment(ChatAttachment {
+                    id: format!("tab:{tab_id}"),
+                    kind: ContextKind::ActiveDocument,
+                    label,
+                    path: tab_path,
+                    content,
+                });
+            }
+        } else if !has_content {
+            self.ai_chat
+                .attachments
+                .retain(|a| a.kind != ContextKind::ActiveDocument);
+        } else {
+            // Same tab, but renamed (Save As) or UI language switched: update existing chip if present.
+            for att in &mut self.ai_chat.attachments {
+                if att.kind == ContextKind::ActiveDocument && att.id == format!("tab:{tab_id}") {
+                    att.label = label.clone();
+                    att.path = tab_path.clone();
+                }
+            }
         }
-        if has_stale || (attach_if_missing && !has_matching) {
-            self.attach_active_document_to_chat(c);
-        }
+        self.ai_last_active_tab = Some((tab_id, tab_name, lang, has_content));
     }
 
     pub(super) fn attach_active_selection_to_chat(&mut self, c: &mut Context<Self>) {
@@ -325,7 +379,7 @@ impl Workbench {
 
         // Refresh live content for any attached open tabs and snapshot all open tabs
         // so read-only workspace tools can inspect open/unsaved documents even without a folder.
-        self.sync_ai_active_document(false, c);
+        self.reconcile_ai_active_document(c);
         let open_tabs: Vec<OpenTabDoc> = self
             .tabs
             .iter()

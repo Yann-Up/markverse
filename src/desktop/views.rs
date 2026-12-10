@@ -3062,6 +3062,7 @@ impl Workbench {
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_window_title(window, cx);
+        self.reconcile_ai_active_document(cx);
         let vp_w = f32::from(window.viewport_size().width);
         if (vp_w - self.last_viewport_w).abs() > 1.0 {
             self.last_viewport_w = vp_w;

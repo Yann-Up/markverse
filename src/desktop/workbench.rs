@@ -298,6 +298,7 @@ pub struct Workbench {
     pub(super) ai_model_picker_open: bool,
     pub(super) ai_send_picker_open: bool,
     pub(super) ai_review_pane: Option<(u64, crate::ai::ProposalViewMode)>,
+    pub(super) ai_last_active_tab: Option<(usize, String, crate::preferences::UiLanguage, bool)>,
     pub(super) ai_chat: crate::ai::ChatConversation,
     pub(super) ai_chat_input: Entity<TextareaState>,
     pub(super) ai_chat_scroll: ScrollHandle,
@@ -867,6 +868,7 @@ impl Workbench {
             ai_model_picker_open: false,
             ai_send_picker_open: false,
             ai_review_pane: None,
+            ai_last_active_tab: None,
             ai_chat: crate::ai::ChatConversation::new(),
             ai_chat_input,
             ai_chat_scroll: ScrollHandle::new(),
@@ -1312,7 +1314,6 @@ impl Workbench {
         self.cancel_input(w, c);
         self.toc_collapsed.clear();
         self.active = index;
-        self.sync_ai_active_document(true, c);
         if let Some(path) = self.tabs.get(index).and_then(|t| t.path.clone()) {
             self.remember(&path, c);
         }
