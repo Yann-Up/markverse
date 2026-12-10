@@ -1914,6 +1914,66 @@ impl I18n {
         }
     }
 
+    pub fn sc_sheet_title(self) -> &'static str {
+        match self.0 {
+            UiLanguage::ZhCn => "快捷键速查",
+            UiLanguage::ZhTw => "快速鍵速查",
+            UiLanguage::En => "Keyboard Shortcuts",
+            UiLanguage::Ja => "キーボードショートカット",
+            UiLanguage::Ko => "단축키 빠른 보기",
+        }
+    }
+
+    pub fn sc_sheet_customize_btn(self) -> &'static str {
+        match self.0 {
+            UiLanguage::ZhCn => "自定义快捷键",
+            UiLanguage::ZhTw => "自訂快速鍵",
+            UiLanguage::En => "Customize",
+            UiLanguage::Ja => "カスタマイズ",
+            UiLanguage::Ko => "사용자 지정",
+        }
+    }
+
+    pub fn sc_sheet_grp_workspace(self) -> &'static str {
+        match self.0 {
+            UiLanguage::ZhCn => "文件与窗口",
+            UiLanguage::ZhTw => "檔案與視窗",
+            UiLanguage::En => "Files & Window",
+            UiLanguage::Ja => "ファイルとウィンドウ",
+            UiLanguage::Ko => "파일 및 창",
+        }
+    }
+
+    pub fn sc_sheet_grp_ai_view(self) -> &'static str {
+        match self.0 {
+            UiLanguage::ZhCn => "AI 伴写与视图",
+            UiLanguage::ZhTw => "AI 伴寫與檢視",
+            UiLanguage::En => "AI & View",
+            UiLanguage::Ja => "AI と表示",
+            UiLanguage::Ko => "AI 및 보기",
+        }
+    }
+
+    pub fn sc_sheet_grp_format(self) -> &'static str {
+        match self.0 {
+            UiLanguage::ZhCn => "排版与格式",
+            UiLanguage::ZhTw => "排版與格式",
+            UiLanguage::En => "Formatting & Blocks",
+            UiLanguage::Ja => "書式とブロック",
+            UiLanguage::Ko => "서식 및 블록",
+        }
+    }
+
+    pub fn sc_sheet_grp_edit(self) -> &'static str {
+        match self.0 {
+            UiLanguage::ZhCn => "编辑、块操作与导航",
+            UiLanguage::ZhTw => "編輯、區塊操作與導覽",
+            UiLanguage::En => "Editing & Navigation",
+            UiLanguage::Ja => "編集とナビゲーション",
+            UiLanguage::Ko => "편집 및 탐색",
+        }
+    }
+
     pub fn recovery_write_failed_dialog(self, err: &str) -> String {
         match self.0 {
             UiLanguage::ZhCn => format!(

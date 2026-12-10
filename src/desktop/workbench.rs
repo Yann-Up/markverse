@@ -60,6 +60,7 @@ impl TabState {
 #[derive(Clone, PartialEq)]
 pub(super) enum Panel {
     Appearance,
+    ShortcutsHelp,
     View,
     Format,
     Close {
@@ -4511,6 +4512,12 @@ accent = "#88c0d0"
                 if mac { "⌘," } else { "Ctrl+," },
                 CommandAction::OpenAppearance,
             ),
+            (
+                "list",
+                t.sc_sheet_title(),
+                if mac { "⌘/" } else { "Ctrl+/" },
+                CommandAction::OpenShortcutsHelp,
+            ),
         ];
         for (ic, title, hint, action) in commands {
             items.push(CommandItem {
@@ -4693,6 +4700,9 @@ accent = "#88c0d0"
                 self.settings_tab = 0;
                 self.show_panel(Panel::Appearance, w, c);
             }
+            CommandAction::OpenShortcutsHelp => {
+                self.show_panel(Panel::ShortcutsHelp, w, c);
+            }
             CommandAction::SetPalette(idx) => {
                 self.set_palette(idx, w, c);
                 self.focus_writer(w, c);
@@ -4770,6 +4780,7 @@ pub(super) enum CommandAction {
     ToggleToolbar,
     ToggleSource,
     OpenAppearance,
+    OpenShortcutsHelp,
     SetPalette(usize),
     SetAppearance(AppearanceMode),
 }

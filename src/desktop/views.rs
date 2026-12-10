@@ -3422,6 +3422,13 @@ impl Render for Workbench {
             .on_action(cx.listener(|s, _: &ZoomReset, _, c| {
                 s.reset_prose_size(c);
             }))
+            .on_action(cx.listener(|s, _: &ToggleShortcutsHelp, w, c| {
+                if matches!(s.panel, Some(Panel::ShortcutsHelp)) {
+                    s.dismiss(w, c);
+                } else {
+                    s.show_panel(Panel::ShortcutsHelp, w, c);
+                }
+            }))
             .on_action(cx.listener(|s, _: &ToggleSidebar, _, c| {
                 s.sidebar = !s.sidebar;
                 if s.sidebar && s.focus_mode {

@@ -57,7 +57,8 @@ actions!(
         ExportPdf,
         ZoomIn,
         ZoomOut,
-        ZoomReset
+        ZoomReset,
+        ToggleShortcutsHelp
     ]
 );
 
@@ -102,6 +103,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-=", ZoomIn, Some("MarkVerse")),
         KeyBinding::new("cmd--", ZoomOut, Some("MarkVerse")),
         KeyBinding::new("cmd-shift-0", ZoomReset, Some("MarkVerse")),
+        KeyBinding::new("cmd-/", ToggleShortcutsHelp, Some("MarkVerse")),
     ]);
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
@@ -128,6 +130,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-=", ZoomIn, Some("MarkVerse")),
         KeyBinding::new("ctrl--", ZoomOut, Some("MarkVerse")),
         KeyBinding::new("ctrl-shift-0", ZoomReset, Some("MarkVerse")),
+        KeyBinding::new("ctrl-/", ToggleShortcutsHelp, Some("MarkVerse")),
     ]);
     cx.bind_keys([
         KeyBinding::new("f8", ToggleParagraphFocus, Some("MarkVerse")),
@@ -732,6 +735,7 @@ mod shortcut_tests {
             "cmd-=",
             "cmd--",
             "cmd-shift-0",
+            "cmd-/",
             "cmd-q",
         ];
         let win_app = [
@@ -758,6 +762,7 @@ mod shortcut_tests {
             "ctrl-=",
             "ctrl--",
             "ctrl-shift-0",
+            "ctrl-/",
             "ctrl-q",
         ];
 

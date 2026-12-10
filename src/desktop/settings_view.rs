@@ -4157,4 +4157,501 @@ impl Workbench {
             .child(modal)
             .into_any_element()
     }
+
+    /// Lightweight, scannable 2×2 Keyboard Shortcuts Cheat Sheet modal (`Cmd/Ctrl + /`).
+    /// Strictly OS-specific, aligned horizontally across bands, sized to fit on a single
+    /// screen without scrollbars on normal desktops, and linked to Settings → Shortcuts.
+    pub(super) fn shortcuts_help_modal(
+        &self,
+        progress: f32,
+        interactive: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.p();
+        let fp = p.floating();
+        let t = crate::i18n::t(self.prefs.language);
+        let fmt = crate::preferences::format_shortcut_display;
+        let is_mac = cfg!(target_os = "macos");
+        let is_zh = matches!(self.prefs.language, UiLanguage::ZhCn | UiLanguage::ZhTw);
+
+        let viewport = window.viewport_size();
+        let modal_w = (viewport.width - px(48.)).min(px(760.)).max(px(360.));
+        let max_h = (viewport.height - px(48.)).min(px(680.)).max(px(320.));
+        let shift = (1.0 - progress) * 10.0;
+        let narrow = modal_w < px(620.);
+
+        let os_badge = if is_mac {
+            "macOS"
+        } else if cfg!(target_os = "windows") {
+            "Windows"
+        } else {
+            "Linux"
+        };
+
+        let eff = |id: &str| fmt(&self.effective_shortcut(id));
+        let k = |win_k: &str, mac_k: &str| fmt(if is_mac { mac_k } else { win_k });
+
+        let render_section = |title: &str, rows: Vec<(String, String)>| -> Div {
+            let mut col = div().w_full().flex().flex_col().gap(px(1.)).child(
+                div()
+                    .w_full()
+                    .pb(px(4.))
+                    .mb(px(3.))
+                    .border_b_1()
+                    .border_color(Hsla {
+                        a: 0.45,
+                        ..rgb(fp.edge).into()
+                    })
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(fp.muted))
+                    .child(title.to_owned()),
+            );
+            for (label, key_str) in rows {
+                col = col.child(
+                    div()
+                        .w_full()
+                        .h(px(23.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(rgb(fp.ink))
+                                .child(label),
+                        )
+                        .child(UiKbd::new(key_str, fp).keycap()),
+                );
+            }
+            col
+        };
+
+        // Top Band: 9 rows left (Workspace) × 9 rows right (Formatting & Blocks) — flush aligned!
+        let workspace_rows = vec![
+            (self.shortcut_label("new_doc").to_owned(), eff("new_doc")),
+            (self.shortcut_label("open_doc").to_owned(), eff("open_doc")),
+            (self.shortcut_label("save_doc").to_owned(), eff("save_doc")),
+            (t.menu_save_all.to_owned(), k("ctrl-alt-s", "cmd-alt-s")),
+            (
+                self.shortcut_label("close_doc").to_owned(),
+                eff("close_doc"),
+            ),
+            (
+                self.shortcut_label("command_palette").to_owned(),
+                eff("command_palette"),
+            ),
+            (
+                self.shortcut_label("toggle_sidebar").to_owned(),
+                eff("toggle_sidebar"),
+            ),
+            (
+                self.shortcut_label("toggle_source").to_owned(),
+                eff("toggle_source"),
+            ),
+            (
+                self.shortcut_label("export_html").to_owned(),
+                eff("export_html"),
+            ),
+        ];
+
+        // Bottom Left: 9 rows (AI & View)
+        let ai_view_rows = vec![
+            (
+                self.shortcut_label("ai_drawer").to_owned(),
+                eff("ai_drawer"),
+            ),
+            (
+                if is_zh {
+                    "行内 AI 改写"
+                } else {
+                    "Inline AI Rewrite"
+                }
+                .to_owned(),
+                k("ctrl-shift-k", "cmd-shift-k"),
+            ),
+            (
+                if is_zh {
+                    "AI 行内续写"
+                } else {
+                    "AI Ghost Continue"
+                }
+                .to_owned(),
+                fmt("alt-\\"),
+            ),
+            (
+                self.shortcut_label("find_replace").to_owned(),
+                eff("find_replace"),
+            ),
+            (
+                self.shortcut_label("folder_search").to_owned(),
+                eff("folder_search"),
+            ),
+            (
+                self.shortcut_label("paragraph_focus").to_owned(),
+                eff("paragraph_focus"),
+            ),
+            (
+                self.shortcut_label("typewriter").to_owned(),
+                eff("typewriter"),
+            ),
+            (t.fullscreen_immersive.to_owned(), fmt("f11")),
+            (
+                if is_zh {
+                    "缩放 / 重置"
+                } else {
+                    "Zoom / Reset"
+                }
+                .to_owned(),
+                format!(
+                    "{} / {}",
+                    k("ctrl-=", "cmd-="),
+                    k("ctrl-shift-0", "cmd-shift-0")
+                ),
+            ),
+        ];
+
+        // Top Right: 9 rows (Formatting & Blocks)
+        let format_rows = vec![
+            (t.fmt_bold.to_owned(), k("ctrl-b", "cmd-b")),
+            (t.fmt_italic.to_owned(), k("ctrl-i", "cmd-i")),
+            (t.fmt_underline.to_owned(), k("ctrl-u", "cmd-u")),
+            (t.fmt_strike.to_owned(), k("ctrl-shift-x", "cmd-shift-x")),
+            (
+                if is_zh { "高亮" } else { "Highlight" }.to_owned(),
+                k("ctrl-shift-h", "cmd-shift-h"),
+            ),
+            (t.fmt_inline_code.to_owned(), k("ctrl-e", "cmd-e")),
+            (t.fmt_edit_link.to_owned(), k("ctrl-k", "cmd-k")),
+            (
+                if is_zh {
+                    "正文 / 标题 1–6"
+                } else {
+                    "Paragraph / H1–H6"
+                }
+                .to_owned(),
+                format!("{}–6", k("ctrl-0", "cmd-0")),
+            ),
+            (
+                if is_zh {
+                    "切换任务完成"
+                } else {
+                    "Toggle Task"
+                }
+                .to_owned(),
+                k("ctrl-enter", "cmd-enter"),
+            ),
+        ];
+
+        // Bottom Right: 9 rows on both macOS and Windows/Linux — exact symmetry!
+        let mut edit_rows = vec![
+            (
+                if is_zh {
+                    "渐进全选（块 → 全文）"
+                } else {
+                    "Select Block → All"
+                }
+                .to_owned(),
+                k("ctrl-a", "cmd-a"),
+            ),
+            (
+                if is_zh {
+                    "删除整段 / 整块"
+                } else {
+                    "Delete Whole Block"
+                }
+                .to_owned(),
+                k("ctrl-shift-backspace", "cmd-shift-backspace"),
+            ),
+            (
+                if is_zh {
+                    "空选区复制 / 剪切整段"
+                } else {
+                    "Copy / Cut Block (No Sel)"
+                }
+                .to_owned(),
+                format!("{} / {}", k("ctrl-c", "cmd-c"), k("ctrl-x", "cmd-x")),
+            ),
+            (
+                if is_zh {
+                    "上移 / 下移当前块"
+                } else {
+                    "Move Block Up / Down"
+                }
+                .to_owned(),
+                format!("{} / {}", fmt("alt-up"), fmt("alt-down")),
+            ),
+            (
+                if is_zh {
+                    "向上 / 向下复制块"
+                } else {
+                    "Duplicate Block"
+                }
+                .to_owned(),
+                format!("{} / {}", fmt("shift-alt-up"), fmt("shift-alt-down")),
+            ),
+            (
+                if is_zh {
+                    "纯文本粘贴"
+                } else {
+                    "Paste Plain Text"
+                }
+                .to_owned(),
+                k("ctrl-shift-v", "cmd-shift-v"),
+            ),
+        ];
+        if is_mac {
+            edit_rows.push((
+                if is_zh {
+                    "删到行首 / 行尾"
+                } else {
+                    "Delete to Line Start / End"
+                }
+                .to_owned(),
+                format!("{} / {}", fmt("cmd-backspace"), fmt("cmd-delete")),
+            ));
+            edit_rows.push((
+                if is_zh {
+                    "跳行首 / 行尾 · 文首 / 文尾"
+                } else {
+                    "Line & Doc Edges"
+                }
+                .to_owned(),
+                format!(
+                    "{}/{} · {}/{}",
+                    fmt("cmd-left"),
+                    fmt("cmd-right"),
+                    fmt("cmd-up"),
+                    fmt("cmd-down")
+                ),
+            ));
+            edit_rows.push((
+                if is_zh {
+                    "Emacs 行首 / 行尾 / 删行尾"
+                } else {
+                    "Emacs Start / End / Kill"
+                }
+                .to_owned(),
+                format!("{} / {} / {}", fmt("ctrl-a"), fmt("ctrl-e"), fmt("ctrl-k")),
+            ));
+        } else {
+            edit_rows.push((
+                if is_zh { "按词删除" } else { "Delete Word" }.to_owned(),
+                format!("{} / {}", fmt("ctrl-backspace"), fmt("ctrl-delete")),
+            ));
+            edit_rows.push((
+                if is_zh {
+                    "删到行尾"
+                } else {
+                    "Delete to Line End"
+                }
+                .to_owned(),
+                fmt("ctrl-shift-delete"),
+            ));
+            edit_rows.push((
+                if is_zh {
+                    "跳文首 / 文尾"
+                } else {
+                    "Doc Start / End"
+                }
+                .to_owned(),
+                format!("{} / {}", fmt("ctrl-home"), fmt("ctrl-end")),
+            ));
+        }
+
+        let top_band = if narrow {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .child(render_section(t.sc_sheet_grp_workspace(), workspace_rows))
+                .child(render_section(t.sc_sheet_grp_format(), format_rows))
+        } else {
+            div()
+                .w_full()
+                .flex()
+                .items_start()
+                .gap(px(28.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(render_section(t.sc_sheet_grp_workspace(), workspace_rows)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(render_section(t.sc_sheet_grp_format(), format_rows)),
+                )
+        };
+
+        let bottom_band = if narrow {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .child(render_section(t.sc_sheet_grp_ai_view(), ai_view_rows))
+                .child(render_section(t.sc_sheet_grp_edit(), edit_rows))
+        } else {
+            div()
+                .w_full()
+                .flex()
+                .items_start()
+                .gap(px(28.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(render_section(t.sc_sheet_grp_ai_view(), ai_view_rows)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(render_section(t.sc_sheet_grp_edit(), edit_rows)),
+                )
+        };
+
+        let grid = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(top_band)
+            .child(bottom_band);
+
+        let header = div()
+            .w_full()
+            .px(px(20.))
+            .py(px(11.))
+            .border_b_1()
+            .border_color(Hsla {
+                a: 0.5,
+                ..rgb(fp.edge).into()
+            })
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(fp.ink))
+                            .child(t.sc_sheet_title()),
+                    )
+                    .child(
+                        div()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(5.))
+                            .bg(rgb(fp.rail))
+                            .border_1()
+                            .border_color(Hsla {
+                                a: 0.6,
+                                ..rgb(fp.edge).into()
+                            })
+                            .text_size(px(10.5))
+                            .text_color(rgb(fp.muted))
+                            .child(os_badge),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        UiButton::new("sc-sheet-customize", t.sc_sheet_customize_btn(), fp)
+                            .scale(ButtonScale::Sm)
+                            .tone(ButtonTone::Ghost)
+                            .icon("settings")
+                            .on_click(cx.listener(|s, _, w, c| {
+                                s.settings_tab = 5;
+                                s.show_panel(Panel::Appearance, w, c);
+                            })),
+                    )
+                    .child(UiKbd::new("Esc", fp).keycap())
+                    .child(
+                        div()
+                            .id("sc-sheet-close")
+                            .size(px(26.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(rgb(fp.muted))
+                            .hover(move |s| s.bg(rgb(fp.hover)).text_color(rgb(fp.ink)))
+                            .on_click(cx.listener(|s, _, w, c| s.dismiss(w, c)))
+                            .child(icon("close").with_size(px(13.))),
+                    ),
+            );
+
+        let card = div()
+            .id("shortcuts-help-modal")
+            .occlude()
+            .track_focus(&self.panel_focus)
+            .key_context("MarkVerseModal")
+            .on_action(cx.listener(|s, _: &super::Dismiss, w, c| s.dismiss(w, c)))
+            .on_action(cx.listener(|s, _: &super::ToggleShortcutsHelp, w, c| s.dismiss(w, c)))
+            .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+            .w(modal_w)
+            .max_h(max_h)
+            .mt(px(shift))
+            .rounded(px(14.))
+            .bg(rgb(fp.paper))
+            .border_1()
+            .border_color(rgb(fp.edge))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(header)
+            .child(
+                div()
+                    .id("shortcuts-help-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(20.))
+                    .py(px(14.))
+                    .child(grid),
+            );
+
+        let weak = cx.entity().downgrade();
+        div()
+            .id("shortcuts-help-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(Hsla {
+                h: 0.,
+                s: 0.,
+                l: 0.,
+                a: (if p.dark { 0.48 } else { 0.24 }) * progress,
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(interactive, |d| {
+                d.on_mouse_down(MouseButton::Left, move |_, w, c| {
+                    let _ = weak.update(c, |s, c| s.dismiss(w, c));
+                })
+            })
+            .child(card)
+            .into_any_element()
+    }
 }
