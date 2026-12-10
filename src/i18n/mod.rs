@@ -1864,6 +1864,56 @@ impl I18n {
         }
     }
 
+    pub fn set_macos_quicklook_sec(self) -> &'static str {
+        match self.0 {
+            UiLanguage::ZhCn => "macOS 系统集成",
+            UiLanguage::ZhTw => "macOS 系統整合",
+            UiLanguage::En => "macOS Integration",
+            UiLanguage::Ja => "macOS システム連携",
+            UiLanguage::Ko => "macOS 시스템 통합",
+        }
+    }
+
+    pub fn set_macos_quicklook_title(self) -> &'static str {
+        match self.0 {
+            UiLanguage::ZhCn => "访达空格快速预览（Quick Look）",
+            UiLanguage::ZhTw => "Finder 空白鍵快速預覽（Quick Look）",
+            UiLanguage::En => "Finder Spacebar Preview (Quick Look)",
+            UiLanguage::Ja => "Finder スペースキーでクイックルック",
+            UiLanguage::Ko => "Finder 스페이스바 빠른 보기 (Quick Look)",
+        }
+    }
+
+    pub fn set_macos_quicklook_desc(self) -> &'static str {
+        match self.0 {
+            UiLanguage::ZhCn => {
+                "在访达中选中 .md 文件按空格直接以 MarkVerse 排版预览；可在系统设置中随时开启或关闭"
+            }
+            UiLanguage::ZhTw => {
+                "在 Finder 中選取 .md 檔案按空白鍵直接以 MarkVerse 排版預覽；可在系統設定中隨時開啟或關閉"
+            }
+            UiLanguage::En => {
+                "Press Space on .md files in Finder to preview with MarkVerse styling; toggle anytime in System Settings"
+            }
+            UiLanguage::Ja => {
+                "Finder で .md ファイルを選択してスペースを押すと MarkVerse のスタイルでプレビューできます（システム設定でいつでも切替可）"
+            }
+            UiLanguage::Ko => {
+                "Finder에서 .md 파일을 선택하고 스페이스바를 눌러 MarkVerse 스타일로 미리 볼 수 있습니다 (시스템 설정에서 언제든 전환 가능)"
+            }
+        }
+    }
+
+    pub fn set_macos_quicklook_btn(self) -> &'static str {
+        match self.0 {
+            UiLanguage::ZhCn => "打开系统设置",
+            UiLanguage::ZhTw => "開啟系統設定",
+            UiLanguage::En => "System Settings",
+            UiLanguage::Ja => "システム設定を開く",
+            UiLanguage::Ko => "시스템 설정 열기",
+        }
+    }
+
     pub fn recovery_write_failed_dialog(self, err: &str) -> String {
         match self.0 {
             UiLanguage::ZhCn => format!(

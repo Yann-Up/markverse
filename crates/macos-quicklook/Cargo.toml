@@ -1,0 +1,17 @@
+[package]
+name = "markverse-macos-quicklook"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Static C-ABI Markdown-to-HTML renderer for the MarkVerse macOS Quick Look extension"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+markverse = { path = "../..", default-features = false }
+syntect = { version = "=5.3.0", default-features = false, features = [
+    "default-fancy",
+] }
+mermaid-rs-renderer = { version = "=0.3.1", default-features = false }

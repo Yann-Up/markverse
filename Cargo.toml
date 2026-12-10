@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/macos-quicklook"]
+default-members = ["."]
+
 [package]
 name = "markverse"
 version = "0.1.8"

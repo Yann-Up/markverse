@@ -4499,6 +4499,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "markverse-macos-quicklook"
+version = "0.1.0"
+dependencies = [
+ "markverse",
+ "mermaid-rs-renderer",
+ "syntect",
+]
+
+[[package]]
 name = "markverse-win-jumplist"
 version = "0.1.0"
 dependencies = [

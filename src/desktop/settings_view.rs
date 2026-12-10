@@ -916,6 +916,36 @@ impl Workbench {
                             .border_b_0(),
                         ),
                     );
+                #[cfg(target_os = "macos")]
+                {
+                    body = body.child(
+                        setting_group(
+                            "set-grp-macos-quicklook",
+                            Some(t.set_macos_quicklook_sec().into()),
+                        )
+                        .child(
+                            setting_row(
+                                t.set_macos_quicklook_title(),
+                                t.set_macos_quicklook_desc(),
+                                fp,
+                                UiButton::new(
+                                    "settings-open-macos-quicklook",
+                                    t.set_macos_quicklook_btn(),
+                                    fp,
+                                )
+                                .scale(ButtonScale::Sm)
+                                .tone(ButtonTone::Secondary)
+                                .icon("settings")
+                                .on_click(cx.listener(|_, _, _, c| {
+                                    c.open_url(
+                                        "x-apple.systempreferences:com.apple.ExtensionsPreferences?extensionPointIdentifier=com.apple.quicklook.preview",
+                                    );
+                                })),
+                            )
+                            .border_b_0(),
+                        ),
+                    );
+                }
             }
             1 => {
                 // ── Tab 1: 外观（明暗模式 × 16 套主题画廊 + 界面字体/缩放）────────

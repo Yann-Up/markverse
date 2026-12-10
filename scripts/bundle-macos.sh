@@ -155,8 +155,56 @@ fi
 printf '</dict></plist>\n' >> "$bundle/Contents/Info.plist"
 plutil -lint "$bundle/Contents/Info.plist"
 
+appex="$bundle/Contents/PlugIns/MarkVerseQuickLook.appex"
+if [ "$preview" = 0 ] && command -v swiftc >/dev/null 2>&1; then
+    ql_lib="$repo_dir/target/$profile/libmarkverse_macos_quicklook.a"
+    if [ "$skip_build" = 0 ] || [ ! -f "$ql_lib" ]; then
+        if [ "$profile" = release ]; then
+            cargo build --locked --release -p markverse-macos-quicklook
+        else
+            cargo build --locked -p markverse-macos-quicklook
+        fi
+    fi
+    if [ ! -f "$ql_lib" ]; then
+        printf 'Error: Quick Look static library not found at %s\n' "$ql_lib" >&2
+        exit 1
+    fi
+
+    mkdir -p "$appex/Contents/MacOS" "$appex/Contents/Resources"
+    sed \
+        -e "s|@BUNDLE_ID@|$identifier.quicklook|g" \
+        -e "s|@APP_VERSION@|$app_version|g" \
+        "$repo_dir/macos/QuickLookExtension/Info.plist.in" > "$appex/Contents/Info.plist"
+    plutil -lint "$appex/Contents/Info.plist"
+
+    swift_opt="-Onone"
+    if [ "$profile" = release ]; then
+        swift_opt="-O"
+    fi
+    swiftc \
+        "$swift_opt" \
+        -parse-as-library \
+        -application-extension \
+        -import-objc-header "$repo_dir/macos/QuickLookExtension/MarkVerseQuickLook.h" \
+        "$repo_dir/macos/QuickLookExtension/PreviewProvider.swift" \
+        -L "$repo_dir/target/$profile" \
+        -lmarkverse_macos_quicklook \
+        -framework Foundation \
+        -framework Quartz \
+        -framework UniformTypeIdentifiers \
+        -Xlinker -e -Xlinker _NSExtensionMain \
+        -o "$appex/Contents/MacOS/MarkVerseQuickLook"
+    chmod +x "$appex/Contents/MacOS/MarkVerseQuickLook"
+fi
+
 if command -v codesign >/dev/null 2>&1; then
-    codesign --force --deep --sign - "$bundle"
+    if [ -d "$appex" ]; then
+        codesign --force --sign - \
+            --entitlements "$repo_dir/macos/QuickLookExtension/MarkVerseQuickLook.entitlements" \
+            "$appex"
+        codesign --verify --strict "$appex"
+    fi
+    codesign --force --sign - "$bundle"
 fi
 
 if [ "$preview" = 0 ]; then
