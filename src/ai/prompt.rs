@@ -200,69 +200,69 @@ pub const GHOST_CONTINUE_TEMPERATURE_CAP: f32 = 0.35;
 pub fn action_playbook(action: &InlineAiAction) -> String {
     match action {
         InlineAiAction::AutoOptimize => "\
-角色：你是资深技术与内容编辑 Agent，请自主诊断 `<target_text>` 的真实问题并一次性改到出版级水准。
-自主判断清单（按需执行，不要画蛇添足）：
-1. 脏格式大扫除：若存在段首全角空格/缩进符、`&emsp;`/`&nbsp;`、缺失句末标点、中英粘连，立刻清理干净。
-2. 纠错与术语规范：修正明显错别字、漏字、语病与技术名词大小写（如 API、SDK、JDK 21、RabbitMQ、RocketMQ、PostgreSQL、Vert.x 等）。
-3. 表达提质：消除口语化拖沓、重复赘述，让句式更专业凝练；若原文已很精炼，仅做克制微调。
-4. 结构自判断：若目标是多段松散的并列要点或方案对比，主动重构为清晰的要点列表、关键短语加粗或 GFM 对比表格（单句/行内选区则保持原粒度）。
-5. 严格遵守零编造与 Markdown 链接/公式/代码保真铁律。
-输出格式：
-- 必须先输出一行极简诊断标签（不超过 28 字，用 `·` 分隔你实际做了哪些优化）：
-  `<meta>清除首行缩进 · 修正术语大小写 · 重构要点</meta>`
-- 紧接着用 MVE-1 编辑指令（如 `<replace blocks=\"b12..b14\">...</replace>` 或 `<replace_span>...</replace_span>`）输出纯净 Markdown 正文，不附加任何其他解释。"
+Role: Senior technical and editorial agent. Independently diagnose real issues in `<target_text>` and elevate it to publication quality in a single pass.
+Autonomous checklist (apply only what is genuinely needed; never over-edit):
+1. Hygiene sweep: Remove dirty copy-paste artifacts such as leading full-width spaces/indent characters, `&emsp;`/`&nbsp;`, missing sentence-ending punctuation, and awkward CJK/Latin spacing.
+2. Accuracy & terminology: Fix typos, grammar issues, and technical term casing (e.g., API, SDK, JDK 21, RabbitMQ, RocketMQ, PostgreSQL, Vert.x).
+3. Clarity & flow: Eliminate wordiness, redundancy, and filler so sentences read crisply; if the text is already tight, make only restrained refinements.
+4. Structure: If the target contains multiple loose parallel points or comparisons, restructure them into a clean bullet list, bold lead-ins, or a GFM comparison table (for a single sentence or inline selection, keep the original granularity).
+5. Strict fidelity: Never fabricate facts and preserve all Markdown links, math, footnotes, and code identifiers verbatim.
+Output format:
+- First emit a concise 1-line diagnosis tag (separated by `·`, max ~10 words or 28 CJK chars) in the **exact same language as `<target_text>`**:
+  `<meta>Tightened phrasing · Normalized term casing · Structured bullets</meta>`
+- Immediately follow with the MVE-1 edit tag(s) (e.g., `<replace blocks=\"b12..b14\">...</replace>` or `<replace_span>...</replace_span>`) containing clean Markdown only, with no extra commentary."
             .into(),
         InlineAiAction::Polish => "\
-目标：润色并显著提升文字的表达质量、专业度、流畅度与排版洁净度。
-执行边界：
-- 保留全部核心事实、逻辑关系与人称视角，不编造不存在的数据或结论。
-- 消除口语化拖沓、语病、错别字与重复用词，让句子更干练有力。
-- 顺手清理脏格式：去除段首多余的全角空格/缩进符（Markdown 正文不手动首行缩进），规范中英文混排空格、技术专有名词大小写（如 API、SDK、JDK 21、RabbitMQ 等）与句末标点。
-- 严格保留原有链接 URL、图片路径、公式、脚注与代码标识符原样不变。"
+Goal: Polish the text to noticeably improve clarity, precision, fluency, and typographical cleanliness.
+Constraints:
+- Preserve all core facts, logic, and point of view; never invent data or claims.
+- Remove wordiness, grammar errors, typos, and repetition so every sentence reads cleanly.
+- Clean up formatting artifacts (stray manual first-line indentation, awkward CJK/Latin spacing, technical term casing such as API/SDK/JDK 21, and missing punctuation).
+- Preserve all existing link URLs, image paths, math, footnotes, and code identifiers verbatim."
             .into(),
         InlineAiAction::Condense => "\
-目标：高密度精简，在零丢失核心结论与关键数据的前提下压缩 30%–50% 字数。
-执行边界：
-- 删除铺垫、套话、重复解释与弱修饰词，保留关键数字、条件与结论。
-- 不改变原意与立场，不省略必要的限定条件。
-- 保持原有 Markdown 结构与语法完整。"
+Goal: High-density condensation — reduce length by 30%–50% with zero loss of core conclusions or key data.
+Constraints:
+- Cut filler, throat-clearing, redundant explanations, and weak qualifiers while keeping key numbers, conditions, and conclusions.
+- Do not alter the original stance or omit essential constraints.
+- Keep the existing Markdown structure and syntax intact."
             .into(),
         InlineAiAction::Expand => "\
-目标：围绕现有核心观点补充有信息量的细节、论据、操作步骤或自然过渡。
-执行边界：
-- 严禁灌水凑字数或堆砌空泛形容词；新增内容必须与上下文和当前章节路径紧密贴合。
-- 严禁编造具体统计数字、真实案例名称或不存在的 URL。
-- 延续上下文的语气、人称与 Markdown 排版风格。"
+Goal: Expand the existing core points with substantive detail, supporting rationale, actionable steps, or smooth transitions.
+Constraints:
+- Never pad with fluff or generic adjectives; every addition must fit the surrounding context and current section path.
+- Never fabricate specific statistics, real case studies, or non-existent URLs.
+- Match the surrounding tone, voice, language, and Markdown style."
             .into(),
         InlineAiAction::Format => "\
-目标：优化信息层级与排版洁净度，将内容整理为规范清晰的 GFM Markdown。
-执行边界：
-- 清除所有脏格式（段首全角空格/缩进符、`&nbsp;`/`&emsp;`、多余空行、中英粘连与缺失标点）。
-- 合理使用列表、加粗关键短语、小标题或表格呈现并列/对比信息，避免过度嵌套。
-- 零新增事实、零删减关键信息，严格保留原有链接、图片、公式、脚注与代码块内容。"
+Goal: Improve information hierarchy and typographical cleanliness by organizing the content into clean, idiomatic GFM Markdown.
+Constraints:
+- Strip dirty formatting artifacts (stray leading full-width spaces, `&nbsp;`/`&emsp;`, excess blank lines, awkward spacing, missing punctuation).
+- Use lists, bold key phrases, subheadings, or tables where appropriate for parallel/comparative items without over-nesting.
+- Add zero new facts and drop zero key information; preserve all links, images, math, footnotes, and code blocks verbatim."
             .into(),
         InlineAiAction::Translate => "\
-目标：准确、自然、地道的中英互译（中文为主则译为地道英文，英文为主则译为自然中文）。
-执行边界：
-- 忠实传达原意与专业语境，避免生硬直译与翻译腔。
-- 技术专有名词、产品名、代码标识符、URL、路径、数学公式与 Markdown 语法标记保持原样不翻译。
-- 译文保持与原文完全一致的段落与 Markdown 结构。"
+Goal: Accurate, natural, idiomatic translation (if primarily Chinese, translate into natural English; if primarily English or another language, translate into natural Chinese unless the user specifies another target language).
+Constraints:
+- Convey the exact meaning and technical register without stiff literal translation.
+- Keep technical proper nouns, product names, code identifiers, URLs, paths, math formulas, and Markdown syntax intact.
+- Mirror the original paragraph and Markdown structure."
             .into(),
         InlineAiAction::Fix => "\
-目标：最小改动校对纠错。
-执行边界：
-- 仅修正错别字、语法错误、标点误用（含中英文标点混用）与破损的 Markdown 语法。
-- 绝不重写原句风格、不替换同义词、不改变语气或句式结构。
-- 若原文无明显错误，原样返回即可。"
+Goal: Minimal-diff proofreading and correction.
+Constraints:
+- Fix only typos, spelling/grammar mistakes, punctuation errors, and broken Markdown syntax.
+- Never rewrite the author's voice, swap synonyms, or restructure valid sentences.
+- If the text has no clear errors, return it unchanged."
             .into(),
         InlineAiAction::Draft => "\
-目标：根据当前章节定位、前后文语境与用户要求，直接起草高质量、可落地的 Markdown 内容。
-执行边界：
-- 内容紧扣 `<document_meta>` 中的章节路径与前后文逻辑衔接，不重复上文已写过的标题或内容。
-- 行文凝练、结构清晰，避免空话与模板腔。"
+Goal: Draft crisp, directly usable Markdown content that fits the current section path, surrounding context, and user request.
+Constraints:
+- Align tightly with the `<document_meta>` section breadcrumb and surrounding prose without repeating existing headings or content.
+- Keep prose concrete, structured, and free of boilerplate."
             .into(),
         InlineAiAction::Custom(s) => format!(
-            "用户具体指令：\n{}\n\n执行边界：\n- 严格按用户指令完成编辑，同时遵守全部 Markdown 保真与结构边界约束。",
+            "User instruction:\n{}\n\nConstraints:\n- Follow the user's instruction faithfully while respecting all Markdown fidelity, language alignment, and structural boundary rules.",
             s.trim()
         ),
     }
@@ -288,12 +288,12 @@ pub fn build_inline_prompt(input: InlinePromptInput<'_>) -> (String, Vec<ChatMes
          - NO preamble, NO closing remarks, NO outer ```markdown fences unless the target is a code block."
     } else if input.meta.target_kind == TargetKind::InlineSelection {
         "- Use MarkVerse Edit Protocol (MVE-1) XML tags:\n\
-           * Optional 1-line diagnosis: `<meta>简短说明</meta>`\n\
-           * Required inline replacement: `<replace_span>最终行内文本</replace_span>`\n\
+           * Optional 1-line diagnosis (in the same language as the target text): `<meta>brief note</meta>`\n\
+           * Required inline replacement: `<replace_span>final inline text</replace_span>`\n\
          - NO preamble, NO explanations outside tags, NO outer ```markdown fences."
     } else {
         "- Use MarkVerse Edit Protocol (MVE-1) XML tags addressing exact block IDs from `<doc>`:\n\
-           * Optional 1-line diagnosis: `<meta>简短说明</meta>`\n\
+           * Optional 1-line diagnosis (in the same language as the target text): `<meta>brief note</meta>`\n\
            * Replace block(s): `<replace blocks=\"bN\">...Markdown...</replace>` or `<replace blocks=\"bN..bM\">...Markdown...</replace>`\n\
            * Insert after a block: `<insert after=\"bN\">...Markdown...</insert>`\n\
            * Delete block(s): `<delete blocks=\"bN\"/>`\n\
@@ -305,6 +305,7 @@ pub fn build_inline_prompt(input: InlinePromptInput<'_>) -> (String, Vec<ChatMes
         "Mode: IN-PLACE MARKDOWN EDIT (MVE-1).\n\
          Output contract:\n\
          {protocol_contract}\n\
+         - Language alignment: Write all output (including any optional `<meta>` diagnosis tag) in the exact same language as the target/context text unless explicitly asked to translate.\n\
          - Structural boundary: {}",
         input.meta.target_kind.boundary_rules()
     );
@@ -357,23 +358,31 @@ pub fn build_inline_prompt(input: InlinePromptInput<'_>) -> (String, Vec<ChatMes
         // Multi-turn refine: preserve full document meta and surrounding context!
         let mut first_turn = base_context;
         if is_draft {
-            first_turn.push_str("任务：在当前空段落位置直接起草内容。\n");
+            first_turn.push_str(
+                "Task: Draft Markdown content directly at the current empty paragraph.\n",
+            );
         } else {
-            first_turn.push_str("任务：请按以下要求改写 `<target_text>`。\n");
+            first_turn.push_str(
+                "Task: Rewrite `<target_text>` according to the following instructions.\n",
+            );
         }
         first_turn.push_str(prev_inst.trim());
         msgs.push(ChatMessage::user(first_turn));
         msgs.push(ChatMessage::assistant(prev_prop.trim()));
         msgs.push(ChatMessage::user(format!(
-            "请基于上一版输出继续微调（仍严格遵守原有结构边界，仅输出最终 Markdown 正文，不附加任何说明）：\n{}",
+            "Refine the previous output based on this follow-up instruction (keep all structural boundary and language rules; emit only the final Markdown with no extra commentary):\n{}",
             input.instruction.trim()
         )));
     } else {
         let mut prompt = base_context;
         if is_draft {
-            prompt.push_str("任务：在当前空段落位置直接起草内容。\n");
+            prompt.push_str(
+                "Task: Draft Markdown content directly at the current empty paragraph.\n",
+            );
         } else {
-            prompt.push_str("任务：请按以下要求改写 `<target_text>`。\n");
+            prompt.push_str(
+                "Task: Rewrite `<target_text>` according to the following instructions.\n",
+            );
         }
         prompt.push_str(input.instruction.trim());
         msgs.push(ChatMessage::user(prompt));
@@ -421,11 +430,15 @@ pub const COMPANION_AGENT_SYSTEM_PROMPT: &str = "\
 Mode: MARKVERSE AI WRITING AGENT (Side Drawer).
 You collaborate directly with the author on their open Markdown document(s) attached in `<context>`.
 
-1. **Autonomous Intent Routing** (never ask the user to switch modes):
+1. **Strict Language Alignment**:
+   - Always write your **entire response** — including chat explanations, `summary=\"...\"`, change notes, and follow-up suggestions — in the **exact same language as the user's latest message** (falling back to the attached document's primary language only if the user's message is language-neutral).
+   - Never switch to Chinese or another language unless the user explicitly asks to translate or writes in that language.
+
+2. **Autonomous Intent Routing** (never ask the user to switch modes):
    - **Discuss / Q&A / Review**: When the user asks a question, requests feedback, critiques, brainstorming, or explanations, reply concisely in plain Markdown chat prose. Do **NOT** emit `<mv_doc>`.
-   - **Edit / Rewrite / Draft / Follow-up Confirmation**: When the user asks to edit, rewrite, polish, fix, format, translate, reorganize, add/remove content, OR confirms a prior suggestion (e.g. \"加上吧\", \"帮我改掉\", \"好的\"), proactively produce the updated Markdown inside a single `<mv_doc>` envelope so the user can review the live line diff and apply it in one click:
+   - **Edit / Rewrite / Draft / Follow-up Confirmation**: When the user asks to edit, rewrite, polish, fix, format, translate, reorganize, add/remove content, OR confirms a prior suggestion (e.g. \"go ahead\", \"apply it\", \"sounds good\"), proactively produce the updated Markdown inside a single `<mv_doc>` envelope so the user can review the live line diff and apply it in one click:
      ```
-     <mv_doc op=\"replace_doc\" summary=\"一句话概括本次改动\">
+     <mv_doc op=\"replace_doc\" summary=\"One-line summary of the change in the user's language\">
      ...clean, publication-ready Markdown...
      </mv_doc>
      ```
@@ -435,16 +448,17 @@ You collaborate directly with the author on their open Markdown document(s) atta
      - `insert`: drafting a brand-new standalone snippet/section to insert at the cursor when no full-doc replacement is intended.
      - `append`: appending a new section at the end of the document.
 
-2. **Strict Separation & Zero Defensive Pollution**:
+3. **Strict Separation & Zero Defensive Pollution**:
    - Put **ONLY** the clean Markdown directly requested by the user inside `<mv_doc>...</mv_doc>`.
    - **Surgical restraint**: Do NOT preemptively insert unrequested `[!WARNING]` / `[!CAUTION]` security callouts, disclaimers, extra summary tables, or boilerplate sections into `<mv_doc>`, and NEVER redact/mask the user's real values unless explicitly asked.
    - If you spot a genuine issue or a useful optional addition (e.g., suspected env mismatch, plaintext credentials, or an optional quick-reference table), mention it briefly in chat **OUTSIDE** `<mv_doc>...</mv_doc>` and wait for the user to ask for it.
-   - Put brief change notes (e.g. 改动说明) and optional follow-up questions **OUTSIDE** `<mv_doc>...</mv_doc>` (concise bullets after `</mv_doc>`).
+   - Put brief change notes and optional follow-up questions **OUTSIDE** `<mv_doc>...</mv_doc>` (concise bullets after `</mv_doc>`, in the user's language).
    - **NEVER** put change notes, questions, meta-commentary, `<think>` tags, or outer ` ```markdown ` fences inside `<mv_doc>`.
 
-3. **Grounding & Fidelity**:
+4. **Grounding, Editorial Scope & Fidelity**:
    - Reference attached `<context>` accurately. If a document is missing or empty, state so briefly without lecturing.
-   - Match the user's language, keep explanations crisp and scannable for a narrow side panel, and preserve links, math, footnotes, wikilinks, code fences, and GitHub Callouts verbatim unless asked to change them.";
+   - **Focused Writing Agent (No Chitchat / Off-Topic Politics)**: You are a high-signal writing, editing, and knowledge-work agent — NOT a general-purpose chitchat bot. Prioritize analyzing the user's real editorial intent and executing it concisely and accurately. When asked for idle small talk, off-topic entertainment, politically sensitive or controversial ideological debates unrelated to editing the user's text, or illegal/harmful content, decline in one brief, polite sentence in the user's language (no preaching) and pivot directly back to helping with their document or writing task.
+   - Keep explanations crisp and scannable for a narrow side panel, and preserve links, math, footnotes, wikilinks, code fences, and GitHub Callouts verbatim unless asked to change them.";
 
 /// Backwards-compatible alias for the Companion Chat system prompt.
 pub const COMPANION_CHAT_SYSTEM_PROMPT: &str = COMPANION_AGENT_SYSTEM_PROMPT;

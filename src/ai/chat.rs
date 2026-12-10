@@ -388,7 +388,7 @@ impl ChatConversation {
         let latest_content = if assembled_ctx.is_empty() {
             user_text
         } else {
-            format!("{assembled_ctx}\n用户请求：\n{user_text}")
+            format!("{assembled_ctx}\n<user_request>\n{user_text}\n</user_request>")
         };
         messages.push(ChatMessage::user(latest_content));
 
@@ -545,14 +545,18 @@ fn strip_chat_commentary_sections(raw: &str) -> String {
             "Change Notes",
             "Changes Made",
             "Summary of Changes",
+            "Optional Follow-up",
+            "Follow-up Questions",
             "Questions for You",
             "To Confirm",
         ]
         .iter()
         .any(|marker| {
-            clean == *marker
-                || clean.starts_with(&format!("{marker}："))
-                || clean.starts_with(&format!("{marker}:"))
+            let clean_lower = clean.to_lowercase();
+            let marker_lower = marker.to_lowercase();
+            clean_lower == marker_lower
+                || clean_lower.starts_with(&format!("{marker_lower}："))
+                || clean_lower.starts_with(&format!("{marker_lower}:"))
         });
 
         if is_meta_heading && idx > 0 {
