@@ -32,7 +32,7 @@
 <br />
 
 <p>
-  <img src="docs/design/images/showcase/markverse-hero.gif" alt="MarkVerse 浅色 / 深色写作界面" width="900" />
+  <img src="docs/design/images/showcase/markverse-dark.png" alt="MarkVerse 写作界面" width="900" />
 </p>
 
 </div>

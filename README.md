@@ -32,7 +32,7 @@
 <br />
 
 <p>
-  <img src="docs/design/images/showcase/markverse-hero.gif" alt="MarkVerse Light &amp; Dark writing workbench" width="900" />
+  <img src="docs/design/images/showcase/markverse-dark.png" alt="MarkVerse writing workbench" width="900" />
 </p>
 
 </div>
