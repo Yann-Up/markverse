@@ -32,11 +32,7 @@
 <br />
 
 <p>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/design/images/showcase/markverse-dark.jpg" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/design/images/showcase/markverse-light.jpg" />
-    <img src="docs/design/images/showcase/markverse-light.jpg" alt="MarkVerse 写作界面" width="900" />
-  </picture>
+  <img src="docs/design/images/showcase/markverse-light.jpg" alt="MarkVerse 写作界面" width="900" />
 </p>
 
 </div>
