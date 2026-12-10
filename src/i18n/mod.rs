@@ -108,6 +108,7 @@ define_strings!(
     menu_open_doc,
     menu_open_folder,
     menu_save,
+    menu_save_all,
     menu_save_as,
     menu_export_html,
     menu_close_doc,
@@ -1219,6 +1220,49 @@ impl I18n {
             (UiLanguage::Ko, true) => {
                 format!("저장되지 않은 문서 {count}개를 남기고 나머지를 닫았습니다")
             }
+        }
+    }
+
+    pub fn save_all_notice(self, saved: usize, untitled: usize) -> String {
+        match (self.0, saved > 0, untitled > 0) {
+            (UiLanguage::ZhCn, true, true) => {
+                format!("已保存 {saved} 个文档，另有 {untitled} 个未命名草稿需手动另存为")
+            }
+            (UiLanguage::ZhCn, false, true) => {
+                format!("有 {untitled} 个未命名草稿需手动另存为")
+            }
+            (UiLanguage::ZhCn, true, false) => format!("已保存全部 {saved} 个文档"),
+            (UiLanguage::ZhTw, true, true) => {
+                format!("已儲存 {saved} 個文件，另有 {untitled} 個未命名草稿需手動另存新檔")
+            }
+            (UiLanguage::ZhTw, false, true) => {
+                format!("有 {untitled} 個未命名草稿需手動另存新檔")
+            }
+            (UiLanguage::ZhTw, true, false) => format!("已儲存全部 {saved} 個文件"),
+            (UiLanguage::En, true, true) => {
+                format!("Saved {saved} file(s); {untitled} untitled draft(s) require Save As")
+            }
+            (UiLanguage::En, false, true) => {
+                format!("{untitled} untitled draft(s) require Save As")
+            }
+            (UiLanguage::En, true, false) => format!("Saved all {saved} file(s)"),
+            (UiLanguage::Ja, true, true) => {
+                format!(
+                    "{saved} 件保存しました（無題 {untitled} 件は名前を付けて保存してください）"
+                )
+            }
+            (UiLanguage::Ja, false, true) => {
+                format!("無題のドキュメント {untitled} 件は名前を付けて保存してください")
+            }
+            (UiLanguage::Ja, true, false) => format!("{saved} 件すべて保存しました"),
+            (UiLanguage::Ko, true, true) => {
+                format!("{saved}개 저장됨 (제목 없는 초안 {untitled}개는 직접 저장 필요)")
+            }
+            (UiLanguage::Ko, false, true) => {
+                format!("제목 없는 초안 {untitled}개는 직접 저장해야 합니다")
+            }
+            (UiLanguage::Ko, true, false) => format!("{saved}개 문서를 모두 저장했습니다"),
+            (_, false, false) => String::new(),
         }
     }
 

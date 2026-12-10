@@ -32,6 +32,7 @@ actions!(
         OpenDocument,
         OpenFolder,
         SaveDocument,
+        SaveAllDocuments,
         SaveAsDocument,
         CloseDocument,
         NextDocument,
@@ -107,6 +108,15 @@ pub fn init(cx: &mut App) {
                     "ctrl-shift-s"
                 },
                 SaveAsDocument,
+                Some("MarkVerse"),
+            ),
+            KeyBinding::new(
+                if modifier == "cmd" {
+                    "cmd-alt-s"
+                } else {
+                    "ctrl-alt-s"
+                },
+                SaveAllDocuments,
                 Some("MarkVerse"),
             ),
             KeyBinding::new(
@@ -410,6 +420,7 @@ pub(super) fn apply_menus(lang: crate::preferences::UiLanguage, cx: &mut App) {
             MenuItem::action(t.menu_open_folder, OpenFolder),
             MenuItem::separator(),
             MenuItem::action(t.menu_save, SaveDocument),
+            MenuItem::action(t.menu_save_all, SaveAllDocuments),
             MenuItem::action(t.menu_save_as, SaveAsDocument),
             MenuItem::action(t.menu_export_html, ExportHtml),
             MenuItem::separator(),

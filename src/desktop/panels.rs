@@ -22,7 +22,7 @@ impl Workbench {
             return Vec::new();
         };
         match panel {
-            Panel::View => (0..13).collect(),
+            Panel::View => (0..14).collect(),
             Panel::Format => {
                 let extra = if self
                     .active_writer()
@@ -176,9 +176,13 @@ impl Workbench {
                         self.panel = None;
                         self.save(false, None, w, c);
                     }
-                    10 => self.prompt_open(false, w, c),
-                    11 => self.save(true, None, w, c),
-                    12 => self.show_panel(Panel::Recent, w, c),
+                    10 => {
+                        self.panel = None;
+                        self.save_all(w, c);
+                    }
+                    11 => self.prompt_open(false, w, c),
+                    12 => self.save(true, None, w, c),
+                    13 => self.show_panel(Panel::Recent, w, c),
                     _ => {}
                 }
             }
@@ -796,14 +800,29 @@ impl Workbench {
                     )
                     .child(
                         UiMenuRow::new(
+                            "menu-save-all",
+                            crate::i18n::t(self.prefs.language).menu_save_all,
+                            p,
+                        )
+                        .icon("save")
+                        .shortcut(platform::alt_shortcut("S"))
+                        .highlighted(highlighted == Some(10))
+                        .on_hover(hover_sync(10))
+                        .on_click(cx.listener(|s, _, w, c| {
+                            s.panel = None;
+                            s.save_all(w, c);
+                        })),
+                    )
+                    .child(
+                        UiMenuRow::new(
                             "menu-open",
                             crate::i18n::t(self.prefs.language).open_doc_ellipsis,
                             p,
                         )
                         .icon("folder")
                         .shortcut(platform::shortcut("O"))
-                        .highlighted(highlighted == Some(10))
-                        .on_hover(hover_sync(10))
+                        .highlighted(highlighted == Some(11))
+                        .on_hover(hover_sync(11))
                         .on_click(cx.listener(|s, _, w, c| s.prompt_open(false, w, c))),
                     )
                     .child(
@@ -814,8 +833,8 @@ impl Workbench {
                         )
                         .icon("save")
                         .shortcut(platform::shift_shortcut("S"))
-                        .highlighted(highlighted == Some(11))
-                        .on_hover(hover_sync(11))
+                        .highlighted(highlighted == Some(12))
+                        .on_hover(hover_sync(12))
                         .on_click(cx.listener(|s, _, w, c| s.save(true, None, w, c))),
                     )
                     .child(
@@ -825,8 +844,8 @@ impl Workbench {
                             p,
                         )
                         .icon("recovery")
-                        .highlighted(highlighted == Some(12))
-                        .on_hover(hover_sync(12))
+                        .highlighted(highlighted == Some(13))
+                        .on_hover(hover_sync(13))
                         .on_click(cx.listener(|s, _, w, c| s.show_panel(Panel::Recent, w, c))),
                     );
 

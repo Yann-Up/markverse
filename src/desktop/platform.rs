@@ -100,6 +100,14 @@ pub fn format_shift_shortcut(is_macos: bool, key: &str) -> String {
     }
 }
 
+pub fn format_alt_shortcut(is_macos: bool, key: &str) -> String {
+    if is_macos {
+        format!("⌥⌘{key}")
+    } else {
+        format!("Ctrl+Alt+{key}")
+    }
+}
+
 /// Primary-modifier shortcut for the current build target.
 pub fn shortcut(key: &str) -> String {
     format_shortcut(cfg!(target_os = "macos"), key)
@@ -108,6 +116,11 @@ pub fn shortcut(key: &str) -> String {
 /// Shift + primary-modifier shortcut for the current build target.
 pub fn shift_shortcut(key: &str) -> String {
     format_shift_shortcut(cfg!(target_os = "macos"), key)
+}
+
+/// Alt/Option + primary-modifier shortcut for the current build target.
+pub fn alt_shortcut(key: &str) -> String {
+    format_alt_shortcut(cfg!(target_os = "macos"), key)
 }
 
 /// Tooltip label with a trailing primary-modifier shortcut, e.g. `"保存文档 (⌘S)"`

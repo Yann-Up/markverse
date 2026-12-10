@@ -747,6 +747,22 @@ impl Workbench {
                             })
                             .child(
                                 button(
+                                    "github-repo",
+                                    "github",
+                                    crate::i18n::t(self.prefs.language).github_repo,
+                                    p,
+                                    cx,
+                                )
+                                .compact()
+                                .quiet()
+                                .on_click(cx.listener(
+                                    |_, _, _, c| {
+                                        c.open_url("https://github.com/markverse-app/markverse");
+                                    },
+                                )),
+                            )
+                            .child(
+                                button(
                                     "appearance",
                                     "settings",
                                     platform::labeled_shortcut(
@@ -766,26 +782,10 @@ impl Workbench {
                                     },
                                 )),
                             )
-                            .child(
-                                button(
-                                    "github-repo",
-                                    "github",
-                                    crate::i18n::t(self.prefs.language).github_repo,
-                                    p,
-                                    cx,
-                                )
-                                .compact()
-                                .quiet()
-                                .on_click(cx.listener(
-                                    |_, _, _, c| {
-                                        c.open_url("https://github.com/markverse-app/markverse");
-                                    },
-                                )),
-                            )
                             .when(has_right_controls, |d| {
                                 d.child(div().w(px(1.)).h(px(14.)).ml(px(5.)).mr(px(2.)).bg(Hsla {
-                                    a: 0.55,
-                                    ..rgb(p.edge).into()
+                                    a: 0.30 * chrome_opacity,
+                                    ..rgb(p.muted).into()
                                 }))
                             }),
                     ),
@@ -847,13 +847,16 @@ impl Workbench {
                     window,
                     cx,
                 );
-                let close_icon = if dirty && !hovered { "dirty" } else { "close" };
                 div()
                     .id(("tab", id))
                     .occlude()
                     .relative()
-                    .h(px(33.))
-                    .flex_shrink_0()
+                    .h(px(36.))
+                    .pb(px(4.))
+                    .w(px(200.))
+                    .flex_shrink(1.0)
+                    .min_w(px(88.))
+                    .max_w(px(200.))
                     .flex()
                     .items_center()
                     .rounded_tl(px(10.))
@@ -862,25 +865,26 @@ impl Workbench {
                     .rounded_br(px(0.))
                     .bg(bg)
                     .when(active, |d| {
-                        // Silky Chrome/Edge-style inverted concave bottom fillets (11px) on
-                        // both sides of the active tab so it flares seamlessly into the page.
+                        // Silky Chrome/Edge-style inverted concave bottom fillets (8px,
+                        // matching the 8px inter-tab gap so the fillet never bites into
+                        // an adjacent hovered tab).
                         d.child(
                             div()
                                 .absolute()
                                 .bottom_0()
-                                .left(px(-11.))
-                                .size(px(11.))
+                                .left(px(-8.))
+                                .size(px(8.))
                                 .bg(rgb(p.paper))
-                                .child(div().size_full().rounded_br(px(11.)).bg(rgb(p.rail))),
+                                .child(div().size_full().rounded_br(px(8.)).bg(rgb(p.rail))),
                         )
                         .child(
                             div()
                                 .absolute()
                                 .bottom_0()
-                                .right(px(-11.))
-                                .size(px(11.))
+                                .right(px(-8.))
+                                .size(px(8.))
                                 .bg(rgb(p.paper))
-                                .child(div().size_full().rounded_bl(px(11.)).bg(rgb(p.rail))),
+                                .child(div().size_full().rounded_bl(px(8.)).bg(rgb(p.rail))),
                         )
                     })
                     .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
@@ -918,8 +922,8 @@ impl Workbench {
                             .selected(active)
                             .text_color(rgb(if active { p.ink } else { p.muted }))
                             .h(px(32.))
-                            .min_w(px(88.))
-                            .max_w(px(184.))
+                            .flex_1()
+                            .min_w_0()
                             .pl(px(12.))
                             .pr(px(4.))
                             .rounded(px(0.))
@@ -948,22 +952,51 @@ impl Workbench {
                             .on_click(cx.listener(move |s, _, w, c| s.activate(index, w, c))),
                     )
                     .child(
-                        div().pr(px(5.)).opacity(close_opacity).child(
-                            button(
-                                ("close", id),
-                                close_icon,
-                                if dirty {
-                                    crate::i18n::t(self.prefs.language).close_unsaved_doc
-                                } else {
-                                    crate::i18n::t(self.prefs.language).close_doc
-                                },
-                                p,
-                                cx,
-                            )
-                            .compact()
-                            .quiet()
-                            .on_click(cx.listener(move |s, _, w, c| s.request_close(index, w, c))),
-                        ),
+                        div()
+                            .flex_shrink_0()
+                            .pr(px(5.))
+                            .opacity(close_opacity)
+                            .child(if dirty && !hovered {
+                                div()
+                                    .id(("close", id))
+                                    .size(px(24.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip({
+                                        let tip =
+                                            crate::i18n::t(self.prefs.language).close_unsaved_doc;
+                                        move |w, c| {
+                                            gpui_kit::component::tooltip::Tooltip::new(tip)
+                                                .build(w, c)
+                                        }
+                                    })
+                                    .on_click(
+                                        cx.listener(move |s, _, w, c| s.request_close(index, w, c)),
+                                    )
+                                    .child(div().size(px(5.5)).rounded_full().bg(rgb(p.accent)))
+                                    .into_any_element()
+                            } else {
+                                button(
+                                    ("close", id),
+                                    "close",
+                                    if dirty {
+                                        crate::i18n::t(self.prefs.language).close_unsaved_doc
+                                    } else {
+                                        crate::i18n::t(self.prefs.language).close_doc
+                                    },
+                                    p,
+                                    cx,
+                                )
+                                .compact()
+                                .quiet()
+                                .on_click(
+                                    cx.listener(move |s, _, w, c| s.request_close(index, w, c)),
+                                )
+                                .into_any_element()
+                            }),
                     )
             })
             .collect::<Vec<_>>();
@@ -985,11 +1018,12 @@ impl Workbench {
                     .flex_shrink(1.0)
                     .min_w_0()
                     .h_full()
-                    .pt(px(7.))
-                    .px(px(11.))
+                    .pt(px(4.))
+                    .pl(px(8.))
+                    .pr(px(8.))
                     .flex()
                     .items_end()
-                    .gap(px(6.))
+                    .gap(px(8.))
                     .overflow_x_scroll()
                     .track_scroll(&self.tab_scroll)
                     .on_scroll(cx.listener(|s, ev: &ScrollEvent, _w, c| {
@@ -1007,10 +1041,7 @@ impl Workbench {
                             c.notify();
                         }
                     }))
-                    .children(tabs)
-                    // Trailing spacer ensures the rightmost active tab's close button
-                    // and right concave fillet (-11px) are never clipped by overflow_x_scroll.
-                    .child(div().w(px(14.)).flex_shrink_0()),
+                    .children(tabs),
             )
             .child(
                 div()
@@ -1051,8 +1082,8 @@ impl Workbench {
                     .items_center()
                     .gap(px(1.))
                     .child(div().w(px(1.)).h(px(16.)).mr(px(4.)).bg(Hsla {
-                        a: 0.42 * chrome_opacity,
-                        ..rgb(p.edge).into()
+                        a: 0.30 * chrome_opacity,
+                        ..rgb(p.muted).into()
                     }))
                     .child(
                         button(
@@ -1282,9 +1313,25 @@ impl Workbench {
         let path = file.path.clone();
         let directory = file.directory;
         let is_open = directory && !self.collapsed.contains(&file.path);
-        let is_active_file = !directory
-            && active_path_key
-                .is_some_and(|ak| ak == recent_path_key(&file.path.to_string_lossy()));
+        let file_key = (!directory).then(|| recent_path_key(&file.path.to_string_lossy()));
+        let is_active_file = file_key
+            .as_deref()
+            .is_some_and(|fk| active_path_key.is_some_and(|ak| ak == fk));
+        let is_dirty_file = file_key.as_deref().is_some_and(|fk| {
+            self.tabs.iter().any(|t| {
+                t.dirty(cx)
+                    && t.path
+                        .as_ref()
+                        .is_some_and(|tp| recent_path_key(&tp.to_string_lossy()) == fk)
+            })
+        });
+        let is_context_target = match &self.panel {
+            Some(Panel::SidebarFile { path: target, .. })
+            | Some(Panel::RenameFile(target))
+            | Some(Panel::NewFolder(target))
+            | Some(Panel::DeleteFile(target)) => target == &file.path,
+            _ => false,
+        };
         let label = if directory {
             file.name.clone()
         } else {
@@ -1295,10 +1342,12 @@ impl Workbench {
         let indent = depth as f32 * depth_step;
         let row_bg: Hsla = if is_active_file {
             rgb(p.nav_selected_bg(true)).into()
+        } else if is_context_target {
+            rgb(p.hover).into()
         } else {
             transparent_black()
         };
-        let fg_hex = if is_active_file || directory {
+        let fg_hex = if is_active_file || is_context_target || directory {
             p.ink
         } else {
             inactive_label_fg
@@ -1309,10 +1358,14 @@ impl Workbench {
             .role(Role::TreeItem)
             .relative()
             .w_full()
-            .when(is_kbd_selected, |d| {
+            .when(is_context_target || is_kbd_selected, |d| {
                 d.rounded(px(6.5))
                     .border_1()
-                    .border_color(p.accent_soft(if p.dark { 0.65 } else { 0.50 }))
+                    .border_color(if is_context_target {
+                        p.accent_soft(if p.dark { 0.80 } else { 0.70 })
+                    } else {
+                        p.accent_soft(if p.dark { 0.65 } else { 0.50 })
+                    })
             })
             .child(
                 Button::new(("folder-file", index))
@@ -1375,6 +1428,15 @@ impl Workbench {
                                     ),
                             )
                             .child(div().flex_1().min_w_0().text_ellipsis().child(label))
+                            .when(is_dirty_file, |d| {
+                                d.child(
+                                    div()
+                                        .size(px(5.5))
+                                        .rounded_full()
+                                        .flex_shrink_0()
+                                        .bg(rgb(p.accent)),
+                                )
+                            })
                             .when(directory && doc_count > 0, |d| {
                                 d.child(
                                     div()
@@ -1667,64 +1729,85 @@ impl Workbench {
                 }
                 let tab_id = tab.id;
                 let active = index == self.active;
+                let is_context_target = self.panel == Some(Panel::Document(tab_id));
                 let dirty = tab.dirty(cx);
                 let title = display_note_name(&tab.name, self.prefs.hide_md_ext);
-                let fg_hex = if active { p.ink } else { inactive_label_fg };
+                let fg_hex = if active || is_context_target {
+                    p.ink
+                } else {
+                    inactive_label_fg
+                };
                 open_list = open_list.child(
-                    Button::new(("file", tab_id))
-                        .ghost()
-                        .h(px(28.))
+                    div()
                         .w_full()
-                        .pl(px(27.))
-                        .pr(px(8.))
-                        .rounded(px(6.5))
-                        .justify_start()
-                        .text_color(rgb(fg_hex))
-                        .when(active, |b| b.bg(rgb(p.nav_selected_bg(true))))
-                        .accessibility_label(tab.name.clone())
-                        .tooltip(tab.file.as_ref().map_or_else(
-                            || tab.name.clone(),
-                            |file| crate::storage::display_path(&file.path),
-                        ))
+                        .when(is_context_target, |d| {
+                            d.rounded(px(6.5))
+                                .border_1()
+                                .border_color(p.accent_soft(if p.dark { 0.80 } else { 0.70 }))
+                        })
                         .child(
-                            div()
+                            Button::new(("file", tab_id))
+                                .ghost()
+                                .h(px(28.))
                                 .w_full()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(7.))
-                                .text_size(px(ui - 0.5))
-                                .font_weight(if active {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
+                                .pl(px(27.))
+                                .pr(px(8.))
+                                .rounded(px(6.5))
+                                .justify_start()
                                 .text_color(rgb(fg_hex))
+                                .when(active, |b| b.bg(rgb(p.nav_selected_bg(true))))
+                                .when(!active && is_context_target, |b| b.bg(rgb(p.hover)))
+                                .accessibility_label(tab.name.clone())
+                                .tooltip(tab.file.as_ref().map_or_else(
+                                    || tab.name.clone(),
+                                    |file| crate::storage::display_path(&file.path),
+                                ))
                                 .child(
                                     div()
-                                        .flex_shrink_0()
-                                        .text_color(rgb(if active { p.accent } else { p.muted }))
-                                        .child(icon("file").with_size(px(13.5))),
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.))
+                                        .text_size(px(ui - 0.5))
+                                        .font_weight(if active {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(rgb(fg_hex))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_color(rgb(if active {
+                                                    p.accent
+                                                } else {
+                                                    p.muted
+                                                }))
+                                                .child(icon("file").with_size(px(13.5))),
+                                        )
+                                        .child(
+                                            div().flex_1().min_w_0().text_ellipsis().child(title),
+                                        )
+                                        .when(dirty, |d| {
+                                            d.child(
+                                                div()
+                                                    .size(px(5.))
+                                                    .rounded_full()
+                                                    .flex_shrink_0()
+                                                    .bg(rgb(p.accent)),
+                                            )
+                                        }),
                                 )
-                                .child(div().flex_1().min_w_0().text_ellipsis().child(title))
-                                .when(dirty, |d| {
-                                    d.child(
-                                        div()
-                                            .size(px(5.))
-                                            .rounded_full()
-                                            .flex_shrink_0()
-                                            .bg(rgb(p.accent)),
-                                    )
-                                }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |s, ev: &MouseDownEvent, w, c| {
-                                c.stop_propagation();
-                                s.open_document_menu(tab_id, ev.position, w, c);
-                            }),
-                        )
-                        .on_click(cx.listener(move |s, _, w, c| s.activate(index, w, c))),
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |s, ev: &MouseDownEvent, w, c| {
+                                        c.stop_propagation();
+                                        s.open_document_menu(tab_id, ev.position, w, c);
+                                    }),
+                                )
+                                .on_click(cx.listener(move |s, _, w, c| s.activate(index, w, c))),
+                        ),
                 );
             }
             entries = entries.child(
@@ -3221,6 +3304,7 @@ impl Render for Workbench {
             .on_action(cx.listener(|s, _: &OpenDocument, w, c| s.prompt_open(false, w, c)))
             .on_action(cx.listener(|s, _: &OpenFolder, w, c| s.prompt_open(true, w, c)))
             .on_action(cx.listener(|s, _: &SaveDocument, w, c| s.save(false, None, w, c)))
+            .on_action(cx.listener(|s, _: &SaveAllDocuments, w, c| s.save_all(w, c)))
             .on_action(cx.listener(|s, _: &SaveAsDocument, w, c| s.save(true, None, w, c)))
             .on_action(cx.listener(|s, _: &CloseDocument, w, c| s.request_close(s.active, w, c)))
             .on_action(cx.listener(|s, _: &NextDocument, w, c| {

@@ -1762,6 +1762,51 @@ impl Workbench {
             self.write_document(id, None, close.map(|c| c.1), w, c);
         }
     }
+    /// Save all dirty file-backed open tabs silently in parallel (VS Code / Zed
+    /// style). Untitled drafts are never auto-named or spammed with Save-As
+    /// dialogs; instead a quiet notice reports how many untitled drafts remain,
+    /// except when there are no file-backed dirty tabs and exactly one untitled
+    /// draft (which opens a single Save-As prompt for convenience).
+    pub(super) fn save_all(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        if self.ephemeral {
+            self.notice = Some(
+                crate::i18n::t(self.prefs.language)
+                    .notice_preview_no_disk_write
+                    .into(),
+            );
+            c.notify();
+            return;
+        }
+        let mut backed_ids = Vec::new();
+        let mut untitled_indices = Vec::new();
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            if !tab.dirty(c) || tab.saving {
+                continue;
+            }
+            if tab.file.is_some() {
+                backed_ids.push(tab.id);
+            } else {
+                untitled_indices.push(idx);
+            }
+        }
+        let saved_count = backed_ids.len();
+        let untitled_count = untitled_indices.len();
+        for id in backed_ids {
+            self.write_document(id, None, None, w, c);
+        }
+        if saved_count == 0 && untitled_count == 1 {
+            self.activate(untitled_indices[0], w, c);
+            self.save(true, None, w, c);
+            return;
+        }
+        if saved_count > 0 || untitled_count > 0 {
+            self.notice = Some(
+                crate::i18n::t(self.prefs.language).save_all_notice(saved_count, untitled_count),
+            );
+        }
+        self.focus_writer(w, c);
+        c.notify();
+    }
     fn write_document(
         &mut self,
         id: usize,
