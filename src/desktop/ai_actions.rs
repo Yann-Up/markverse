@@ -580,6 +580,37 @@ impl Workbench {
         f32::from(self.ai_fetched_models_scroll.max_offset().y)
     }
 
+    #[cfg(feature = "render-check")]
+    pub fn active_ai_primary_target(&self) -> (String, String) {
+        self.prefs
+            .ai
+            .resolved_primary()
+            .map(|(ch, m)| (ch.id.clone(), m))
+            .unwrap_or_default()
+    }
+
+    #[cfg(feature = "render-check")]
+    pub fn seed_ai_drawer_models_fixture(
+        &mut self,
+        ch0_models: &[&str],
+        ch1_models: &[&str],
+        c: &mut Context<Self>,
+    ) {
+        if let Some(ch0) = self.prefs.ai.channels.get_mut(0) {
+            ch0.models = ch0_models.iter().map(|s| (*s).to_owned()).collect();
+        }
+        if let Some(ch1) = self.prefs.ai.channels.get_mut(1) {
+            ch1.models = ch1_models.iter().map(|s| (*s).to_owned()).collect();
+        }
+        if let Some(ch0) = self.prefs.ai.channels.first() {
+            self.prefs.ai.primary_channel_id = ch0.id.clone();
+            if let Some(first) = ch0.models.first() {
+                self.prefs.ai.primary_model = first.clone();
+            }
+        }
+        c.notify();
+    }
+
     /// Flush any just-typed Base URL for the expanded channel into `self.prefs.ai` before network calls.
     fn flush_expanded_channel_base_url(&mut self, c: &mut Context<Self>) {
         let Some(ch_id) = self.ai_expanded_channel.clone() else {

@@ -638,6 +638,40 @@ fn ai_settings_surfaces(output: &str) {
         max_scroll_y > 400.0,
         "expected fetched models checklist to be scrollable, got max_offset.y={max_scroll_y}"
     );
+    // Verify the AI drawer upward model switcher can select a lower channel's model
+    // AND then switch back to the top channel's model (even though top rows extend above composer).
+    cx.update_window(handle, |_, w, c| {
+        view.update(c, |s, c| {
+            s.seed_ai_drawer_models_fixture(
+                &["top-model-a", "top-model-b"],
+                &["bot-model-1", "bot-model-2", "bot-model-3"],
+                c,
+            );
+        });
+        w.press("escape", c);
+        w.render_frame(c);
+        w.click("ai-drawer-toggle", c);
+        w.render_frame(c);
+        w.click("ai-composer-model-pill", c);
+        w.render_frame(c);
+        // Click lower channel's model (index 2).
+        w.click(("ai-model-opt", 2usize), c);
+        w.render_frame(c);
+        assert_eq!(
+            view.read(c).active_ai_primary_target(),
+            ("custom".to_owned(), "bot-model-1".to_owned())
+        );
+        // Re-open switcher and click upper channel's top model (index 0, extending above composer).
+        w.click("ai-composer-model-pill", c);
+        w.render_frame(c);
+        w.click(("ai-model-opt", 0usize), c);
+        w.render_frame(c);
+        assert_eq!(
+            view.read(c).active_ai_primary_target(),
+            ("deepseek".to_owned(), "top-model-a".to_owned())
+        );
+    })
+    .unwrap();
     save_screenshot(
         &mut cx,
         handle,
