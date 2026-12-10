@@ -190,12 +190,6 @@ impl Workbench {
                 i.set_value(url, w, c);
             });
             self.ai_api_key.update(c, |i, c| i.set_value("", w, c));
-            self.ai_custom_model_input
-                .update(c, |i, c| i.set_value("", w, c));
-            self.ai_model_filter_input
-                .update(c, |i, c| i.set_value("", w, c));
-            self.ai_fetched_models_scroll
-                .set_offset(point(px(0.), px(0.)));
             self.load_ai_api_key_for_channel(&ch_id, w, c);
         }
     }
@@ -337,7 +331,11 @@ impl Workbench {
     pub(super) fn toggle_ai_channel_enabled(&mut self, channel_id: String, c: &mut Context<Self>) {
         if let Some(ch) = self.prefs.ai.channel_mut(&channel_id) {
             ch.enabled = !ch.enabled;
+            let now_enabled = ch.enabled;
             self.prefs.ai.ensure_valid_bindings();
+            if now_enabled {
+                self.ai_models_status = None;
+            }
             c.notify();
             self.persist_preferences(c);
         }
@@ -390,96 +388,6 @@ impl Workbench {
         self.persist_preferences(c);
     }
 
-    /// Toggle whether `model` is included in `channel_id`'s curated model list.
-    pub(super) fn toggle_ai_channel_model(
-        &mut self,
-        channel_id: String,
-        model: String,
-        c: &mut Context<Self>,
-    ) {
-        let trimmed = model.trim().to_owned();
-        if trimmed.is_empty() {
-            return;
-        }
-        let Some(ch) = self.prefs.ai.channel_mut(&channel_id) else {
-            return;
-        };
-        let was_empty = ch.models.is_empty();
-        let added = ch.toggle_model(&trimmed);
-        if added && was_empty && self.prefs.ai.primary_channel_id == channel_id {
-            self.prefs.ai.primary_model = trimmed;
-        }
-        c.notify();
-        self.persist_preferences(c);
-    }
-
-    /// Add a custom model ID typed in `ai_custom_model_input` to `channel_id`.
-    pub(super) fn add_custom_ai_model_from_input(
-        &mut self,
-        channel_id: String,
-        w: &mut Window,
-        c: &mut Context<Self>,
-    ) {
-        let raw = self.ai_custom_model_input.read(c).value().trim().to_owned();
-        if raw.is_empty() {
-            return;
-        }
-        if let Some(ch) = self.prefs.ai.channel_mut(&channel_id) {
-            let was_empty = ch.models.is_empty();
-            ch.add_model(&raw);
-            if was_empty && self.prefs.ai.primary_channel_id == channel_id {
-                self.prefs.ai.primary_model = raw;
-            }
-        }
-        self.ai_custom_model_input
-            .update(c, |i, c| i.set_value("", w, c));
-        c.notify();
-        self.persist_preferences(c);
-    }
-
-    /// Select all currently filtered fetched models for `channel_id`.
-    pub(super) fn select_filtered_ai_models(&mut self, channel_id: String, c: &mut Context<Self>) {
-        let query = self
-            .ai_model_filter_input
-            .read(c)
-            .value()
-            .trim()
-            .to_lowercase();
-        let Some(fetched) = self.ai_fetched_by_channel.get(&channel_id).cloned() else {
-            return;
-        };
-        let mut first_added: Option<String> = None;
-        if let Some(ch) = self.prefs.ai.channel_mut(&channel_id) {
-            let was_empty = ch.models.is_empty();
-            for m in fetched {
-                if query.is_empty() || m.to_lowercase().contains(&query) {
-                    ch.add_model(&m);
-                }
-            }
-            if was_empty {
-                first_added = ch.models.first().cloned();
-            }
-        } else {
-            return;
-        }
-        if let Some(first) = first_added
-            && self.prefs.ai.primary_channel_id == channel_id
-        {
-            self.prefs.ai.primary_model = first;
-        }
-        c.notify();
-        self.persist_preferences(c);
-    }
-
-    /// Clear all curated models for `channel_id`.
-    pub(super) fn clear_ai_channel_models(&mut self, channel_id: String, c: &mut Context<Self>) {
-        if let Some(ch) = self.prefs.ai.channel_mut(&channel_id) {
-            ch.models.clear();
-            c.notify();
-            self.persist_preferences(c);
-        }
-    }
-
     /// Bind primary or fast model to an explicit `(channel_id, model)` pair (or clear fast when empty).
     pub(super) fn bind_ai_model(
         &mut self,
@@ -494,6 +402,9 @@ impl Workbench {
                 self.prefs.ai.fast_channel_id.clear();
                 self.prefs.ai.fast_model.clear();
             } else {
+                if let Some(ch) = self.prefs.ai.channel_mut(&channel_id) {
+                    ch.add_model(&trimmed);
+                }
                 self.prefs.ai.fast_channel_id = channel_id;
                 self.prefs.ai.fast_model = trimmed;
             }
@@ -511,50 +422,24 @@ impl Workbench {
         self.persist_preferences(c);
     }
 
-    fn apply_fetched_ai_models_for_channel(
-        &mut self,
-        channel_id: String,
-        models: Vec<String>,
-        c: &mut Context<Self>,
-    ) {
-        let count = models.len();
-        if let Some(first) = models.first().cloned()
-            && let Some(ch) = self.prefs.ai.channel_mut(&channel_id)
-        {
-            // For channels without curated models (or untouched preset defaults),
-            // make the first live model immediately ready without clobbering user picks.
-            let is_untouched_default = ch.models.is_empty()
-                || (ch.models.len() == 1
-                    && ch.models[0] == ch.preset.default_model()
-                    && !models.iter().any(|m| m == &ch.models[0]));
-            if is_untouched_default {
-                ch.models.clear();
-                ch.add_model(&first);
-                if self.prefs.ai.primary_channel_id == channel_id {
-                    self.prefs.ai.primary_model = first;
-                }
-                self.persist_preferences(c);
-            }
-        }
-        self.ai_fetched_by_channel
-            .insert(channel_id.clone(), models);
-        self.ai_models_status = Some((
-            channel_id,
-            true,
-            crate::i18n::t(self.prefs.language).ai_models_fetched(count),
-        ));
-        c.notify();
-    }
-
     #[cfg(feature = "render-check")]
     pub fn complete_ai_models_fixture(&mut self, models: &[&str], c: &mut Context<Self>) -> String {
         let ch_id = self
             .ai_expanded_channel
             .clone()
             .unwrap_or_else(|| self.prefs.ai.primary_channel_id.clone());
-        self.apply_fetched_ai_models_for_channel(
-            ch_id,
-            models.iter().map(|m| (*m).to_owned()).collect(),
+        let ch_name = self
+            .prefs
+            .ai
+            .channel(&ch_id)
+            .map(|ch| ch.display_name().to_owned())
+            .unwrap_or_else(|| ch_id.clone());
+        self.apply_fetched_ai_models_batch(
+            vec![(
+                ch_id,
+                ch_name,
+                Ok(models.iter().map(|m| (*m).to_owned()).collect()),
+            )],
             c,
         );
         self.prefs
@@ -573,11 +458,6 @@ impl Workbench {
     ) -> String {
         self.add_ai_channel(preset, w, c);
         self.ai_expanded_channel.clone().unwrap_or_default()
-    }
-
-    #[cfg(feature = "render-check")]
-    pub fn ai_fetched_models_max_scroll_y(&self) -> f32 {
-        f32::from(self.ai_fetched_models_scroll.max_offset().y)
     }
 
     #[cfg(feature = "render-check")]
@@ -627,51 +507,182 @@ impl Workbench {
         }
     }
 
-    /// Actively fetch a specific channel's live `/models` list on a background worker.
-    pub(super) fn fetch_ai_models_for_channel(
-        &mut self,
-        channel_id: String,
-        c: &mut Context<Self>,
-    ) {
+    /// Actively fetch live `/models` lists for all enabled AI channels on a background worker.
+    pub(super) fn fetch_all_enabled_ai_models(&mut self, c: &mut Context<Self>) {
         if self.ai_models_busy {
             return;
         }
         self.flush_expanded_channel_base_url(c);
         self.persist_ai_api_key(c);
+
+        let targets: Vec<(String, String)> = self
+            .prefs
+            .ai
+            .channels
+            .iter()
+            .filter(|ch| ch.enabled)
+            .map(|ch| (ch.id.clone(), ch.display_name().to_owned()))
+            .collect();
+        if targets.is_empty() {
+            let msg = crate::i18n::t(self.prefs.language)
+                .set_ai_no_enabled_channels()
+                .to_owned();
+            self.ai_models_status = Some((String::new(), false, msg.clone()));
+            c.spawn(async move |this, c| {
+                c.background_executor()
+                    .timer(std::time::Duration::from_secs(4))
+                    .await;
+                let _ = this.update(c, |s, c| {
+                    if s.ai_models_status
+                        .as_ref()
+                        .is_some_and(|(id, ok, m)| !*ok && id.is_empty() && m == &msg)
+                    {
+                        s.ai_models_status = None;
+                        c.notify();
+                    }
+                });
+            })
+            .detach();
+            c.notify();
+            return;
+        }
+
         self.ai_models_generation = self.ai_models_generation.wrapping_add(1);
         let generation = self.ai_models_generation;
         self.ai_models_busy = true;
-        self.ai_models_channel_id = Some(channel_id.clone());
+        self.ai_models_channel_id = None;
         self.ai_models_status = None;
         c.notify();
 
         let ai_prefs = self.prefs.ai.clone();
         let secrets = self.effective_ai_secret_store(c);
         let abort = AbortHandle::new();
-        let worker_ch_id = channel_id.clone();
         let worker = c.background_executor().spawn(async move {
             let mgr = AiManager::new(ai_prefs, secrets);
-            mgr.list_models_for_channel(&worker_ch_id, &abort)
+            if targets.len() == 1 {
+                let (id, name) = &targets[0];
+                let res = mgr
+                    .list_models_for_channel(id, &abort)
+                    .map_err(|e| e.to_string());
+                vec![(id.clone(), name.clone(), res)]
+            } else {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = targets
+                        .iter()
+                        .map(|(id, name)| {
+                            let mgr_ref = &mgr;
+                            let abort_ref = &abort;
+                            let id_s = id.as_str();
+                            scope.spawn(move || {
+                                let res = mgr_ref
+                                    .list_models_for_channel(id_s, abort_ref)
+                                    .map_err(|e| e.to_string());
+                                (id.clone(), name.clone(), res)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .filter_map(|h| h.join().ok())
+                        .collect::<Vec<_>>()
+                })
+            }
         });
 
         c.spawn(async move |this, c| {
-            let result = worker.await;
+            let results = worker.await;
             let _ = this.update(c, |s, c| {
                 if s.ai_models_generation != generation {
                     return;
                 }
                 s.ai_models_busy = false;
                 s.ai_models_channel_id = None;
-                match result {
-                    Ok(models) => s.apply_fetched_ai_models_for_channel(channel_id, models, c),
-                    Err(err) => {
-                        s.ai_models_status = Some((channel_id, false, err.to_string()));
-                    }
-                }
+                s.apply_fetched_ai_models_batch(results, c);
                 c.notify();
             });
         })
         .detach();
+    }
+
+    fn apply_fetched_ai_models_batch(
+        &mut self,
+        results: Vec<(String, String, Result<Vec<String>, String>)>,
+        c: &mut Context<Self>,
+    ) {
+        let mut total_models = 0usize;
+        let mut succeeded = 0usize;
+        let mut errors: Vec<(String, String)> = Vec::new();
+        let multi = results.len() > 1;
+
+        for (ch_id, ch_name, res) in results {
+            match res {
+                Ok(models) => {
+                    succeeded += 1;
+                    total_models += models.len();
+                    if !models.is_empty()
+                        && let Some(ch) = self.prefs.ai.channel_mut(&ch_id)
+                    {
+                        ch.models.clear();
+                        for m in &models {
+                            ch.add_model(m);
+                        }
+                        let first_model = ch.models.first().cloned();
+                        let ch_enabled = ch.enabled;
+                        if let Some(first) = first_model
+                            && ch_enabled
+                            && self.prefs.ai.primary_model.trim().is_empty()
+                        {
+                            self.prefs.ai.primary_channel_id = ch_id.clone();
+                            self.prefs.ai.primary_model = first;
+                        }
+                    }
+                    self.ai_fetched_by_channel.insert(ch_id, models);
+                }
+                Err(err) => {
+                    errors.push((ch_name, err));
+                }
+            }
+        }
+
+        if succeeded > 0 {
+            self.persist_preferences(c);
+        }
+
+        let t = crate::i18n::t(self.prefs.language);
+        if succeeded > 0 {
+            let msg = t.ai_models_fetched(total_models);
+            self.ai_models_status = Some((String::new(), true, msg.clone()));
+            c.spawn(async move |this, c| {
+                c.background_executor()
+                    .timer(std::time::Duration::from_secs(4))
+                    .await;
+                let _ = this.update(c, |s, c| {
+                    if s.ai_models_status
+                        .as_ref()
+                        .is_some_and(|(id, ok, m)| *ok && id.is_empty() && m == &msg)
+                    {
+                        s.ai_models_status = None;
+                        c.notify();
+                    }
+                });
+            })
+            .detach();
+        } else {
+            let msg = if !multi {
+                errors
+                    .into_iter()
+                    .next()
+                    .map(|(_, e)| e)
+                    .unwrap_or_default()
+            } else {
+                errors
+                    .iter()
+                    .map(|(name, e)| format!("{name}: {e}"))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            };
+            self.ai_models_status = Some((String::new(), false, msg));
+        }
     }
 
     pub(super) fn set_ai_temperature(&mut self, temp_x100: u16, c: &mut Context<Self>) {
@@ -739,7 +750,25 @@ impl Workbench {
                     Err(AiError::Cancelled) => (false, t.notice_probe_cancelled.into()),
                     Err(err) => (false, err.to_string()),
                 };
-                s.ai_probe_status = Some((channel_id, ok, msg));
+                s.ai_models_status = None;
+                s.ai_probe_status = Some((channel_id.clone(), ok, msg.clone()));
+                if ok {
+                    c.spawn(async move |this, c| {
+                        c.background_executor()
+                            .timer(std::time::Duration::from_secs(4))
+                            .await;
+                        let _ = this.update(c, |s, c| {
+                            if s.ai_probe_status
+                                .as_ref()
+                                .is_some_and(|(id, ok, m)| *ok && id == &channel_id && m == &msg)
+                            {
+                                s.ai_probe_status = None;
+                                c.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
                 c.notify();
             });
         })

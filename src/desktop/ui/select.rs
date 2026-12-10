@@ -76,6 +76,7 @@ pub(crate) struct UiSelectTrigger {
     leading: Option<SelectLeading>,
     preview_font: Option<SharedString>,
     open: bool,
+    placeholder: bool,
     width: f32,
     palette: Palette,
     anchor_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -96,6 +97,7 @@ impl UiSelectTrigger {
             leading: None,
             preview_font: None,
             open,
+            placeholder: false,
             width: 244.,
             palette,
             anchor_bounds,
@@ -110,6 +112,11 @@ impl UiSelectTrigger {
 
     pub fn preview_font(mut self, family: SharedString) -> Self {
         self.preview_font = Some(family);
+        self
+    }
+
+    pub fn placeholder(mut self, placeholder: bool) -> Self {
+        self.placeholder = placeholder;
         self
     }
 
@@ -180,6 +187,7 @@ impl RenderOnce for UiSelectTrigger {
                                     .when_some(self.preview_font, |d, fam| d.font_family(fam))
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::NORMAL)
+                                    .when(self.placeholder, |d| d.text_color(rgb(p.muted)))
                                     .child(self.label),
                             ),
                     )
@@ -211,7 +219,7 @@ pub(crate) struct UiSelectPopover {
     palette: Palette,
     search: Option<Entity<InputState>>,
     scroll: ScrollHandle,
-    highlighted: usize,
+    highlighted: Option<usize>,
     entries: Vec<SelectEntry>,
     empty_text: SharedString,
     on_dismiss: SelectCallback,
@@ -225,7 +233,7 @@ impl UiSelectPopover {
         anchor: Bounds<Pixels>,
         palette: Palette,
         scroll: ScrollHandle,
-        highlighted: usize,
+        highlighted: Option<usize>,
         entries: Vec<SelectEntry>,
         empty_text: impl Into<SharedString>,
         on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
@@ -342,7 +350,7 @@ impl RenderOnce for UiSelectPopover {
                     on_select,
                     on_hover,
                 } => {
-                    let is_highlighted = item_index == self.highlighted;
+                    let is_highlighted = self.highlighted == Some(item_index);
                     let idx = item_index;
                     item_index += 1;
                     let btn = Button::new(("select-opt", idx))

@@ -1834,6 +1834,36 @@ impl I18n {
         }
     }
 
+    pub fn set_ai_use_custom_model(self, model: &str) -> String {
+        match self.0 {
+            UiLanguage::ZhCn => format!("使用自定义模型：{model}"),
+            UiLanguage::ZhTw => format!("使用自訂模型：{model}"),
+            UiLanguage::En => format!("Use custom model: {model}"),
+            UiLanguage::Ja => format!("カスタムモデルを使用：{model}"),
+            UiLanguage::Ko => format!("사용자 지정 모델 사용: {model}"),
+        }
+    }
+
+    pub fn set_ai_select_model_ph(self) -> &'static str {
+        match self.0 {
+            UiLanguage::ZhCn => "请选择或输入模型",
+            UiLanguage::ZhTw => "請選擇或輸入模型",
+            UiLanguage::En => "Select or enter model",
+            UiLanguage::Ja => "モデルを選択または入力",
+            UiLanguage::Ko => "모델 선택 또는 입력",
+        }
+    }
+
+    pub fn set_ai_no_enabled_channels(self) -> &'static str {
+        match self.0 {
+            UiLanguage::ZhCn => "请先在上方开启至少一个模型渠道",
+            UiLanguage::ZhTw => "請先在上方開啟至少一個模型渠道",
+            UiLanguage::En => "Enable at least one model channel above first",
+            UiLanguage::Ja => "先に上のモデルチャネルを 1 つ以上有効にしてください",
+            UiLanguage::Ko => "먼저 위의 모델 채널을 하나 이상 활성화하세요",
+        }
+    }
+
     pub fn recovery_write_failed_dialog(self, err: &str) -> String {
         match self.0 {
             UiLanguage::ZhCn => format!(

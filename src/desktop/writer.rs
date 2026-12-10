@@ -866,8 +866,8 @@ impl Writer {
         self.prose_overlay_dirty = true;
     }
     pub fn sync_line_endings_from_source(&mut self) {
-        let crlf = self.editor.document.source().contains("\r\n");
-        self.prose.set_crlf(crlf);
+        self.prose
+            .sync_line_endings_from_source(self.editor.document.source());
         self.synced_doc_revision = self.editor.document.revision();
     }
     fn sync_prose_to_editor(&mut self) {

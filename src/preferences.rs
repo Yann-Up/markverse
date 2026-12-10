@@ -359,6 +359,44 @@ impl LineEndingPref {
             _ => None,
         }
     }
+    /// Apply the user's line-ending preference on save.
+    ///
+    /// Existing files (`is_new_file == false`) always keep their original line
+    /// endings byte-for-byte; only brand-new files apply `Lf` / `Crlf`.
+    pub fn resolve_for_save(
+        self,
+        source: std::sync::Arc<str>,
+        is_new_file: bool,
+    ) -> std::sync::Arc<str> {
+        if !is_new_file {
+            return source;
+        }
+        match self {
+            Self::Auto => source,
+            Self::Lf => {
+                if source.contains("\r\n") {
+                    std::sync::Arc::from(source.replace("\r\n", "\n"))
+                } else {
+                    source
+                }
+            }
+            Self::Crlf => {
+                let converted = source.replace("\r\n", "\n").replace('\n', "\r\n");
+                if converted == source.as_ref() {
+                    source
+                } else {
+                    std::sync::Arc::from(converted)
+                }
+            }
+        }
+    }
+    /// Preferred EOL sequence when scaffolding a brand-new file on disk.
+    pub fn new_file_eol(self) -> &'static str {
+        match self {
+            Self::Crlf => "\r\n",
+            Self::Lf | Self::Auto => "\n",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -714,10 +752,6 @@ impl AiChannelConfig {
         name: impl Into<String>,
         preset: AiProviderPresetId,
     ) -> Self {
-        let initial_models = match preset {
-            AiProviderPresetId::Custom => Vec::new(),
-            _ => vec![preset.default_model().to_owned()],
-        };
         Self {
             id: id.into(),
             name: name.into(),
@@ -725,7 +759,7 @@ impl AiChannelConfig {
             protocol: preset.default_protocol(),
             base_url: String::new(),
             enabled: true,
-            models: initial_models,
+            models: Vec::new(),
         }
     }
 
@@ -825,12 +859,11 @@ impl Default for AiPreferences {
             AiProviderPresetId::DeepSeek,
         );
         let primary_channel_id = default_channel.id.clone();
-        let primary_model = AiProviderPresetId::DeepSeek.default_model().to_owned();
         Self {
             enabled: false,
             channels: vec![default_channel],
             primary_channel_id,
-            primary_model,
+            primary_model: String::new(),
             fast_channel_id: String::new(),
             fast_model: String::new(),
             temperature_x100: 70,
@@ -896,21 +929,23 @@ impl AiPreferences {
     }
 
     /// Resolve the active primary `(channel, model_id)` pair with graceful fallbacks.
+    /// Returns `None` when no enabled channel has any configured/fetched model yet.
     pub fn resolved_primary(&self) -> Option<(&AiChannelConfig, String)> {
+        if let Some(ch) = self.channel(&self.primary_channel_id).filter(|c| c.enabled) {
+            let bound = self.primary_model.trim();
+            if !bound.is_empty() {
+                return Some((ch, bound.to_owned()));
+            }
+            if let Some(first) = ch.models.first() {
+                return Some((ch, first.clone()));
+            }
+        }
         let ch = self
-            .channel(&self.primary_channel_id)
-            .filter(|c| c.enabled)
-            .or_else(|| self.channels.iter().find(|c| c.enabled))
-            .or_else(|| self.channel(&self.primary_channel_id))
-            .or_else(|| self.channels.first())?;
-        let model = if ch.id == self.primary_channel_id && !self.primary_model.trim().is_empty() {
-            self.primary_model.trim().to_owned()
-        } else if let Some(first) = ch.models.first() {
-            first.clone()
-        } else {
-            ch.preset.default_model().to_owned()
-        };
-        Some((ch, model))
+            .channels
+            .iter()
+            .find(|c| c.enabled && !c.models.is_empty())?;
+        let first = ch.models.first()?;
+        Some((ch, first.clone()))
     }
 
     /// Resolve the optional fast continuation `(channel, model_id)` pair (`None` = reuse primary).
@@ -946,7 +981,7 @@ impl AiPreferences {
                 AiProviderPresetId::DeepSeek,
             );
             self.primary_channel_id = def.id.clone();
-            self.primary_model = AiProviderPresetId::DeepSeek.default_model().to_owned();
+            self.primary_model.clear();
             self.channels.push(def);
         }
 
@@ -954,31 +989,24 @@ impl AiPreferences {
             .channel(&self.primary_channel_id)
             .is_some_and(|c| c.enabled);
         if !primary_valid {
-            if let Some(first_enabled) = self.channels.iter().find(|c| c.enabled) {
+            if let Some(first_enabled) = self
+                .channels
+                .iter()
+                .find(|c| c.enabled && !c.models.is_empty())
+                .or_else(|| self.channels.iter().find(|c| c.enabled))
+            {
                 self.primary_channel_id = first_enabled.id.clone();
-                if let Some(first_model) = first_enabled.models.first() {
-                    self.primary_model = first_model.clone();
-                } else {
-                    self.primary_model = first_enabled.preset.default_model().to_owned();
-                }
+                self.primary_model = first_enabled.models.first().cloned().unwrap_or_default();
             } else if let Some(first) = self.channels.first() {
                 self.primary_channel_id = first.id.clone();
                 if self.primary_model.trim().is_empty() {
-                    self.primary_model = first
-                        .models
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| first.preset.default_model().to_owned());
+                    self.primary_model = first.models.first().cloned().unwrap_or_default();
                 }
             }
         } else if self.primary_model.trim().is_empty()
             && let Some(ch) = self.channel(&self.primary_channel_id)
         {
-            self.primary_model = ch
-                .models
-                .first()
-                .cloned()
-                .unwrap_or_else(|| ch.preset.default_model().to_owned());
+            self.primary_model = ch.models.first().cloned().unwrap_or_default();
         }
 
         if !self.fast_model.trim().is_empty() {
@@ -2227,6 +2255,10 @@ mod tests {
     #[test]
     fn multi_channel_cross_binding_and_disable_fallback() {
         let mut ai = AiPreferences::default();
+        assert!(ai.resolved_primary().is_none());
+        ai.channel_mut("deepseek")
+            .unwrap()
+            .add_model("deepseek-chat");
         let relay_id = ai
             .add_channel_from_preset(AiProviderPresetId::Custom, "本地中转")
             .unwrap();
@@ -2251,5 +2283,56 @@ mod tests {
         let (f_ch2, f_m2) = ai.effective_target(true).unwrap();
         assert_eq!(f_ch2.id, "deepseek");
         assert_eq!(f_m2, "deepseek-chat");
+    }
+
+    #[test]
+    fn line_ending_pref_only_applies_to_new_files() {
+        let mixed: std::sync::Arc<str> = std::sync::Arc::from("line1\r\nline2\nline3\r\n");
+        let crlf: std::sync::Arc<str> = std::sync::Arc::from("a\r\nb\r\n");
+        let lf: std::sync::Arc<str> = std::sync::Arc::from("a\nb\n");
+
+        // Existing files MUST keep their exact original bytes regardless of preference.
+        for pref in [
+            LineEndingPref::Auto,
+            LineEndingPref::Lf,
+            LineEndingPref::Crlf,
+        ] {
+            assert_eq!(
+                pref.resolve_for_save(mixed.clone(), false).as_ref(),
+                mixed.as_ref()
+            );
+            assert_eq!(
+                pref.resolve_for_save(crlf.clone(), false).as_ref(),
+                crlf.as_ref()
+            );
+            assert_eq!(
+                pref.resolve_for_save(lf.clone(), false).as_ref(),
+                lf.as_ref()
+            );
+        }
+
+        // Brand-new files apply explicit Lf / Crlf and keep Auto untouched.
+        assert_eq!(
+            LineEndingPref::Auto
+                .resolve_for_save(mixed.clone(), true)
+                .as_ref(),
+            mixed.as_ref()
+        );
+        assert_eq!(
+            LineEndingPref::Lf
+                .resolve_for_save(mixed.clone(), true)
+                .as_ref(),
+            "line1\nline2\nline3\n"
+        );
+        assert_eq!(
+            LineEndingPref::Crlf
+                .resolve_for_save(mixed.clone(), true)
+                .as_ref(),
+            "line1\r\nline2\r\nline3\r\n"
+        );
+
+        assert_eq!(LineEndingPref::Auto.new_file_eol(), "\n");
+        assert_eq!(LineEndingPref::Lf.new_file_eol(), "\n");
+        assert_eq!(LineEndingPref::Crlf.new_file_eol(), "\r\n");
     }
 }

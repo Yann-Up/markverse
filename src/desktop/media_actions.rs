@@ -382,13 +382,16 @@ impl Workbench {
         self.finish_image_store_task(tab_id, is_s3, worker, w, c);
     }
 
-    /// Explicitly save a previously failed cloud-upload image to local storage.
+    /// Switch image storage mode to Local (persisted) and save the previously failed image locally.
     pub(super) fn save_failed_image_locally(
         &mut self,
         tab_id: usize,
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
+        self.prefs.media.storage = ImageStorageMode::Local;
+        self.persist_preferences(c);
+
         let Some(payload) = self.pending_failed_image.take() else {
             self.dismiss(w, c);
             return;
@@ -402,8 +405,7 @@ impl Workbench {
             workspace_dir: self.folder.clone(),
             ephemeral: self.ephemeral,
         };
-        let mut prefs = self.prefs.media.clone();
-        prefs.storage = ImageStorageMode::Local;
+        let prefs = self.prefs.media.clone();
         let secrets = self.effective_secret_store(c);
         self.dismiss(w, c);
         self.media_uploading = true;

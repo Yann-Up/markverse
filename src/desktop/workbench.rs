@@ -191,7 +191,7 @@ pub struct Workbench {
     pub(super) shortcut_conflict: Option<String>,
     pub(super) font_picker: Option<FontPickerTarget>,
     pub(super) font_picker_anchors: [std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>; 8],
-    pub(super) font_picker_highlight: usize,
+    pub(super) font_picker_highlight: Option<usize>,
     pub(super) font_search: Entity<InputState>,
     pub(super) font_picker_scroll: ScrollHandle,
     pub(super) language_before_preview: Option<UiLanguage>,
@@ -286,9 +286,6 @@ pub struct Workbench {
     pub(super) ai_channel_name: Entity<InputState>,
     pub(super) ai_base_url: Entity<InputState>,
     pub(super) ai_api_key: Entity<InputState>,
-    pub(super) ai_custom_model_input: Entity<InputState>,
-    pub(super) ai_model_filter_input: Entity<InputState>,
-    pub(super) ai_fetched_models_scroll: ScrollHandle,
     pub(super) ai_model_picker_scroll: ScrollHandle,
     pub(super) ai_system_prompt: Entity<TextareaState>,
     pub(super) ai_drawer_open: bool,
@@ -481,10 +478,6 @@ impl Workbench {
                 .masked(true)
                 .placeholder(t.ph_secret_keychain)
         });
-        let ai_custom_model_input =
-            cx.new(|c| InputState::new(window, c).placeholder(t.set_ai_add_model_ph));
-        let ai_model_filter_input =
-            cx.new(|c| InputState::new(window, c).placeholder(t.set_ai_filter_models_ph));
         let ai_system_prompt =
             cx.new(|c| TextareaState::new(window, c).placeholder(t.ph_ai_system_prompt));
         let ai_chat_input = cx.new(|c| {
@@ -516,9 +509,10 @@ impl Workbench {
                 }
                 _ => {}
             }),
-            cx.subscribe_in(&font_search, window, |s, _, event, w, c| match event {
+            cx.subscribe_in(&font_search, window, |s, state, event, w, c| match event {
                 InputEvent::Change => {
-                    s.font_picker_highlight = 0;
+                    let has_query = !state.read(c).value().trim().is_empty();
+                    s.font_picker_highlight = has_query.then_some(0);
                     s.font_picker_scroll.set_offset(point(px(0.), px(0.)));
                     c.notify();
                 }
@@ -706,23 +700,6 @@ impl Workbench {
                     s.persist_ai_api_key(c);
                 }
             }),
-            cx.subscribe_in(
-                &ai_custom_model_input,
-                window,
-                |s, _, event: &InputEvent, w, c| {
-                    if matches!(event, InputEvent::PressEnter { .. })
-                        && let Some(ch_id) = s.ai_expanded_channel.clone()
-                    {
-                        s.add_custom_ai_model_from_input(ch_id, w, c);
-                    }
-                },
-            ),
-            cx.subscribe(&ai_model_filter_input, |s, _, event: &InputEvent, c| {
-                if matches!(event, InputEvent::Change) {
-                    s.ai_fetched_models_scroll.set_offset(point(px(0.), px(0.)));
-                    c.notify();
-                }
-            }),
             cx.subscribe(&ai_system_prompt, |s, state, event: &InputEvent, c| {
                 if matches!(event, InputEvent::Change | InputEvent::Blur) {
                     let val = state.read(c).value().trim().to_owned();
@@ -782,7 +759,7 @@ impl Workbench {
                 std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
                 std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             ],
-            font_picker_highlight: 0,
+            font_picker_highlight: None,
             font_search,
             font_picker_scroll: ScrollHandle::new(),
             language_before_preview: None,
@@ -878,9 +855,6 @@ impl Workbench {
             ai_channel_name,
             ai_base_url,
             ai_api_key,
-            ai_custom_model_input,
-            ai_model_filter_input,
-            ai_fetched_models_scroll: ScrollHandle::new(),
             ai_model_picker_scroll: ScrollHandle::new(),
             ai_system_prompt,
             ai_drawer_open: false,
@@ -1954,15 +1928,12 @@ impl Workbench {
         c.notify();
         let snapshot = self.tabs[index].writer.read(c).editor.snapshot();
         let snapshot_rev = snapshot.revision;
-        let payload: Arc<str> = match self.prefs.line_ending {
-            LineEndingPref::Auto => snapshot.source.clone(),
-            LineEndingPref::Lf => Arc::from(snapshot.source.replace("\r\n", "\n")),
-            LineEndingPref::Crlf => {
-                Arc::from(snapshot.source.replace("\r\n", "\n").replace('\n', "\r\n"))
-            }
-        };
-        let normalized_line_endings = payload.as_ref() != snapshot.source.as_ref();
         let file = self.tabs[index].file.clone();
+        let payload: Arc<str> = self
+            .prefs
+            .line_ending
+            .resolve_for_save(snapshot.source.clone(), file.is_none());
+        let normalized_line_endings = payload.as_ref() != snapshot.source.as_ref();
         let err_no_path = crate::i18n::t(self.prefs.language).err_no_save_path;
         let worker = c.background_executor().spawn(async move {
             if let Some(path) = path {
@@ -2586,7 +2557,7 @@ impl Workbench {
         } else {
             self.revert_language_preview(w, c);
             self.font_picker = Some(target);
-            self.font_picker_highlight = 0;
+            self.font_picker_highlight = None;
             self.font_picker_scroll.set_offset(point(px(0.), px(0.)));
             self.font_search.update(c, |input, c| {
                 input.set_value("", w, c);
@@ -2603,16 +2574,23 @@ impl Workbench {
         if count == 0 {
             return;
         }
-        let next = if delta < 0 {
-            if self.font_picker_highlight == 0 {
-                count - 1
-            } else {
-                self.font_picker_highlight - 1
+        let next = match self.font_picker_highlight {
+            None => {
+                if delta < 0 {
+                    count - 1
+                } else {
+                    0
+                }
             }
-        } else {
-            (self.font_picker_highlight + 1) % count
+            Some(cur) => {
+                if delta < 0 {
+                    if cur == 0 { count - 1 } else { cur - 1 }
+                } else {
+                    (cur + 1) % count
+                }
+            }
         };
-        self.font_picker_highlight = next;
+        self.font_picker_highlight = Some(next);
         // Gently keep highlighted row visible inside the popover list
         let est_y = (next as f32) * 33.0;
         let cur = f32::from(-self.font_picker_scroll.offset().y).max(0.0);
@@ -2712,10 +2690,6 @@ impl Workbench {
             .update(c, |i, c| i.set_placeholder(t.set_ai_channel_name_ph, w, c));
         self.ai_api_key
             .update(c, |i, c| i.set_placeholder(t.ph_secret_keychain, w, c));
-        self.ai_custom_model_input
-            .update(c, |i, c| i.set_placeholder(t.set_ai_add_model_ph, w, c));
-        self.ai_model_filter_input
-            .update(c, |i, c| i.set_placeholder(t.set_ai_filter_models_ph, w, c));
         self.ai_system_prompt
             .update(c, |i, c| i.set_placeholder(t.ph_ai_system_prompt, w, c));
         self.ai_chat_input
@@ -3656,7 +3630,8 @@ accent = "#88c0d0"
             .trim_end_matches(".markdown")
             .trim_end_matches(".md")
             .to_owned();
-        let initial: Arc<str> = Arc::from(format!("# {title}\n\n"));
+        let eol = self.prefs.line_ending.new_file_eol();
+        let initial: Arc<str> = Arc::from(format!("# {title}{eol}{eol}"));
         let worker = c
             .background_executor()
             .spawn(async move { storage::create(&target, initial) });

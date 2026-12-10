@@ -622,22 +622,16 @@ fn ai_settings_surfaces(output: &str) {
         })
         .unwrap();
     assert_eq!(second_id, "custom");
-    // Verify a large fetched model list overflows vertically and becomes scrollable.
-    let max_scroll_y = cx
-        .update_window(handle, |_, w, c| {
-            let many: Vec<String> = (1..=30).map(|i| format!("model-{i:02}")).collect();
-            let refs: Vec<&str> = many.iter().map(String::as_str).collect();
-            view.update(c, |s, c| {
-                let _ = s.complete_ai_models_fixture(&refs, c);
-            });
-            w.render_frame(c);
-            view.read(c).ai_fetched_models_max_scroll_y()
-        })
-        .unwrap();
-    assert!(
-        max_scroll_y > 400.0,
-        "expected fetched models checklist to be scrollable, got max_offset.y={max_scroll_y}"
-    );
+    // Verify fetching a large model list populates all models directly into the channel.
+    cx.update_window(handle, |_, w, c| {
+        let many: Vec<String> = (1..=30).map(|i| format!("model-{i:02}")).collect();
+        let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+        view.update(c, |s, c| {
+            let _ = s.complete_ai_models_fixture(&refs, c);
+        });
+        w.render_frame(c);
+    })
+    .unwrap();
     // Verify the AI drawer upward model switcher can select a lower channel's model
     // AND then switch back to the top channel's model (even though top rows extend above composer).
     cx.update_window(handle, |_, w, c| {

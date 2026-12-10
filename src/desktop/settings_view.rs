@@ -11,7 +11,7 @@ use super::ui::{
 };
 use super::views::button;
 use super::workbench::{FontPickerTarget, Panel, UpdateDownloadState, Workbench};
-use crate::ai::{AI_PRESETS, AiProtocol, ai_preset};
+use crate::ai::{AI_PRESETS, AiProtocol};
 use crate::media::{S3_PRESETS, preview_local_markdown_path, s3_preset};
 use crate::preferences::{
     AiProviderPresetId, AppearanceMode, CloseBehavior, ExternalChangePolicy, ImageNamingRule,
@@ -288,7 +288,11 @@ impl Workbench {
                 }
 
                 let mut any_models = false;
+                let mut exact_match = false;
                 for ch in self.prefs.ai.channels.iter().filter(|c| c.enabled) {
+                    if !raw_query.is_empty() && ch.models.iter().any(|m| m == &raw_query) {
+                        exact_match = true;
+                    }
                     let ch_name = ch.display_name();
                     let matched: Vec<&String> = ch
                         .models
@@ -299,9 +303,13 @@ impl Workbench {
                         continue;
                     }
                     any_models = true;
-                    rows.push(FontMenuRow::Section(
-                        format!("{ch_name} · {}", ch.protocol.short_label()).into(),
-                    ));
+                    let proto = ch.protocol.short_label();
+                    let section_label: SharedString = if ch_name.eq_ignore_ascii_case(proto) {
+                        ch_name.to_owned().into()
+                    } else {
+                        format!("{ch_name} · {proto}").into()
+                    };
+                    rows.push(FontMenuRow::Section(section_label));
                     for m in matched {
                         let is_sel = cur_ch == ch.id && cur_model == *m;
                         rows.push(FontMenuRow::Item(FontOptionItem {
@@ -317,7 +325,29 @@ impl Workbench {
                         }));
                     }
                 }
-                if !any_models && query.is_empty() {
+                if !raw_query.is_empty() && !exact_match {
+                    let target_ch = self
+                        .ai_expanded_channel
+                        .as_deref()
+                        .and_then(|id| self.prefs.ai.channel(id))
+                        .filter(|c| c.enabled)
+                        .or_else(|| self.prefs.ai.channel(&cur_ch).filter(|c| c.enabled))
+                        .or_else(|| self.prefs.ai.channels.iter().find(|c| c.enabled))
+                        .or_else(|| self.prefs.ai.channels.first());
+                    if let Some(ch) = target_ch {
+                        rows.push(FontMenuRow::Item(FontOptionItem {
+                            label: t.set_ai_use_custom_model(&raw_query).into(),
+                            hint: Some(ch.display_name().to_owned().into()),
+                            preview_font: None,
+                            selected: false,
+                            action: if is_fast {
+                                FontOptionAction::AiFastModel(ch.id.clone(), raw_query.clone())
+                            } else {
+                                FontOptionAction::AiPrimaryModel(ch.id.clone(), raw_query.clone())
+                            },
+                        }));
+                    }
+                } else if !any_models && query.is_empty() {
                     rows.push(FontMenuRow::Hint(t.set_ai_no_channel_models.into()));
                 }
                 return rows;
@@ -466,6 +496,7 @@ impl Workbench {
     }
 
     pub(super) fn highlighted_language_option(&self, cx: &App) -> Option<UiLanguage> {
+        let idx = self.font_picker_highlight?;
         self.build_font_menu_rows(FontPickerTarget::Language, cx)
             .into_iter()
             .filter_map(|r| match r {
@@ -475,13 +506,14 @@ impl Workbench {
                 }) => Some(lang),
                 _ => None,
             })
-            .nth(self.font_picker_highlight)
+            .nth(idx)
     }
 
     pub(super) fn confirm_highlighted_font(&mut self, w: &mut Window, c: &mut Context<Self>) {
         let Some(target) = self.font_picker else {
             return;
         };
+        let idx = self.font_picker_highlight.unwrap_or(0);
         let mut items = self
             .build_font_menu_rows(target, c)
             .into_iter()
@@ -489,7 +521,7 @@ impl Workbench {
                 FontMenuRow::Item(item) => Some(item.action),
                 _ => None,
             });
-        if let Some(action) = items.nth(self.font_picker_highlight) {
+        if let Some(action) = items.nth(idx) {
             match action {
                 FontOptionAction::Ui(fam) => self.set_ui_font(fam, w, c),
                 FontOptionAction::Prose(preset, fam) => self.set_prose_font_family(preset, fam, c),
@@ -1795,10 +1827,6 @@ impl Workbench {
                     .as_ref()
                     .map(|(ch, _)| ch.id.clone())
                     .unwrap_or_default();
-                let primary_model_name = resolved_primary
-                    .as_ref()
-                    .map(|(_, m)| m.clone())
-                    .unwrap_or_default();
                 let fast_ch_id = resolved_fast
                     .as_ref()
                     .map(|(ch, _)| ch.id.clone())
@@ -1899,12 +1927,6 @@ impl Workbench {
                     // ── Accordion Channel Cards ───────────────────────────────────────
                     let mut channels_col = div().w_full().flex().flex_col().gap(px(8.));
                     let can_delete = ai.channels.len() > 1;
-                    let filter_query = self
-                        .ai_model_filter_input
-                        .read(cx)
-                        .value()
-                        .trim()
-                        .to_lowercase();
 
                     for (idx, ch) in ai.channels.iter().enumerate() {
                         let ch_id = ch.id.clone();
@@ -2152,372 +2174,15 @@ impl Workbench {
                             };
                             let proto_ch_id = ch_id.clone();
                             let reset_url_ch_id = ch_id.clone();
-                            let fetch_ch_id = ch_id.clone();
                             let probe_ch_id = ch_id.clone();
-                            let add_custom_ch_id = ch_id.clone();
-                            let clear_models_ch_id = ch_id.clone();
-                            let select_filtered_ch_id = ch_id.clone();
 
-                            let is_fetching_this = self.ai_models_busy
-                                && self.ai_models_channel_id.as_deref() == Some(ch.id.as_str());
                             let is_probing_this = self.ai_probe_busy
                                 && self.ai_probe_channel_id.as_deref() == Some(ch.id.as_str());
-                            let models_notice = self
-                                .ai_models_status
-                                .as_ref()
-                                .filter(|(id, _, _)| id == &ch.id)
-                                .map(|(_, ok, msg)| (*ok, msg.clone()));
                             let probe_notice = self
                                 .ai_probe_status
                                 .as_ref()
                                 .filter(|(id, _, _)| id == &ch.id)
                                 .map(|(_, ok, msg)| (*ok, msg.clone()));
-
-                            // ── Selected Model Chips ───────────────────────────────
-                            let selected_models_area: AnyElement = if ch.models.is_empty() {
-                                div()
-                                    .w_full()
-                                    .px(px(10.))
-                                    .py(px(8.))
-                                    .rounded(px(7.))
-                                    .bg(rgb(fp.rail))
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(fp.muted))
-                                    .child(t.set_ai_channel_models_empty)
-                                    .into_any_element()
-                            } else {
-                                let mut chips = div().w_full().flex().flex_wrap().gap(px(6.));
-                                for (m_idx, m_name) in ch.models.iter().enumerate() {
-                                    let is_active_primary =
-                                        is_primary && primary_model_name == *m_name;
-                                    let rm_ch = ch_id.clone();
-                                    let rm_model = m_name.clone();
-                                    let bind_ch = ch_id.clone();
-                                    let bind_model = m_name.clone();
-                                    let chip_border: Hsla = if is_active_primary {
-                                        fp.accent_soft(if fp.dark { 0.60 } else { 0.48 })
-                                    } else {
-                                        Hsla {
-                                            a: 0.65,
-                                            ..rgb(fp.edge).into()
-                                        }
-                                    };
-                                    let chip_bg: Hsla = if is_active_primary {
-                                        fp.accent_soft(if fp.dark { 0.16 } else { 0.08 })
-                                    } else {
-                                        rgb(fp.rail).into()
-                                    };
-                                    chips = chips.child(
-                                        div()
-                                            .id(("ai-selected-model-chip", m_idx))
-                                            .h(px(26.))
-                                            .max_w(px(240.))
-                                            .pl(px(8.))
-                                            .pr(px(4.))
-                                            .rounded(px(6.))
-                                            .bg(chip_bg)
-                                            .border_1()
-                                            .border_color(chip_border)
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.))
-                                            .child(
-                                                div()
-                                                    .id(("ai-chip-label", m_idx))
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .cursor_pointer()
-                                                    .text_size(px(11.5))
-                                                    .text_color(rgb(if is_active_primary {
-                                                        fp.accent
-                                                    } else {
-                                                        fp.ink
-                                                    }))
-                                                    .on_click(cx.listener(move |s, _, _, c| {
-                                                        s.bind_ai_model(
-                                                            bind_ch.clone(),
-                                                            bind_model.clone(),
-                                                            false,
-                                                            c,
-                                                        );
-                                                    }))
-                                                    .child(m_name.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(("ai-chip-rm", m_idx))
-                                                    .size(px(18.))
-                                                    .flex_shrink_0()
-                                                    .rounded(px(4.))
-                                                    .cursor_pointer()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .text_color(rgb(fp.muted))
-                                                    .hover(move |s| {
-                                                        s.bg(rgb(fp.hover)).text_color(rgb(fp.ink))
-                                                    })
-                                                    .on_click(cx.listener(move |s, _, _, c| {
-                                                        s.toggle_ai_channel_model(
-                                                            rm_ch.clone(),
-                                                            rm_model.clone(),
-                                                            c,
-                                                        );
-                                                    }))
-                                                    .child(icon("close").with_size(px(10.5))),
-                                            ),
-                                    );
-                                }
-                                chips.into_any_element()
-                            };
-
-                            // ── Fetched Models Checklist OR Recommended Quick-Add ───
-                            let fetched_models = self
-                                .ai_fetched_by_channel
-                                .get(&ch.id)
-                                .cloned()
-                                .unwrap_or_default();
-                            let discovery_panel: Option<AnyElement> = if !fetched_models.is_empty()
-                            {
-                                let total_fetched = fetched_models.len();
-                                let filtered: Vec<String> = fetched_models
-                                    .into_iter()
-                                    .filter(|m| {
-                                        filter_query.is_empty()
-                                            || m.to_lowercase().contains(&filter_query)
-                                    })
-                                    .collect();
-                                let matched_count = filtered.len();
-                                let cap = if filter_query.is_empty() { 200 } else { 300 };
-                                let visible_count =
-                                    matched_count.min(cap) + usize::from(matched_count > cap);
-                                let list_h =
-                                    ((visible_count.max(1) as f32) * 30.0 + 4.0).clamp(36.0, 216.0);
-                                let is_scrollable = visible_count > 7;
-
-                                let mut list = div()
-                                    .id("ai-fetched-models-checklist")
-                                    .w_full()
-                                    .h(px(list_h))
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.ai_fetched_models_scroll)
-                                    .pr(px(10.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.));
-                                for (f_idx, m_id) in filtered.into_iter().take(cap).enumerate() {
-                                    let checked = ch.has_model(&m_id);
-                                    let tog_ch = ch_id.clone();
-                                    let tog_model = m_id.clone();
-                                    let row_bg: Hsla = if checked {
-                                        fp.accent_soft(if fp.dark { 0.14 } else { 0.07 })
-                                    } else {
-                                        transparent_black()
-                                    };
-                                    let box_bg: Hsla = if checked {
-                                        rgb(fp.accent).into()
-                                    } else {
-                                        rgb(fp.paper).into()
-                                    };
-                                    let box_border: Hsla = if checked {
-                                        rgb(fp.accent).into()
-                                    } else {
-                                        rgb(fp.edge).into()
-                                    };
-                                    list = list.child(
-                                        div()
-                                            .id(("ai-fetched-row", f_idx))
-                                            .w_full()
-                                            .h(px(28.))
-                                            .flex_shrink_0()
-                                            .px(px(6.))
-                                            .rounded(px(6.))
-                                            .bg(row_bg)
-                                            .hover(move |s| s.bg(rgb(fp.hover)))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.))
-                                            .on_click(cx.listener(move |s, _, _, c| {
-                                                s.toggle_ai_channel_model(
-                                                    tog_ch.clone(),
-                                                    tog_model.clone(),
-                                                    c,
-                                                );
-                                            }))
-                                            .child(
-                                                div()
-                                                    .size(px(15.))
-                                                    .flex_shrink_0()
-                                                    .rounded(px(4.))
-                                                    .bg(box_bg)
-                                                    .border_1()
-                                                    .border_color(box_border)
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .when(checked, |b| {
-                                                        b.text_color(rgb(fp.on_accent())).child(
-                                                            icon("check").with_size(px(10.5)),
-                                                        )
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(px(12.))
-                                                    .text_color(rgb(fp.ink))
-                                                    .child(m_id),
-                                            ),
-                                    );
-                                }
-                                if matched_count > cap {
-                                    list = list.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .px(px(6.))
-                                            .py(px(4.))
-                                            .text_size(px(11.))
-                                            .text_color(rgb(fp.muted))
-                                            .child(t.set_filter_models_hint(matched_count)),
-                                    );
-                                }
-                                let list_wrap = div()
-                                    .id("ai-fetched-models-scroll-wrap")
-                                    .relative()
-                                    .w_full()
-                                    .h(px(list_h))
-                                    .when(is_scrollable, |d| {
-                                        d.on_scroll(|_, _, c| c.stop_propagation())
-                                    })
-                                    .child(list)
-                                    .vertical_scrollbar(&self.ai_fetched_models_scroll);
-                                Some(
-                                    div()
-                                        .w_full()
-                                        .p(px(8.))
-                                        .rounded(px(8.))
-                                        .bg(rgb(fp.rail))
-                                        .border_1()
-                                        .border_color(Hsla {
-                                            a: 0.55,
-                                            ..rgb(fp.edge).into()
-                                        })
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(6.))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(px(6.))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(11.))
-                                                        .text_color(rgb(fp.muted))
-                                                        .child(t.set_ai_fetched_checklist_header(
-                                                            matched_count,
-                                                            total_fetched,
-                                                        )),
-                                                )
-                                                .child(
-                                                    UiButton::new(
-                                                        "ai-select-filtered-btn",
-                                                        t.set_ai_select_filtered,
-                                                        fp,
-                                                    )
-                                                    .scale(ButtonScale::Sm)
-                                                    .tone(ButtonTone::Ghost)
-                                                    .on_click(cx.listener(move |s, _, _, c| {
-                                                        s.select_filtered_ai_models(
-                                                            select_filtered_ch_id.clone(),
-                                                            c,
-                                                        );
-                                                    })),
-                                                ),
-                                        )
-                                        .child(
-                                            UiTextField::new(
-                                                "ai-model-filter-field",
-                                                &self.ai_model_filter_input,
-                                                fp,
-                                            )
-                                            .height(30.)
-                                            .clearable()
-                                            .aria_label(t.set_ai_filter_models_ph),
-                                        )
-                                        .child(list_wrap)
-                                        .into_any_element(),
-                                )
-                            } else {
-                                let suggested: Vec<&str> = ai_preset(ch.preset)
-                                    .suggested_models
-                                    .iter()
-                                    .copied()
-                                    .filter(|m| !ch.has_model(m))
-                                    .collect();
-                                if suggested.is_empty() {
-                                    None
-                                } else {
-                                    let mut sug_chips = div().flex().flex_wrap().gap(px(5.));
-                                    for (s_idx, m_id) in suggested.into_iter().enumerate() {
-                                        let add_ch = ch_id.clone();
-                                        let add_m = m_id.to_owned();
-                                        sug_chips = sug_chips.child(
-                                            div()
-                                                .id(("ai-suggested-pill", s_idx))
-                                                .h(px(24.))
-                                                .px(px(7.))
-                                                .rounded(px(6.))
-                                                .border_1()
-                                                .border_color(Hsla {
-                                                    a: 0.6,
-                                                    ..rgb(fp.edge).into()
-                                                })
-                                                .cursor_pointer()
-                                                .hover(move |s| {
-                                                    s.bg(rgb(fp.hover))
-                                                        .border_color(fp.accent_soft(0.5))
-                                                })
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(4.))
-                                                .text_size(px(11.))
-                                                .text_color(rgb(fp.muted))
-                                                .on_click(cx.listener(move |s, _, _, c| {
-                                                    s.toggle_ai_channel_model(
-                                                        add_ch.clone(),
-                                                        add_m.clone(),
-                                                        c,
-                                                    );
-                                                }))
-                                                .child(icon("plus").with_size(px(10.)))
-                                                .child(m_id),
-                                        );
-                                    }
-                                    Some(
-                                        div()
-                                            .w_full()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(5.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(Hsla {
-                                                        a: 0.72,
-                                                        ..rgb(fp.muted).into()
-                                                    })
-                                                    .child(t.set_ai_quick_add_suggested),
-                                            )
-                                            .child(sug_chips)
-                                            .into_any_element(),
-                                    )
-                                }
-                            };
 
                             let expanded_body = div()
                                 .w_full()
@@ -2536,7 +2201,7 @@ impl Workbench {
                                     div()
                                         .w_full()
                                         .flex()
-                                        .items_end()
+                                        .items_start()
                                         .gap(px(10.))
                                         .child(
                                             div()
@@ -2551,7 +2216,7 @@ impl Workbench {
                                                         &self.ai_channel_name,
                                                         fp,
                                                     )
-                                                    .height(34.)
+                                                    .height(32.)
                                                     .recessed()
                                                     .aria_label(t.set_ai_channel_name)
                                                     .into_any_element(),
@@ -2569,25 +2234,35 @@ impl Workbench {
                                                         .text_color(rgb(fp.ink))
                                                         .child(t.set_ai_channel_protocol),
                                                 )
-                                                .child(UiSegmented::render(
-                                                    "ai-channel-protocol",
-                                                    &[
-                                                        ("OpenAI", AiProtocol::OpenAiCompat),
-                                                        ("Anthropic", AiProtocol::Anthropic),
-                                                        ("Gemini", AiProtocol::Gemini),
-                                                    ],
-                                                    ch.protocol,
-                                                    fp,
-                                                    move |s, proto, _, c| {
-                                                        s.set_ai_channel_protocol(
-                                                            proto_ch_id.clone(),
-                                                            proto,
-                                                            c,
-                                                        );
-                                                    },
-                                                    window,
-                                                    cx,
-                                                )),
+                                                .child(
+                                                    div().h(px(32.)).flex().items_center().child(
+                                                        UiSegmented::render(
+                                                            "ai-channel-protocol",
+                                                            &[
+                                                                (
+                                                                    "OpenAI",
+                                                                    AiProtocol::OpenAiCompat,
+                                                                ),
+                                                                (
+                                                                    "Anthropic",
+                                                                    AiProtocol::Anthropic,
+                                                                ),
+                                                                ("Gemini", AiProtocol::Gemini),
+                                                            ],
+                                                            ch.protocol,
+                                                            fp,
+                                                            move |s, proto, _, c| {
+                                                                s.set_ai_channel_protocol(
+                                                                    proto_ch_id.clone(),
+                                                                    proto,
+                                                                    c,
+                                                                );
+                                                            },
+                                                            window,
+                                                            cx,
+                                                        ),
+                                                    ),
+                                                ),
                                         ),
                                 )
                                 // 2. Base URL
@@ -2653,75 +2328,29 @@ impl Workbench {
                                             .into_any_element(),
                                     )),
                                 )
-                                // 4. Fetch Models + Test Connection buttons
+                                // 4. Test Connection button
                                 .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.))
-                                        .child(
-                                            UiButton::new(
-                                                "ai-fetch-models-btn",
-                                                if is_fetching_this {
-                                                    t.set_ai_fetching
-                                                } else {
-                                                    t.set_ai_fetch_models
-                                                },
-                                                fp,
-                                            )
-                                            .scale(ButtonScale::Md)
-                                            .icon("list")
-                                            .loading(is_fetching_this)
-                                            .on_click(
-                                                cx.listener(move |s, _, _, c| {
-                                                    s.fetch_ai_models_for_channel(
-                                                        fetch_ch_id.clone(),
-                                                        c,
-                                                    );
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            UiButton::new(
-                                                "ai-probe-btn",
-                                                if is_probing_this {
-                                                    t.set_ai_testing
-                                                } else {
-                                                    t.set_ai_test_btn
-                                                },
-                                                fp,
-                                            )
-                                            .tone(ButtonTone::Primary)
-                                            .scale(ButtonScale::Md)
-                                            .icon("sparkles")
-                                            .loading(is_probing_this)
-                                            .on_click(
-                                                cx.listener(move |s, _, _, c| {
-                                                    s.probe_ai_channel(probe_ch_id.clone(), c);
-                                                }),
-                                            ),
-                                        ),
-                                )
-                                .when_some(models_notice, |d, (ok, msg)| {
-                                    d.child(
-                                        UiInlineNotice::new(
-                                            "ai-models-notice",
-                                            if ok {
-                                                FeedbackTone::Success
+                                    div().flex().items_center().gap(px(8.)).child(
+                                        UiButton::new(
+                                            "ai-probe-btn",
+                                            if is_probing_this {
+                                                t.set_ai_testing
                                             } else {
-                                                FeedbackTone::Error
+                                                t.set_ai_test_btn
                                             },
-                                            msg,
                                             fp,
                                         )
-                                        .on_dismiss(
-                                            cx.listener(|s, _, _, c| {
-                                                s.ai_models_status = None;
-                                                c.notify();
+                                        .tone(ButtonTone::Primary)
+                                        .scale(ButtonScale::Md)
+                                        .icon("sparkles")
+                                        .loading(is_probing_this)
+                                        .on_click(
+                                            cx.listener(move |s, _, _, c| {
+                                                s.probe_ai_channel(probe_ch_id.clone(), c);
                                             }),
                                         ),
-                                    )
-                                })
+                                    ),
+                                )
                                 .when_some(probe_notice, |d, (ok, msg)| {
                                     d.child(
                                         UiInlineNotice::new(
@@ -2741,102 +2370,7 @@ impl Workbench {
                                             }),
                                         ),
                                     )
-                                })
-                                // 5. Per-channel curated models section
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .pt(px(4.))
-                                        .border_t_1()
-                                        .border_color(Hsla {
-                                            a: 0.35,
-                                            ..rgb(fp.edge).into()
-                                        })
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(8.))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(6.))
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(12.))
-                                                                .text_color(rgb(fp.ink))
-                                                                .child(t.set_ai_channel_models),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(11.))
-                                                                .text_color(rgb(fp.muted))
-                                                                .child(format!(
-                                                                    "({})",
-                                                                    ch.models.len()
-                                                                )),
-                                                        ),
-                                                )
-                                                .when(!ch.models.is_empty(), |d| {
-                                                    d.child(
-                                                        UiButton::new(
-                                                            "ai-clear-models-btn",
-                                                            t.set_ai_clear_models,
-                                                            fp,
-                                                        )
-                                                        .scale(ButtonScale::Sm)
-                                                        .tone(ButtonTone::Ghost)
-                                                        .on_click(cx.listener(move |s, _, _, c| {
-                                                            s.clear_ai_channel_models(
-                                                                clear_models_ch_id.clone(),
-                                                                c,
-                                                            );
-                                                        })),
-                                                    )
-                                                }),
-                                        )
-                                        .child(selected_models_area)
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.))
-                                                .child(
-                                                    div().flex_1().min_w_0().child(
-                                                        UiTextField::new(
-                                                            "ai-custom-model-field",
-                                                            &self.ai_custom_model_input,
-                                                            fp,
-                                                        )
-                                                        .height(32.)
-                                                        .recessed()
-                                                        .aria_label(t.set_ai_add_model_ph),
-                                                    ),
-                                                )
-                                                .child(
-                                                    UiButton::new(
-                                                        "ai-custom-model-add-btn",
-                                                        t.set_ai_add_model_btn,
-                                                        fp,
-                                                    )
-                                                    .scale(ButtonScale::Sm)
-                                                    .icon("plus")
-                                                    .on_click(cx.listener(move |s, _, w, c| {
-                                                        s.add_custom_ai_model_from_input(
-                                                            add_custom_ch_id.clone(),
-                                                            w,
-                                                            c,
-                                                        );
-                                                    })),
-                                                ),
-                                        )
-                                        .when_some(discovery_panel, |d, panel| d.child(panel)),
-                                );
+                                });
 
                             card = card.child(expanded_body);
                         }
@@ -2850,7 +2384,7 @@ impl Workbench {
                             format!("{} · {m}", ch.display_name()).into()
                         }
                         Some((_, m)) => m.clone().into(),
-                        None => t.set_ai_no_channel_models.into(),
+                        None => t.set_ai_select_model_ph().into(),
                     };
                     let fast_label: SharedString = match &resolved_fast {
                         Some((ch, m)) if multi_channel => {
@@ -2867,6 +2401,7 @@ impl Workbench {
                         self.font_picker_anchors[FontPickerTarget::AiPrimaryModel.index()].clone(),
                         fp,
                     )
+                    .placeholder(resolved_primary.is_none())
                     .width(248.)
                     .on_click(cx.listener(|s, _, w, c| {
                         s.toggle_font_picker(FontPickerTarget::AiPrimaryModel, w, c);
@@ -2892,10 +2427,73 @@ impl Workbench {
                         70
                     };
 
+                    let models_header = div()
+                        .w_full()
+                        .pt(px(12.))
+                        .pb(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(Hsla {
+                                    a: 0.72,
+                                    ..rgb(fp.muted).into()
+                                })
+                                .child(t.set_ai_sec_models),
+                        )
+                        .child(
+                            UiButton::new(
+                                "ai-fetch-models-btn",
+                                if self.ai_models_busy {
+                                    t.set_ai_fetching
+                                } else {
+                                    t.set_ai_fetch_models
+                                },
+                                fp,
+                            )
+                            .scale(ButtonScale::Sm)
+                            .icon("list")
+                            .loading(self.ai_models_busy)
+                            .on_click(cx.listener(|s, _, _, c| {
+                                s.fetch_all_enabled_ai_models(c);
+                            })),
+                        );
+
+                    let models_global_notice = self
+                        .ai_models_status
+                        .as_ref()
+                        .map(|(_, ok, msg)| (*ok, msg.clone()));
+
                     body = body
                         .child(channels_header)
                         .child(channels_col)
-                        .child(section_heading(t.set_ai_sec_models, fp))
+                        .child(models_header)
+                        .when_some(models_global_notice, |d, (ok, msg)| {
+                            d.child(
+                                div().w_full().pb(px(6.)).child(
+                                    UiInlineNotice::new(
+                                        "ai-models-notice",
+                                        if ok {
+                                            FeedbackTone::Success
+                                        } else {
+                                            FeedbackTone::Error
+                                        },
+                                        msg,
+                                        fp,
+                                    )
+                                    .on_dismiss(cx.listener(
+                                        |s, _, _, c| {
+                                            s.ai_models_status = None;
+                                            c.notify();
+                                        },
+                                    )),
+                                ),
+                            )
+                        })
                         .child(setting_row(
                             t.set_ai_primary_model,
                             t.set_ai_primary_model_desc,

@@ -1943,15 +1943,21 @@ impl Workbench {
                                 .truncate()
                                 .child(ch.display_name().to_owned()),
                         )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(10.))
-                                .text_color(Hsla {
-                                    a: 0.72,
-                                    ..rgb(fp.muted).into()
-                                })
-                                .child(ch.protocol.short_label()),
+                        .when(
+                            !ch.display_name()
+                                .eq_ignore_ascii_case(ch.protocol.short_label()),
+                            |d| {
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(10.))
+                                        .text_color(Hsla {
+                                            a: 0.72,
+                                            ..rgb(fp.muted).into()
+                                        })
+                                        .child(ch.protocol.short_label()),
+                                )
+                            },
                         ),
                 );
                 for model_name in ch_models {

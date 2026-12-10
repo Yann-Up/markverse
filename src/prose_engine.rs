@@ -58,15 +58,23 @@ struct BaselineEntry {
 }
 
 impl Baseline {
-    fn new(markdown: &MarkdownFormat, doc: &Node, spans: &[BlockSpan], source: String) -> Self {
+    fn new(
+        markdown: &MarkdownFormat,
+        doc: &Node,
+        spans: &[BlockSpan],
+        normalized: &str,
+        raw_source: String,
+        norm_to_orig: &[usize],
+    ) -> Self {
+        let map = |idx: usize| norm_to_orig[idx.min(normalized.len())];
         let mut entries = Vec::with_capacity(spans.len());
         let mut by_key: std::collections::HashMap<String, Vec<usize>> = Default::default();
         let mut index = 0;
         let mut prev_end = 0;
         for span in spans {
             let start = span.range.start.max(prev_end);
-            let mut end = span.range.end.clamp(start, source.len());
-            while end > start && source.as_bytes()[end - 1] == b'\n' {
+            let mut end = span.range.end.clamp(start, normalized.len());
+            while end > start && normalized.as_bytes()[end - 1] == b'\n' {
                 end -= 1;
             }
             let node =
@@ -79,15 +87,15 @@ impl Baseline {
             }
             entries.push(BaselineEntry {
                 node,
-                range: start..end,
-                gap: prev_end..start,
+                range: map(start)..map(end),
+                gap: map(prev_end)..map(start),
             });
             index += span.nodes;
             prev_end = end;
         }
-        let trailing = prev_end.min(source.len())..source.len();
+        let trailing = map(prev_end)..raw_source.len();
         Self {
-            source,
+            source: raw_source,
             entries,
             by_key,
             trailing,
@@ -127,13 +135,37 @@ fn same_blocks(a: &Node, b: &Node) -> bool {
     blocks(a) == blocks(b)
 }
 
-fn normalize_line_endings(source: &str) -> (String, bool) {
-    let crlf_count = source.matches("\r\n").count();
-    if crlf_count == 0 {
-        return (source.to_owned(), false);
+fn normalize_line_endings_with_map(source: &str) -> (String, Vec<usize>, bool) {
+    let bytes = source.as_bytes();
+    let mut crlf_count = 0usize;
+    let mut lf_count = 0usize;
+    let mut normalized = String::with_capacity(source.len());
+    let mut norm_to_orig = Vec::with_capacity(source.len() + 1);
+
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            crlf_count += 1;
+            lf_count += 1;
+            norm_to_orig.push(i);
+            normalized.push('\n');
+            i += 2;
+        } else {
+            let ch = source[i..].chars().next().unwrap();
+            let ch_len = ch.len_utf8();
+            if ch == '\n' {
+                lf_count += 1;
+            }
+            for k in 0..ch_len {
+                norm_to_orig.push(i + k);
+            }
+            normalized.push(ch);
+            i += ch_len;
+        }
     }
-    let lf_count = source.matches('\n').count();
-    (source.replace("\r\n", "\n"), crlf_count * 2 >= lf_count)
+    norm_to_orig.push(bytes.len());
+    let mostly_crlf = crlf_count > 0 && crlf_count * 2 >= lf_count;
+    (normalized, norm_to_orig, mostly_crlf)
 }
 
 #[derive(Clone, Debug)]
@@ -189,7 +221,7 @@ impl ProseEngine {
     fn load(&mut self, source: &str) {
         self.preedit = None;
         self.preedit_saved = None;
-        let (normalized, crlf) = normalize_line_endings(source);
+        let (normalized, norm_to_orig, crlf) = normalize_line_endings_with_map(source);
         let schema = self.state.schema().clone();
         let parsed = if normalized.trim().is_empty() {
             Ok(None)
@@ -215,7 +247,14 @@ impl ProseEngine {
             return;
         };
         self.state = state;
-        self.baseline = Baseline::new(&self.markdown, self.state.doc(), &spans, normalized);
+        self.baseline = Baseline::new(
+            &self.markdown,
+            self.state.doc(),
+            &spans,
+            &normalized,
+            source.to_owned(),
+            &norm_to_orig,
+        );
         self.crlf = crlf;
         self.load_error = load_error;
         self.revision += 1;
@@ -272,7 +311,7 @@ impl ProseEngine {
 
     fn write_markdown(&self) -> String {
         if self.load_error.is_some() {
-            return self.with_line_endings(self.baseline.source.clone());
+            return self.baseline.source.clone();
         }
         let doc = match &self.preedit_saved {
             Some(saved) => &saved.doc_before,
@@ -282,7 +321,15 @@ impl ProseEngine {
             return String::new();
         }
         let schema = self.state.schema();
-        let read = |text: &str| self.markdown.parse(schema, text).ok();
+        let read = |text: &str| {
+            if text.contains("\r\n") {
+                self.markdown
+                    .parse(schema, &text.replace("\r\n", "\n"))
+                    .ok()
+            } else {
+                self.markdown.parse(schema, text).ok()
+            }
+        };
         let mut canonical: Option<(String, Option<Node>)> = None;
         for minimal in [true, false] {
             let candidate = self.splice(doc, minimal);
@@ -290,7 +337,7 @@ impl ProseEngine {
                 continue;
             };
             if same_blocks(&back, doc) {
-                return self.with_line_endings(candidate);
+                return candidate;
             }
             let (_, canonical_doc) = canonical.get_or_insert_with(|| {
                 let text = self.markdown.serialize(doc).unwrap_or_default();
@@ -298,7 +345,7 @@ impl ProseEngine {
                 (text, back)
             });
             if canonical_doc.as_ref() == Some(&back) {
-                return self.with_line_endings(candidate);
+                return candidate;
             }
         }
         let text = canonical
@@ -309,7 +356,11 @@ impl ProseEngine {
 
     fn with_line_endings(&self, text: String) -> String {
         if self.crlf {
-            text.replace('\n', "\r\n")
+            if text.contains("\r\n") {
+                text.replace("\r\n", "\n").replace('\n', "\r\n")
+            } else {
+                text.replace('\n', "\r\n")
+            }
         } else {
             text
         }
@@ -318,6 +369,8 @@ impl ProseEngine {
     fn splice(&self, doc: &Node, minimal: bool) -> String {
         let base = &self.baseline;
         let src = base.source.as_str();
+        let eol = if self.crlf { "\r\n" } else { "\n" };
+        let double_eol = if self.crlf { "\r\n\r\n" } else { "\n\n" };
         let mut out = String::new();
         let mut prev: Option<usize> = None;
         let mut expected = 0;
@@ -339,7 +392,7 @@ impl ProseEngine {
                     if adjacent && is_spacing(gap) {
                         out.push_str(gap);
                     } else if wrote {
-                        out.push_str("\n\n");
+                        out.push_str(double_eol);
                     }
                     out.push_str(&src[entry.range.clone()]);
                     prev = Some(e);
@@ -347,9 +400,11 @@ impl ProseEngine {
                 }
                 None => {
                     if wrote {
-                        out.push_str("\n\n");
+                        out.push_str(double_eol);
                     }
-                    out.push_str(&self.markdown.serialize_block(node, minimal));
+                    out.push_str(
+                        &self.with_line_endings(self.markdown.serialize_block(node, minimal)),
+                    );
                     prev = None;
                 }
             }
@@ -358,7 +413,7 @@ impl ProseEngine {
         if prev.is_some_and(|p| p + 1 == base.entries.len()) {
             out.push_str(&src[base.trailing.clone()]);
         } else if wrote {
-            out.push('\n');
+            out.push_str(eol);
         }
         out
     }
@@ -370,13 +425,43 @@ impl ProseEngine {
         }
     }
 
+    /// Re-anchor the block baseline after an explicit new-file line-ending
+    /// normalization on save, without disturbing selection or undo history.
+    pub fn sync_line_endings_from_source(&mut self, source: &str) {
+        let (normalized, norm_to_orig, crlf) = normalize_line_endings_with_map(source);
+        if normalized.trim().is_empty() {
+            self.baseline = Baseline::new(
+                &self.markdown,
+                self.state.doc(),
+                &[],
+                &normalized,
+                source.to_owned(),
+                &norm_to_orig,
+            );
+        } else {
+            let schema = self.state.schema();
+            if let Ok((_, spans)) = self.markdown.parse_blocks(schema, &normalized) {
+                self.baseline = Baseline::new(
+                    &self.markdown,
+                    self.state.doc(),
+                    &spans,
+                    &normalized,
+                    source.to_owned(),
+                    &norm_to_orig,
+                );
+            }
+        }
+        self.crlf = crlf;
+        self.cached_markdown = None;
+    }
+
     pub fn set_markdown(&mut self, source: &str) {
         self.load(source);
     }
 
     pub fn replace_markdown(&mut self, source: &str) -> bool {
         self.cancel_preedit();
-        let (normalized, crlf) = normalize_line_endings(source);
+        let (normalized, norm_to_orig, crlf) = normalize_line_endings_with_map(source);
         let schema = self.state.schema().clone();
         let (new_doc, spans) = if normalized.trim().is_empty() {
             let Ok(para) = schema.node("paragraph", None, Fragment::empty(), Vec::new()) else {
@@ -416,7 +501,14 @@ impl ProseEngine {
         let applied = self.apply(tr);
         if applied {
             self.close_history();
-            self.baseline = Baseline::new(&self.markdown, self.state.doc(), &spans, normalized);
+            self.baseline = Baseline::new(
+                &self.markdown,
+                self.state.doc(),
+                &spans,
+                &normalized,
+                source.to_owned(),
+                &norm_to_orig,
+            );
             self.crlf = crlf;
             self.load_error = None;
             self.cached_markdown = None;

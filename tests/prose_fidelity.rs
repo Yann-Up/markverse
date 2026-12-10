@@ -628,3 +628,67 @@ fn math_paste_select_all_and_copy_work_across_all_blocks() {
     let copied_math = e5.selected_markdown();
     assert_eq!(copied_math, "$$\nE = mc^2\n$$");
 }
+
+#[test]
+fn mixed_line_endings_stay_byte_identical_for_untouched_blocks() {
+    let source = concat!(
+        "```rust\r\n// 中文注释\r\nfn main() {\r\n    println!(\"hi\");\r\n}\r\n```\r\n\r\n",
+        "Editable 段落\n\n",
+        "- item one\n- item two\n",
+    );
+    let mut engine = ProseEngine::from_markdown(source);
+    // Round-trip without edits is 100% byte-identical even with mixed CRLF/LF and CJK.
+    assert_eq!(engine.to_markdown(), source);
+
+    // Edit only the middle paragraph; untouched CRLF code block and LF list keep
+    // their exact original line endings and never produce `\r\r\n`.
+    assert!(engine.select_text_match("Editable 段落", 0));
+    assert!(engine.insert_text("Updated 段落"));
+    let out = engine.to_markdown();
+    assert!(!out.contains("\r\r\n"), "must never emit CRCRLF: {out:?}");
+    assert!(
+        out.starts_with(
+            "```rust\r\n// 中文注释\r\nfn main() {\r\n    println!(\"hi\");\r\n}\r\n```"
+        ),
+        "untouched CRLF code block must keep CRLF: {out:?}"
+    );
+    assert!(
+        out.contains("Updated 段落"),
+        "edited paragraph must be updated: {out:?}"
+    );
+    assert!(
+        out.ends_with("- item one\n- item two\n"),
+        "untouched LF list must keep LF: {out:?}"
+    );
+
+    // Undo restores the exact original mixed-EOL bytes.
+    assert!(engine.undo());
+    assert_eq!(engine.to_markdown(), source);
+}
+
+#[test]
+fn sync_line_endings_and_replace_markdown_preserve_fidelity() {
+    // 1. New untitled doc normalized to CRLF on first save via sync_line_endings_from_source.
+    let mut engine = ProseEngine::from_markdown("# Title\n\nFirst paragraph\n\nSecond paragraph\n");
+    let saved_crlf = "# Title\r\n\r\nFirst paragraph\r\n\r\nSecond paragraph\r\n";
+    engine.sync_line_endings_from_source(saved_crlf);
+    assert_eq!(engine.to_markdown(), saved_crlf);
+
+    // Subsequent edits after first-save CRLF normalization keep CRLF everywhere.
+    assert!(engine.select_text_match("First paragraph", 0));
+    assert!(engine.insert_text("Edited first"));
+    let after_edit = engine.to_markdown();
+    assert!(!after_edit.contains("\r\r\n"));
+    assert_eq!(
+        after_edit,
+        "# Title\r\n\r\nEdited first\r\n\r\nSecond paragraph\r\n"
+    );
+    // Undo still works cleanly after sync_line_endings_from_source.
+    assert!(engine.undo());
+    assert_eq!(engine.to_markdown(), saved_crlf);
+
+    // 2. replace_markdown with mixed EOLs preserves exact bytes for untouched blocks.
+    let mixed = "# 标题\r\n\r\n第一段\r\n\r\n第二段\n";
+    assert!(engine.replace_markdown(mixed));
+    assert_eq!(engine.to_markdown(), mixed);
+}
