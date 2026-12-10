@@ -594,29 +594,59 @@ impl Workbench {
                                     }),
                                 },
                                 |d, (label, tip, is_dl, is_ready)| {
-                                    let is_open = matches!(self.panel, Some(Panel::UpdateCenter));
                                     let on_accent = cx.theme().primary_foreground;
-                                    let bg_color = if is_ready {
-                                        rgb(if p.dark { 0x16a34a } else { 0x15803d })
-                                    } else {
-                                        rgb(p.accent)
-                                    };
+                                    let (bg_color, hover_bg, active_bg): (Hsla, Hsla, Hsla) =
+                                        if is_ready {
+                                            if p.dark {
+                                                (
+                                                    rgb(0x16a34a).into(),
+                                                    rgb(0x22c55e).into(),
+                                                    rgb(0x15803d).into(),
+                                                )
+                                            } else {
+                                                (
+                                                    rgb(0x15803d).into(),
+                                                    rgb(0x166534).into(),
+                                                    rgb(0x14532d).into(),
+                                                )
+                                            }
+                                        } else {
+                                            let base: Hsla = rgb(p.accent).into();
+                                            (
+                                                base,
+                                                Hsla { a: 0.88, ..base },
+                                                Hsla { a: 0.78, ..base },
+                                            )
+                                        };
                                     let fg_color: Hsla = if is_ready {
                                         rgb(0xffffff).into()
                                     } else {
                                         on_accent
                                     };
                                     d.child(
-                                        Button::new("titlebar-update-pill")
-                                            .ghost()
-                                            .selected(is_open)
+                                        div()
+                                            .id("titlebar-update-pill")
+                                            .cursor_pointer()
                                             .h(px(26.))
                                             .px(px(10.))
                                             .mr(px(4.))
                                             .rounded_full()
                                             .bg(bg_color)
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .active(move |s| s.bg(active_bg))
                                             .text_color(fg_color)
-                                            .tooltip(tip)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .tooltip(move |w, c| {
+                                                gpui_kit::component::tooltip::Tooltip::new(
+                                                    tip.clone(),
+                                                )
+                                                .build(w, c)
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, _, c| {
+                                                c.stop_propagation()
+                                            })
                                             .child(
                                                 div()
                                                     .flex()
@@ -952,8 +982,7 @@ impl Workbench {
                 div()
                     .id("tabs")
                     .role(Role::TabList)
-                    .w_0()
-                    .flex_1()
+                    .flex_shrink(1.0)
                     .min_w_0()
                     .h_full()
                     .pt(px(7.))
@@ -985,20 +1014,13 @@ impl Workbench {
             )
             .child(
                 div()
-                    .id("tab-strip-actions")
+                    .id("tab-strip-new")
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
                     .h_full()
-                    .pl(px(4.))
-                    .ml(px(2.))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap(px(1.))
-                    .child(div().w(px(1.)).h(px(16.)).mr(px(4.)).bg(Hsla {
-                        a: 0.42 * chrome_opacity,
-                        ..rgb(p.edge).into()
-                    }))
                     .child(
                         button(
                             "new-tab",
@@ -1013,7 +1035,25 @@ impl Workbench {
                         .compact()
                         .quiet()
                         .on_click(cx.listener(|s, _, w, c| s.new_document(w, c))),
-                    )
+                    ),
+            )
+            .child(div().flex_1().min_w_0().h_full())
+            .child(
+                div()
+                    .id("tab-strip-actions")
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+                    .h_full()
+                    .pl(px(4.))
+                    .ml(px(2.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(1.))
+                    .child(div().w(px(1.)).h(px(16.)).mr(px(4.)).bg(Hsla {
+                        a: 0.42 * chrome_opacity,
+                        ..rgb(p.edge).into()
+                    }))
                     .child(
                         button(
                             "all-tabs",
