@@ -101,3 +101,25 @@ Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueNa
 [Run]
 Filename: "{app}\markverse.exe"; Description: "{cm:LaunchProgram,MarkVerse}"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\markverse.exe"; Flags: nowait runasoriginaluser; Check: WizardSilent
+
+[Code]
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  PubDesktop, UsrDesktop, PubPrograms, UsrPrograms: String;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    if IsAdminInstallMode then
+    begin
+      PubDesktop := ExpandConstant('{commondesktop}\MarkVerse.lnk');
+      UsrDesktop := ExpandConstant('{userdesktop}\MarkVerse.lnk');
+      if FileExists(PubDesktop) and FileExists(UsrDesktop) then
+        DeleteFile(UsrDesktop);
+
+      PubPrograms := ExpandConstant('{commonprograms}\MarkVerse.lnk');
+      UsrPrograms := ExpandConstant('{userprograms}\MarkVerse.lnk');
+      if FileExists(PubPrograms) and FileExists(UsrPrograms) then
+        DeleteFile(UsrPrograms);
+    end;
+  end;
+end;

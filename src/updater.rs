@@ -1097,6 +1097,11 @@ pub fn apply_downloaded_update(path: &std::path::Path) -> Result<InstallOutcome,
                          if ((Test-Path -LiteralPath $pubLink) -and (Test-Path -LiteralPath $usrLink)) {{\n\
                              Remove-Item -LiteralPath $usrLink -Force -ErrorAction SilentlyContinue\n\
                          }}\n\
+                         $pubMenu = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'MarkVerse.lnk'\n\
+                         $usrMenu = Join-Path ([Environment]::GetFolderPath('Programs')) 'MarkVerse.lnk'\n\
+                         if ((Test-Path -LiteralPath $pubMenu) -and (Test-Path -LiteralPath $usrMenu)) {{\n\
+                             Remove-Item -LiteralPath $usrMenu -Force -ErrorAction SilentlyContinue\n\
+                         }}\n\
                      }}\n\
                  }} finally {{\n\
                      Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n\
