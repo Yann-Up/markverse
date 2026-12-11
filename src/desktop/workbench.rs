@@ -1615,7 +1615,15 @@ impl Workbench {
         .detach();
     }
     pub(super) fn open_path(&mut self, path: PathBuf, w: &mut Window, c: &mut Context<Self>) {
-        self.open_path_with_mode(path, false, w, c);
+        self.open_path_inner(path, false, false, w, c);
+    }
+    pub(super) fn open_path_from_sidebar(
+        &mut self,
+        path: PathBuf,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        self.open_path_inner(path, false, true, w, c);
     }
     pub(super) fn open_external_path(
         &mut self,
@@ -1623,12 +1631,13 @@ impl Workbench {
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
-        self.open_path_with_mode(path, true, w, c);
+        self.open_path_inner(path, true, false, w, c);
     }
-    pub(super) fn open_path_with_mode(
+    fn open_path_inner(
         &mut self,
         path: PathBuf,
         external_open: bool,
+        keep_sidebar_focus: bool,
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
@@ -1657,6 +1666,9 @@ impl Workbench {
                         })
                     }) {
                         s.activate(index, w, c);
+                        if keep_sidebar_focus {
+                            w.focus(&s.file_tree_focus, c);
+                        }
                         if external_open
                             && s.prefs.open_in_preview
                             && s.active_writer().is_some_and(|wr| wr.read(c).read_only)
@@ -1695,6 +1707,9 @@ impl Workbench {
                         s.tabs.remove(s.active);
                     }
                     s.add_tab(name, source, Some(file), w, c);
+                    if keep_sidebar_focus {
+                        w.focus(&s.file_tree_focus, c);
+                    }
                     // Only external opens (Explorer/Finder double-click or drag-drop)
                     // honor `open_in_preview`; in-app sidebar/workspace opens stay editable.
                     if external_open
@@ -2859,11 +2874,40 @@ impl Workbench {
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        #[cfg(target_os = "macos")]
+        let is_copy_shortcut = key.eq_ignore_ascii_case("c")
+            && mods.platform
+            && !mods.control
+            && !mods.alt
+            && !mods.shift;
+        #[cfg(not(target_os = "macos"))]
+        let is_copy_shortcut = key.eq_ignore_ascii_case("c")
+            && mods.control
+            && !mods.platform
+            && !mods.alt
+            && !mods.shift;
+
+        if is_copy_shortcut {
+            c.stop_propagation();
+            let visible = self.visible_folder_file_indices(c);
+            if let Some(pos) = self.file_tree_cursor
+                && let Some(&file_idx) = visible.get(pos)
+                && let Some(file) = self.files.get(file_idx)
+                && !file.directory
+            {
+                self.copy_file_to_clipboard(file.path.clone(), c);
+            } else {
+                self.copy_active_file_to_clipboard(c);
+            }
+            return;
+        }
+
         let visible = self.visible_folder_file_indices(c);
         if visible.is_empty() {
             return;
         }
-        let key = event.keystroke.key.as_str();
         match key {
             "down" => {
                 let next = match self.file_tree_cursor {
@@ -3576,6 +3620,42 @@ accent = "#88c0d0"
             let _ = std::process::Command::new("xdg-open").arg(target).spawn();
         }
     }
+
+    /// Copy a local file onto the OS native file clipboard (`CF_HDROP` on Windows,
+    /// `NSPasteboard` file URL on macOS, `text/uri-list` on Linux) so users can paste
+    /// the file directly into WeChat, DingTalk, Feishu, Slack, Finder, or Explorer.
+    pub(super) fn copy_file_to_clipboard(&mut self, path: PathBuf, c: &mut Context<Self>) {
+        let worker = c
+            .background_executor()
+            .spawn(async move { write_os_file_clipboard(&path) });
+        c.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |s, c| {
+                let t = crate::i18n::t(s.prefs.language);
+                s.notice = Some(match res {
+                    Ok(()) => t.notice_copied_file.into(),
+                    Err(err) => t.notice_copy_file_failed(&err),
+                });
+                c.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Copy the currently active saved document file to the OS file clipboard.
+    pub(super) fn copy_active_file_to_clipboard(&mut self, c: &mut Context<Self>) {
+        let Some(path) = self.active_tab().and_then(|t| t.path.clone()) else {
+            self.notice = Some(
+                crate::i18n::t(self.prefs.language)
+                    .notice_save_before_copy_file
+                    .into(),
+            );
+            c.notify();
+            return;
+        };
+        self.copy_file_to_clipboard(path, c);
+    }
+
     pub(super) fn confirm_delete_file(
         &mut self,
         path: PathBuf,
@@ -4469,6 +4549,7 @@ accent = "#88c0d0"
                 CommandAction::InsertBlock(7),
             ),
             ("divider", t.insert_hr, "---", CommandAction::InsertBlock(9)),
+            ("file-text", t.dlg_copy_file, "", CommandAction::CopyFile),
             ("copy", t.copy_as_html, "", CommandAction::CopyAsHtml),
             ("read", t.cmd_export_pdf, "", CommandAction::ExportPdf),
             (
@@ -4688,6 +4769,7 @@ accent = "#88c0d0"
                     self.focus_writer(w, c);
                 }
             }
+            CommandAction::CopyFile => self.copy_active_file_to_clipboard(c),
             CommandAction::CopyAsHtml => self.copy_as_html(w, c),
             CommandAction::ExportPdf => self.open_export_pdf(w, c),
             CommandAction::PrintDocument => self.print_document(w, c),
@@ -4784,6 +4866,7 @@ pub(super) enum CommandAction {
     ToggleTypewriter,
     InsertImage,
     InsertBlock(usize),
+    CopyFile,
     CopyAsHtml,
     ExportPdf,
     PrintDocument,
@@ -5138,5 +5221,76 @@ impl Workbench {
         })
         .detach();
         true
+    }
+}
+
+/// Write a local file onto the OS native file clipboard so it can be pasted directly
+/// into WeChat, DingTalk, Feishu, Slack, Finder, or Windows Explorer.
+fn write_os_file_clipboard(path: &std::path::Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err("File not found on disk".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        markverse_win_jumplist::copy_file_to_clipboard(path)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let output = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "set the clipboard to (POSIX file (item 1 of argv))",
+                "-e",
+                "end run",
+                "--",
+            ])
+            .arg(&resolved)
+            .output()
+            .map_err(|e| format!("osascript failed: {e}"))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            Err(if stderr.is_empty() {
+                "osascript exited with error".into()
+            } else {
+                stderr
+            })
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        use std::io::Write as _;
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let uri = url::Url::from_file_path(&resolved)
+            .map(|u| u.to_string())
+            .map_err(|_| "Invalid file path for file:// URI".to_owned())?;
+        let payload = format!("{uri}\r\n");
+
+        let try_tool = |cmd: &str, args: &[&str]| -> Result<(), String> {
+            let mut child = std::process::Command::new(cmd)
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(payload.as_bytes());
+            }
+            let status = child.wait().map_err(|e| e.to_string())?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(format!("{cmd} exited with {status}"))
+            }
+        };
+
+        try_tool("wl-copy", &["--type", "text/uri-list"])
+            .or_else(|_| try_tool("xclip", &["-selection", "clipboard", "-t", "text/uri-list"]))
+            .map_err(|_| "Install wl-copy (Wayland) or xclip (X11) to copy files".to_owned())
     }
 }

@@ -6,7 +6,10 @@
 //! using MarkVerse's embedded Markdown document icon (`markverse.exe, 1`) and
 //! standard user tasks (`新建窗口` with `markverse.exe, 0`).
 
+pub mod clipboard;
 pub mod file_assoc;
+
+pub use clipboard::copy_file_to_clipboard;
 
 pub use file_assoc::{
     FileAssociationStatus, MARKDOWN_EXTENSIONS, MARKDOWN_PROG_ID, REGISTERED_APP_NAME,

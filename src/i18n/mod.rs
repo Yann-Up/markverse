@@ -335,6 +335,7 @@ define_strings!(
     dlg_rename_ellipsis,
     dlg_reveal_in_explorer,
     dlg_copy_path,
+    dlg_copy_file,
     dlg_delete_file_ellipsis,
     dlg_rename_title,
     dlg_rename_body,
@@ -928,6 +929,8 @@ define_strings!(
     notice_copied_html,
     notice_preview_copied_html,
     notice_copied_file_path,
+    notice_copied_file,
+    notice_save_before_copy_file,
     notice_copied_image_url,
     notice_copied_ai_reply,
     notice_ai_select_text_first,
@@ -1674,6 +1677,16 @@ impl I18n {
             UiLanguage::En => format!("Failed to save to system keychain: {err}"),
             UiLanguage::Ja => format!("システムキーチェーンへの保存に失敗しました：{err}"),
             UiLanguage::Ko => format!("시스템 키체인 저장 실패: {err}"),
+        }
+    }
+
+    pub fn notice_copy_file_failed(self, err: &str) -> String {
+        match self.0 {
+            UiLanguage::ZhCn => format!("复制文件失败：{err}"),
+            UiLanguage::ZhTw => format!("複製檔案失敗：{err}"),
+            UiLanguage::En => format!("Failed to copy file: {err}"),
+            UiLanguage::Ja => format!("ファイルのコピーに失敗しました：{err}"),
+            UiLanguage::Ko => format!("파일 복사 실패: {err}"),
         }
     }
 

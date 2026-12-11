@@ -20,11 +20,13 @@ use std::sync::Arc;
 
 /// Horizontally scrollable container that renders a native draggable horizontal
 /// scrollbar whenever a wide Mermaid diagram overflows the prose column,
-/// without hijacking vertical page scroll.
+/// while forwarding vertical mouse wheel events directly to the parent document
+/// scroll handle so scrolling down never jitters the diagram sideways.
 #[derive(IntoElement)]
 struct MermaidHorizontalScroll {
     id: ElementId,
     content: Div,
+    parent_scroll: ScrollHandle,
 }
 
 impl RenderOnce for MermaidHorizontalScroll {
@@ -33,6 +35,7 @@ impl RenderOnce for MermaidHorizontalScroll {
             .use_keyed_state(self.id.clone(), cx, |_, _| ScrollHandle::new())
             .read(cx)
             .clone();
+        let parent_scroll = self.parent_scroll;
         div()
             .relative()
             .w_full()
@@ -41,7 +44,17 @@ impl RenderOnce for MermaidHorizontalScroll {
                     .id(self.id)
                     .w_full()
                     .overflow_x_scroll()
-                    .track_scroll(&handle),
+                    .track_scroll(&handle)
+                    .on_scroll(move |ev: &ScrollEvent, _w, cx| {
+                        let delta = ev.delta.pixel_delta(px(24.));
+                        if !ev.modifiers.shift && delta.y.abs() > delta.x.abs() {
+                            let mut off = parent_scroll.offset();
+                            let min_y = -parent_scroll.max_offset().y;
+                            off.y = (off.y + delta.y).clamp(min_y, px(0.));
+                            parent_scroll.set_offset(off);
+                            cx.stop_propagation();
+                        }
+                    }),
             )
             .horizontal_scrollbar(&handle)
     }
@@ -181,6 +194,98 @@ fn mermaid_theme_from_palette(p: Palette) -> MermaidTheme {
     theme
 }
 
+/// Preprocess Mermaid source before `parse_mermaid_strict`:
+/// 1. Strip outer double quotes on pipe edge labels (`|"是"|` -> `|是|`) since
+///    `mermaid-rs-renderer` otherwise renders literal quote characters.
+/// 2. Auto-wrap long single-line diamond labels (`F{"内网能查到本人在有效期内的记录"}`)
+///    with `<br/>` so decision diamonds stay compact and well-proportioned.
+fn preprocess_mermaid_source(source: &str) -> String {
+    fn visual_units(s: &str) -> f32 {
+        s.chars()
+            .map(|c| if c.is_ascii() { 0.55 } else { 1.0 })
+            .sum()
+    }
+
+    fn wrap_diamond_label(inner: &str) -> String {
+        if inner.contains("<br") || inner.contains('\n') || visual_units(inner) <= 9.5 {
+            return inner.to_owned();
+        }
+        let chars: Vec<char> = inner.chars().collect();
+        let total = visual_units(inner);
+        let lines_needed = (total / 8.5).ceil().clamp(2.0, 3.0) as usize;
+        let target_per_line = total / lines_needed as f32;
+        let mut out = String::with_capacity(inner.len() + 16);
+        let mut cur_units = 0.0_f32;
+        let mut breaks = 0usize;
+        for (i, &ch) in chars.iter().enumerate() {
+            out.push(ch);
+            cur_units += if ch.is_ascii() { 0.55 } else { 1.0 };
+            let remaining = chars.len().saturating_sub(i + 1);
+            if breaks + 1 < lines_needed && cur_units >= target_per_line && remaining >= 2 {
+                out.push_str("<br/>");
+                cur_units = 0.0;
+                breaks += 1;
+            }
+        }
+        out
+    }
+
+    let mut out_lines = Vec::new();
+    for line in source.lines() {
+        let mut s = line.to_owned();
+
+        // 1. Strip outer quotes on `|"..."|` pipe edge labels.
+        let mut rebuilt = String::with_capacity(s.len());
+        let mut rest = s.as_str();
+        while let Some(open) = rest.find("|\"") {
+            rebuilt.push_str(&rest[..open]);
+            let after_open = &rest[open + 2..];
+            if let Some(close) = after_open.find("\"|") {
+                let inner = &after_open[..close];
+                if !inner.contains('"') && !inner.contains('|') {
+                    rebuilt.push('|');
+                    rebuilt.push_str(inner);
+                    rebuilt.push('|');
+                    rest = &after_open[close + 2..];
+                    continue;
+                }
+            }
+            rebuilt.push_str("|\"");
+            rest = after_open;
+        }
+        rebuilt.push_str(rest);
+        s = rebuilt;
+
+        // 2. Wrap long single-line diamond labels `{"..."}` (excluding `{{...}}` hexagons).
+        let mut wrapped = String::with_capacity(s.len());
+        let bytes = s.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'{'
+                && bytes.get(i + 1) == Some(&b'"')
+                && (i == 0 || bytes[i - 1] != b'{')
+            {
+                let after = &s[i + 2..];
+                if let Some(close) = after.find("\"}") {
+                    let inner = &after[..close];
+                    if !inner.contains('"') {
+                        wrapped.push_str("{\"");
+                        wrapped.push_str(&wrap_diamond_label(inner));
+                        wrapped.push_str("\"}");
+                        i += 2 + close + 2;
+                        continue;
+                    }
+                }
+            }
+            let ch = s[i..].chars().next().unwrap();
+            wrapped.push(ch);
+            i += ch.len_utf8();
+        }
+        out_lines.push(wrapped);
+    }
+    out_lines.join("\n")
+}
+
 fn render_mermaid_svg_inner(
     source: &str,
     p: Palette,
@@ -191,7 +296,10 @@ fn render_mermaid_svg_inner(
         return None;
     }
 
-    let parsed = parse_mermaid_strict(trimmed).ok()?;
+    let cleaned = preprocess_mermaid_source(trimmed);
+    let parsed = parse_mermaid_strict(&cleaned)
+        .or_else(|_| parse_mermaid_strict(trimmed))
+        .ok()?;
     let theme = mermaid_theme_from_palette(p);
     let config = LayoutConfig {
         node_spacing: 64.0,
@@ -492,6 +600,115 @@ fn polish_graph_layout(layout: &mut Layout, direction: Direction) {
                 sink.y = max_src_bottom + MIN_STATE_RANK_GAP;
                 sink.x = (sum_cx / count as f32) - sink.width * 0.5;
             }
+        }
+    }
+
+    // Compact cascading TopDown flowcharts (e.g. sequential decision chains with
+    // terminal side branches) so the main spine stays centered instead of drifting
+    // diagonally off the right edge.
+    let mut compacted_td = false;
+    if layout.kind == DiagramKind::Flowchart && is_td && layout.subgraphs.is_empty() {
+        let mut out_deg: HashMap<String, usize> = HashMap::new();
+        for edge in &layout.edges {
+            if edge.from != edge.to {
+                *out_deg.entry(edge.from.clone()).or_default() += 1;
+            }
+        }
+        let mut ids_by_y: Vec<String> = layout
+            .nodes
+            .iter()
+            .filter(|(_, n)| !n.hidden)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids_by_y.sort_by(|a, b| layout.nodes[a].y.total_cmp(&layout.nodes[b].y));
+        let mut ranks: Vec<Vec<String>> = Vec::new();
+        for id in ids_by_y {
+            let y = layout.nodes[&id].y;
+            if let Some(last_rank) = ranks.last_mut()
+                && (y - layout.nodes[&last_rank[0]].y).abs() < 24.0
+            {
+                last_rank.push(id);
+            } else {
+                ranks.push(vec![id]);
+            }
+        }
+
+        // Only compact when every rank is narrow (<= 3 nodes) and there are multiple ranks.
+        let max_rank_len = ranks.iter().map(Vec::len).max().unwrap_or(0);
+        if ranks.len() >= 3 && max_rank_len <= 3 {
+            const SIBLING_GAP: f32 = 56.0;
+            for rank in &ranks {
+                if rank.len() == 1 {
+                    if let Some(n) = layout.nodes.get_mut(&rank[0]) {
+                        n.x = -n.width * 0.5;
+                    }
+                } else if rank.len() == 2 {
+                    let mut row = rank.clone();
+                    row.sort_by(|a, b| layout.nodes[a].x.total_cmp(&layout.nodes[b].x));
+                    let left_out = out_deg.get(&row[0]).copied().unwrap_or(0);
+                    let right_out = out_deg.get(&row[1]).copied().unwrap_or(0);
+                    if left_out == 0 && right_out > 0 {
+                        // Left is a terminal rejection/leaf branch; keep right on the main spine.
+                        let rw = layout.nodes[&row[1]].width;
+                        let lw = layout.nodes[&row[0]].width;
+                        if let Some(rn) = layout.nodes.get_mut(&row[1]) {
+                            rn.x = -rw * 0.5;
+                        }
+                        if let Some(ln) = layout.nodes.get_mut(&row[0]) {
+                            ln.x = -rw * 0.5 - SIBLING_GAP - lw;
+                        }
+                    } else if right_out == 0 && left_out > 0 {
+                        // Right is a terminal leaf branch; keep left on the main spine.
+                        let lw = layout.nodes[&row[0]].width;
+                        if let Some(ln) = layout.nodes.get_mut(&row[0]) {
+                            ln.x = -lw * 0.5;
+                        }
+                        if let Some(rn) = layout.nodes.get_mut(&row[1]) {
+                            rn.x = lw * 0.5 + SIBLING_GAP;
+                        }
+                    } else {
+                        // Symmetric parallel fork: center the pair around x = 0.
+                        let lw = layout.nodes[&row[0]].width;
+                        let rw = layout.nodes[&row[1]].width;
+                        let total = lw + SIBLING_GAP + rw;
+                        if let Some(ln) = layout.nodes.get_mut(&row[0]) {
+                            ln.x = -total * 0.5;
+                        }
+                        if let Some(rn) = layout.nodes.get_mut(&row[1]) {
+                            rn.x = -total * 0.5 + lw + SIBLING_GAP;
+                        }
+                    }
+                } else {
+                    let mut row = rank.clone();
+                    row.sort_by(|a, b| layout.nodes[a].x.total_cmp(&layout.nodes[b].x));
+                    let total: f32 = row.iter().map(|id| layout.nodes[id].width).sum::<f32>()
+                        + SIBLING_GAP * (row.len().saturating_sub(1)) as f32;
+                    let mut cur_x = -total * 0.5;
+                    for id in &row {
+                        let w = layout.nodes[id].width;
+                        if let Some(n) = layout.nodes.get_mut(id) {
+                            n.x = cur_x;
+                        }
+                        cur_x += w + SIBLING_GAP;
+                    }
+                }
+            }
+
+            let min_node_x = layout
+                .nodes
+                .values()
+                .filter(|n| !n.hidden)
+                .map(|n| n.x)
+                .fold(f32::INFINITY, f32::min);
+            if min_node_x.is_finite() {
+                let offset = 28.0 - min_node_x;
+                for n in layout.nodes.values_mut() {
+                    if !n.hidden {
+                        n.x += offset;
+                    }
+                }
+            }
+            compacted_td = true;
         }
     }
 
@@ -938,7 +1155,7 @@ fn polish_graph_layout(layout: &mut Layout, direction: Direction) {
     // Ensure layout bounds comfortably enclose all routed gutter edges & labels.
     let mut min_x = 0.0_f32;
     let mut min_y = 0.0_f32;
-    let mut max_x = layout.width;
+    let mut max_x = if compacted_td { 0.0 } else { layout.width };
     let mut max_y = layout.height;
     for node in layout.nodes.values() {
         if !node.hidden {
@@ -1003,7 +1220,11 @@ fn polish_graph_layout(layout: &mut Layout, direction: Direction) {
             }
         }
     }
-    layout.width = (max_x + shift_x).max(layout.width + shift_x);
+    layout.width = if compacted_td {
+        (max_x + shift_x).max(1.0)
+    } else {
+        (max_x + shift_x).max(layout.width + shift_x)
+    };
     layout.height = (max_y + shift_y).max(layout.height + shift_y);
 }
 
@@ -1137,6 +1358,7 @@ pub(super) fn render_mermaid_preview(
         MermaidHorizontalScroll {
             id: ("mermaid-scroll", node_pos).into(),
             content: div().pb(px(12.)).child(diagram_box),
+            parent_scroll: writer.scroll.clone(),
         }
         .into_any_element()
     } else {
@@ -1483,6 +1705,65 @@ mod tests {
             let buf = image::RgbaImage::from_raw(w, h, rgba).expect("rgba image");
             buf.save(dir.join("flow-lr-selected.png"))
                 .expect("save selected png");
+        }
+    }
+
+    #[test]
+    fn compacts_cascading_td_decision_chain_and_strips_edge_quotes() {
+        let src = r#"flowchart TD
+    A["访客在小程序提交预约申请<br/>被访人 / 事由 / 来访时间 / 随行 / 车牌"] --> B["外网侧审批（本次不改造）<br/>被访人一级 → 部门领导二级（前序改造）"]
+    B --> C{"审批结果"}
+    C -->|"驳回或终止"| C1["申请终止<br/>需重新发起"]
+    C -->|"通过"| D["审批通过<br/>关联或新建访客档案"]
+    D --> E["内外网同步（复用既有通道）<br/>访客预约数据进入内网"]
+    E --> F{"内网能查到本人在有效期内的记录"}
+    F -->|"否"| F1["访客机提示无有效预约<br/>转人工或联系被访人"]
+    F -->|"是"| G["访客在自助登记机刷身份证"]
+    G --> H{"身份证读取成功"}
+    H -->|"否"| H1["提示重试或人工核验<br/>记录异常"]
+    H -->|"是"| I["现场采集人像<br/>历史人像仅界面展示供核对"]
+    I --> J["1:1 人证合一比对<br/>基准 = 证件照"]
+    J --> K{"比对通过"}
+    K -->|"否"| K1["重试后仍失败<br/>告警 + 人工处置"]
+    K -->|"是"| L["生成单次授权<br/>一进一出 + 有效期"]
+    L --> M["调用海康门禁授权面板下发<br/>人像 = 本次现场采集"]
+    M --> N{"下发成功"}
+    N -->|"否"| N1["记录失败并重试<br/>人工处理前不放行"]
+    N -->|"是"| O["访客刷脸入园"]
+    O --> P["海康平台自行判定进出与次数<br/>到点或次数用尽自动失效"]
+    P --> Q["再次进入需回访客机重新办理<br/>重新刷证 + 重新比对"]"#;
+
+        let (svg, w, h) = super::render_mermaid_svg(src, THEME_FAMILIES[0].light)
+            .expect("visitor flowchart should render");
+        assert!(
+            w <= 740.0,
+            "cascading TD decision chain should stay compact (got width={w}, height={h})"
+        );
+        assert!(
+            !svg.contains("&quot;是&quot;")
+                && !svg.contains("&quot;否&quot;")
+                && !svg.contains("&quot;驳回或终止&quot;"),
+            "quoted pipe edge labels must have outer quotes stripped"
+        );
+        if let Ok(dir) = std::env::var("MERMAID_DUMP_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let renderer =
+                gpui_kit::SvgRenderer::new(std::sync::Arc::new(crate::desktop::assets::Assets));
+            let img = renderer
+                .render_single_frame(svg.as_bytes(), 1.0)
+                .expect("visitor flowchart raster");
+            let sz = img.size(0);
+            let iw = i32::from(sz.width) as u32;
+            let ih = i32::from(sz.height) as u32;
+            let bgra = img.as_bytes(0).expect("frame bytes");
+            let mut rgba = Vec::with_capacity(bgra.len());
+            for &[b, g, r, a] in bgra.as_chunks::<4>().0 {
+                rgba.extend_from_slice(&[r, g, b, a]);
+            }
+            let buf = image::RgbaImage::from_raw(iw, ih, rgba).expect("rgba image");
+            buf.save(dir.join("visitor-flowchart.png"))
+                .expect("save visitor flowchart png");
         }
     }
 }

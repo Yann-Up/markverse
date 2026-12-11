@@ -46,6 +46,7 @@ impl Workbench {
                         indices.push(0); // rename
                     }
                     indices.push(1); // reveal in file manager
+                    indices.push(7); // copy-file
                     indices.push(2); // copy-path
                 }
                 indices.push(3); // save
@@ -249,6 +250,12 @@ impl Workbench {
                                     .notice_copied_file_path
                                     .into(),
                             );
+                        }
+                    }
+                    7 => {
+                        if let Some(path) = self.tabs[tab_index].path.clone() {
+                            self.copy_file_to_clipboard(path, c);
+                            self.dismiss(w, c);
                         }
                     }
                     3 => {
@@ -1283,6 +1290,7 @@ impl Workbench {
                     if let Some(path) = tab.path.clone() {
                         let p_rename = path.clone();
                         let p_reveal = path.clone();
+                        let p_copy_file = path.clone();
                         let p_copy = path;
                         let t = crate::i18n::t(self.prefs.language);
                         menu = menu
@@ -1305,6 +1313,17 @@ impl Workbench {
                                     .on_hover(hover_sync(1))
                                     .on_click(cx.listener(move |s, _, w, c| {
                                         s.reveal_in_file_manager(&p_reveal);
+                                        s.dismiss(w, c);
+                                    })),
+                            )
+                            .child(
+                                UiMenuRow::new("copy-file", t.dlg_copy_file, p)
+                                    .compact()
+                                    .icon("file-text")
+                                    .highlighted(highlighted == Some(7))
+                                    .on_hover(hover_sync(7))
+                                    .on_click(cx.listener(move |s, _, w, c| {
+                                        s.copy_file_to_clipboard(p_copy_file.clone(), c);
                                         s.dismiss(w, c);
                                     })),
                             )
@@ -2893,6 +2912,22 @@ impl Workbench {
                         s.dismiss(w, c);
                     })),
                 )
+                .when(!directory, |m| {
+                    let p_copy_file = p_copy.clone();
+                    m.child(
+                        UiMenuRow::new(
+                            "sb-copy-file",
+                            crate::i18n::t(self.prefs.language).dlg_copy_file,
+                            p,
+                        )
+                        .compact()
+                        .icon("file-text")
+                        .on_click(cx.listener(move |s, _, w, c| {
+                            s.copy_file_to_clipboard(p_copy_file.clone(), c);
+                            s.dismiss(w, c);
+                        })),
+                    )
+                })
                 .child(
                     UiMenuRow::new(
                         "sb-copy-path",

@@ -1466,7 +1466,7 @@ impl Workbench {
                         }),
                     )
                     .on_click(cx.listener(move |s, _, w, c| {
-                        s.file_tree_cursor = None;
+                        s.file_tree_cursor = cur_vis_pos;
                         w.focus(&s.file_tree_focus, c);
                         if directory {
                             if !s.collapsed.remove(&path) {
@@ -1474,7 +1474,7 @@ impl Workbench {
                             }
                             c.notify();
                         } else {
-                            s.open_path(path.clone(), w, c);
+                            s.open_path_from_sidebar(path.clone(), w, c);
                         }
                     })),
             );
@@ -1806,7 +1806,11 @@ impl Workbench {
                                         s.open_document_menu(tab_id, ev.position, w, c);
                                     }),
                                 )
-                                .on_click(cx.listener(move |s, _, w, c| s.activate(index, w, c))),
+                                .on_click(cx.listener(move |s, _, w, c| {
+                                    s.activate(index, w, c);
+                                    s.file_tree_cursor = None;
+                                    w.focus(&s.file_tree_focus, c);
+                                })),
                         ),
                 );
             }
@@ -1999,8 +2003,6 @@ impl Workbench {
             .id("sidebar-folder-tree")
             .role(Role::Tree)
             .aria_label(crate::i18n::t(self.prefs.language).folder_tree_aria)
-            .track_focus(&self.file_tree_focus)
-            .on_key_down(cx.listener(Self::handle_file_tree_key))
             .w_full()
             .flex()
             .flex_col()
@@ -2239,6 +2241,8 @@ impl Workbench {
                     .relative()
                     .flex_1()
                     .min_h_0()
+                    .track_focus(&self.file_tree_focus)
+                    .on_key_down(cx.listener(Self::handle_file_tree_key))
                     .child(entries)
                     .vertical_scrollbar(&self.sidebar_scroll),
             )
