@@ -2076,6 +2076,635 @@ pub(super) fn render_inline_math(
         .into_any_element()
 }
 
+/// Pure-Rust 2D SVG layout box for rasterizing display LaTeX formulas into crisp HiDPI PNGs.
+struct MathSvgBox {
+    w: f32,
+    h: f32,
+    /// Vertical offset of the mathematical axis from the top of the box.
+    axis: f32,
+    svg: String,
+}
+
+fn svg_escape_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn math_svg_font_family() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "Cambria Math, Georgia, Times New Roman, Microsoft YaHei, serif"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "STIX Two Math, Georgia, Times New Roman, PingFang SC, serif"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        "STIX Two Math, DejaVu Serif, Noto Serif, serif"
+    }
+}
+
+fn estimate_math_text_w(text: &str, size: f32) -> f32 {
+    let units: f32 = text
+        .chars()
+        .map(|c| match c {
+            ' ' => 0.30,
+            'i' | 'l' | 'j' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' => 0.34,
+            '(' | ')' | '[' | ']' | '{' | '}' | '/' => 0.40,
+            'm' | 'w' | 'M' | 'W' => 0.84,
+            '∑' | '∏' | '∫' | '∮' | '∬' | '∭' | '⋃' | '⋂' => 0.92,
+            c if c.is_ascii_uppercase() => 0.70,
+            c if c.is_ascii() => 0.56,
+            _ => 0.92,
+        })
+        .sum();
+    (units * size).max(size * 0.32)
+}
+
+fn layout_math_svg_text(
+    text: &str,
+    size: f32,
+    italic: bool,
+    bold: bool,
+    ink_hex: &str,
+) -> MathSvgBox {
+    let w = estimate_math_text_w(text, size);
+    let h = size * 1.25;
+    let axis = h * 0.54;
+    let baseline = h * 0.78;
+    let style = if italic { " font-style=\"italic\"" } else { "" };
+    let weight = if bold { " font-weight=\"700\"" } else { "" };
+    let svg = format!(
+        "<text x=\"{:.2}\" y=\"{:.2}\" font-family=\"{}\" font-size=\"{:.2}\"{}{} fill=\"{}\">{}</text>",
+        0.0,
+        baseline,
+        math_svg_font_family(),
+        size,
+        style,
+        weight,
+        ink_hex,
+        svg_escape_text(text),
+    );
+    MathSvgBox { w, h, axis, svg }
+}
+
+fn layout_math_svg_node(node: &MathNode, size: f32, ink_hex: &str) -> MathSvgBox {
+    match node {
+        MathNode::Row(items) => {
+            if items.is_empty() {
+                return MathSvgBox {
+                    w: 0.0,
+                    h: size,
+                    axis: size * 0.5,
+                    svg: String::new(),
+                };
+            }
+            let boxes: Vec<MathSvgBox> = items
+                .iter()
+                .map(|n| layout_math_svg_node(n, size, ink_hex))
+                .collect();
+            let max_above = boxes.iter().map(|b| b.axis).fold(0.0_f32, f32::max);
+            let max_below = boxes
+                .iter()
+                .map(|b| (b.h - b.axis).max(0.0))
+                .fold(0.0_f32, f32::max);
+            let h = (max_above + max_below).max(size);
+            let mut x = 0.0_f32;
+            let mut svg = String::new();
+            for b in boxes {
+                let dy = max_above - b.axis;
+                svg.push_str(&format!(
+                    "<g transform=\"translate({x:.2},{dy:.2})\">{}</g>",
+                    b.svg
+                ));
+                x += b.w;
+            }
+            MathSvgBox {
+                w: x,
+                h,
+                axis: max_above,
+                svg,
+            }
+        }
+        MathNode::Ident(s) => layout_math_svg_text(s, size, true, false, ink_hex),
+        MathNode::Number(s) | MathNode::Punct(s) => {
+            layout_math_svg_text(s, size, false, false, ink_hex)
+        }
+        MathNode::Func(s) => {
+            let mut b = layout_math_svg_text(s, size, false, false, ink_hex);
+            b.w += size * 0.16;
+            b
+        }
+        MathNode::Op { sym, unary } => {
+            let pad = if *unary { size * 0.06 } else { size * 0.22 };
+            let inner = layout_math_svg_text(sym, size, false, false, ink_hex);
+            let w = inner.w + pad * 2.0;
+            let svg = format!("<g transform=\"translate({pad:.2},0)\">{}</g>", inner.svg);
+            MathSvgBox {
+                w,
+                h: inner.h,
+                axis: inner.axis,
+                svg,
+            }
+        }
+        MathNode::Greek { sym, italic } => layout_math_svg_text(sym, size, *italic, false, ink_hex),
+        MathNode::Space(em) => MathSvgBox {
+            w: (*em * size).max(0.0),
+            h: size,
+            axis: size * 0.5,
+            svg: String::new(),
+        },
+        MathNode::Frac { num, den } => {
+            let child_size = (size * 0.82).max(11.0);
+            let n = layout_math_svg_node(num, child_size, ink_hex);
+            let d = layout_math_svg_node(den, child_size, ink_hex);
+            let pad_x = size * 0.16;
+            let gap = size * 0.14;
+            let rule_h = (size * 0.055).clamp(1.1, 2.2);
+            let w = n.w.max(d.w) + pad_x * 2.0;
+            let nx = (w - n.w) * 0.5;
+            let dx = (w - d.w) * 0.5;
+            let rule_y = n.h + gap;
+            let dy = rule_y + rule_h + gap;
+            let h = dy + d.h;
+            let svg = format!(
+                "<g transform=\"translate({nx:.2},0)\">{}</g>\
+                 <line x1=\"0\" y1=\"{:.2}\" x2=\"{w:.2}\" y2=\"{:.2}\" stroke=\"{ink_hex}\" stroke-width=\"{rule_h:.2}\"/>\
+                 <g transform=\"translate({dx:.2},{dy:.2})\">{}</g>",
+                n.svg,
+                rule_y + rule_h * 0.5,
+                rule_y + rule_h * 0.5,
+                d.svg,
+            );
+            MathSvgBox {
+                w,
+                h,
+                axis: rule_y + rule_h * 0.5,
+                svg,
+            }
+        }
+        MathNode::Sqrt { index, body } => {
+            let b = layout_math_svg_node(body, size, ink_hex);
+            let pad_top = size * 0.18;
+            let stroke = (size * 0.055).clamp(1.1, 2.0);
+            let rad_w = size * 0.52;
+            let idx_box = index
+                .as_ref()
+                .map(|i| layout_math_svg_node(i, (size * 0.58).max(9.0), ink_hex));
+            let left_pad = idx_box
+                .as_ref()
+                .map_or(0.0, |ib| (ib.w - rad_w * 0.45).max(0.0));
+            let bx = left_pad + rad_w;
+            let w = bx + b.w + size * 0.12;
+            let h = b.h + pad_top;
+            let top_y = stroke;
+            let bot_y = h - stroke;
+            let mid_y = h * 0.58;
+            let path = format!(
+                "M {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2}",
+                left_pad,
+                mid_y,
+                left_pad + rad_w * 0.22,
+                mid_y - size * 0.06,
+                left_pad + rad_w * 0.52,
+                bot_y,
+                bx,
+                top_y,
+                w,
+                top_y,
+            );
+            let mut svg = format!(
+                "<path d=\"{path}\" fill=\"none\" stroke=\"{ink_hex}\" stroke-width=\"{stroke:.2}\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/>\
+                 <g transform=\"translate({bx:.2},{pad_top:.2})\">{}</g>",
+                b.svg
+            );
+            if let Some(ib) = idx_box {
+                let iy = (mid_y - ib.h - size * 0.05).max(0.0);
+                svg.push_str(&format!(
+                    "<g transform=\"translate(0,{iy:.2})\">{}</g>",
+                    ib.svg
+                ));
+            }
+            MathSvgBox {
+                w,
+                h,
+                axis: pad_top + b.axis,
+                svg,
+            }
+        }
+        MathNode::BigOp {
+            sym,
+            is_word,
+            limits_in_display,
+            sub,
+            sup,
+        } => {
+            let op_size = if *is_word { size } else { size * 1.55 };
+            let op_box = layout_math_svg_text(sym, op_size, false, false, ink_hex);
+            let script_size = (size * 0.64).max(10.0);
+            let sup_box = sup
+                .as_ref()
+                .map(|s| layout_math_svg_node(s, script_size, ink_hex));
+            let sub_box = sub
+                .as_ref()
+                .map(|s| layout_math_svg_node(s, script_size, ink_hex));
+
+            if *limits_in_display {
+                let w = op_box
+                    .w
+                    .max(sup_box.as_ref().map_or(0.0, |b| b.w))
+                    .max(sub_box.as_ref().map_or(0.0, |b| b.w))
+                    + size * 0.16;
+                let mut y = 0.0_f32;
+                let mut svg = String::new();
+                if let Some(sb) = &sup_box {
+                    let sx = (w - sb.w) * 0.5;
+                    svg.push_str(&format!(
+                        "<g transform=\"translate({sx:.2},{y:.2})\">{}</g>",
+                        sb.svg
+                    ));
+                    y += sb.h;
+                }
+                let ox = (w - op_box.w) * 0.5;
+                let axis = y + op_box.axis;
+                svg.push_str(&format!(
+                    "<g transform=\"translate({ox:.2},{y:.2})\">{}</g>",
+                    op_box.svg
+                ));
+                y += op_box.h;
+                if let Some(sb) = &sub_box {
+                    let sx = (w - sb.w) * 0.5;
+                    svg.push_str(&format!(
+                        "<g transform=\"translate({sx:.2},{y:.2})\">{}</g>",
+                        sb.svg
+                    ));
+                    y += sb.h;
+                }
+                MathSvgBox { w, h: y, axis, svg }
+            } else {
+                // Integral-style side limits (e.g. \int_0^\infty)
+                let side_w = sup_box
+                    .as_ref()
+                    .map_or(0.0, |b| b.w)
+                    .max(sub_box.as_ref().map_or(0.0, |b| b.w));
+                let w = op_box.w + side_w + size * 0.16;
+                let h = op_box.h;
+                let mut svg = op_box.svg;
+                let sx = op_box.w + size * 0.04;
+                if let Some(sb) = sup_box {
+                    svg.push_str(&format!(
+                        "<g transform=\"translate({sx:.2},0)\">{}</g>",
+                        sb.svg
+                    ));
+                }
+                if let Some(sb) = sub_box {
+                    let sy = (h - sb.h).max(0.0);
+                    svg.push_str(&format!(
+                        "<g transform=\"translate({sx:.2},{sy:.2})\">{}</g>",
+                        sb.svg
+                    ));
+                }
+                MathSvgBox {
+                    w,
+                    h,
+                    axis: op_box.axis,
+                    svg,
+                }
+            }
+        }
+        MathNode::Script { base, sup, sub } => {
+            let b = layout_math_svg_node(base, size, ink_hex);
+            let script_size = (size * 0.68).max(10.0);
+            let sup_box = sup
+                .as_ref()
+                .map(|s| layout_math_svg_node(s, script_size, ink_hex));
+            let sub_box = sub
+                .as_ref()
+                .map(|s| layout_math_svg_node(s, script_size, ink_hex));
+            let script_w = sup_box
+                .as_ref()
+                .map_or(0.0, |x| x.w)
+                .max(sub_box.as_ref().map_or(0.0, |x| x.w));
+            let sup_extra = sup_box.as_ref().map_or(0.0, |x| x.h * 0.45);
+            let sub_extra = sub_box.as_ref().map_or(0.0, |x| x.h * 0.40);
+            let h = b.h + sup_extra + sub_extra;
+            let mut svg = format!("<g transform=\"translate(0,{sup_extra:.2})\">{}</g>", b.svg);
+            let sx = b.w + size * 0.03;
+            if let Some(sb) = sup_box {
+                svg.push_str(&format!(
+                    "<g transform=\"translate({sx:.2},0)\">{}</g>",
+                    sb.svg
+                ));
+            }
+            if let Some(sb) = sub_box {
+                let sy = (h - sb.h).max(0.0);
+                svg.push_str(&format!(
+                    "<g transform=\"translate({sx:.2},{sy:.2})\">{}</g>",
+                    sb.svg
+                ));
+            }
+            MathSvgBox {
+                w: b.w + script_w + size * 0.06,
+                h,
+                axis: sup_extra + b.axis,
+                svg,
+            }
+        }
+        MathNode::Substack(lines) => {
+            let boxes: Vec<MathSvgBox> = lines
+                .iter()
+                .map(|l| layout_math_svg_node(l, size, ink_hex))
+                .collect();
+            let w = boxes.iter().map(|b| b.w).fold(0.0_f32, f32::max);
+            let mut y = 0.0_f32;
+            let mut svg = String::new();
+            for b in boxes {
+                let x = (w - b.w) * 0.5;
+                svg.push_str(&format!(
+                    "<g transform=\"translate({x:.2},{y:.2})\">{}</g>",
+                    b.svg
+                ));
+                y += b.h;
+            }
+            MathSvgBox {
+                w,
+                h: y,
+                axis: y * 0.5,
+                svg,
+            }
+        }
+        MathNode::Delimited { left, right, body } => {
+            let b = layout_math_svg_node(body, size, ink_hex);
+            let delim_size = (b.h * 0.92).max(size);
+            let l = if left.is_empty() || left == "." {
+                MathSvgBox {
+                    w: 0.0,
+                    h: b.h,
+                    axis: b.axis,
+                    svg: String::new(),
+                }
+            } else {
+                layout_math_svg_text(left, delim_size, false, false, ink_hex)
+            };
+            let r = if right.is_empty() || right == "." {
+                MathSvgBox {
+                    w: 0.0,
+                    h: b.h,
+                    axis: b.axis,
+                    svg: String::new(),
+                }
+            } else {
+                layout_math_svg_text(right, delim_size, false, false, ink_hex)
+            };
+            let max_above = l.axis.max(b.axis).max(r.axis);
+            let max_below = (l.h - l.axis).max(b.h - b.axis).max(r.h - r.axis).max(0.0);
+            let h = max_above + max_below;
+            let svg = format!(
+                "<g transform=\"translate(0,{:.2})\">{}</g>\
+                 <g transform=\"translate({:.2},{:.2})\">{}</g>\
+                 <g transform=\"translate({:.2},{:.2})\">{}</g>",
+                max_above - l.axis,
+                l.svg,
+                l.w,
+                max_above - b.axis,
+                b.svg,
+                l.w + b.w,
+                max_above - r.axis,
+                r.svg,
+            );
+            MathSvgBox {
+                w: l.w + b.w + r.w,
+                h,
+                axis: max_above,
+                svg,
+            }
+        }
+        MathNode::Accent { kind, body } => {
+            let b = layout_math_svg_node(body, size, ink_hex);
+            let pad = size * 0.22;
+            let stroke = (size * 0.05).clamp(1.0, 1.8);
+            let mark = match kind {
+                AccentKind::Bar | AccentKind::Overline => format!(
+                    "<line x1=\"0\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{ink_hex}\" stroke-width=\"{stroke:.2}\"/>",
+                    pad * 0.5,
+                    b.w,
+                    pad * 0.5
+                ),
+                AccentKind::Underline => format!(
+                    "<line x1=\"0\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{ink_hex}\" stroke-width=\"{stroke:.2}\"/>",
+                    b.h + pad * 0.4,
+                    b.w,
+                    b.h + pad * 0.4
+                ),
+                AccentKind::Hat => {
+                    layout_math_svg_text("^", size * 0.72, false, false, ink_hex).svg
+                }
+                AccentKind::Tilde => {
+                    layout_math_svg_text("~", size * 0.72, false, false, ink_hex).svg
+                }
+                AccentKind::Vec => {
+                    layout_math_svg_text("→", size * 0.65, false, false, ink_hex).svg
+                }
+                AccentKind::Dot => {
+                    layout_math_svg_text("˙", size * 0.72, false, false, ink_hex).svg
+                }
+                AccentKind::Ddot => {
+                    layout_math_svg_text("¨", size * 0.72, false, false, ink_hex).svg
+                }
+            };
+            let dy = if matches!(kind, AccentKind::Underline) {
+                0.0
+            } else {
+                pad
+            };
+            MathSvgBox {
+                w: b.w,
+                h: b.h + pad,
+                axis: dy + b.axis,
+                svg: format!("{mark}<g transform=\"translate(0,{dy:.2})\">{}</g>", b.svg),
+            }
+        }
+        MathNode::Matrix { kind, rows } => {
+            let col_count = rows.iter().map(Vec::len).max().unwrap_or(0);
+            let grid: Vec<Vec<MathSvgBox>> = rows
+                .iter()
+                .map(|r| {
+                    r.iter()
+                        .map(|c| layout_math_svg_node(c, size * 0.9, ink_hex))
+                        .collect()
+                })
+                .collect();
+            let mut col_w = vec![0.0_f32; col_count];
+            for r in &grid {
+                for (ci, cell) in r.iter().enumerate() {
+                    col_w[ci] = col_w[ci].max(cell.w);
+                }
+            }
+            let col_gap = size * 0.65;
+            let row_gap = size * 0.35;
+            let total_w: f32 =
+                col_w.iter().sum::<f32>() + col_gap * col_count.saturating_sub(1) as f32;
+            let mut y = 0.0_f32;
+            let mut body_svg = String::new();
+            for (ri, r) in grid.iter().enumerate() {
+                if ri > 0 {
+                    y += row_gap;
+                }
+                let row_h = r.iter().map(|c| c.h).fold(size, f32::max);
+                let mut x = 0.0_f32;
+                for (ci, cell) in r.iter().enumerate() {
+                    let cx = x + (col_w[ci] - cell.w) * 0.5;
+                    let cy = y + (row_h - cell.h) * 0.5;
+                    body_svg.push_str(&format!(
+                        "<g transform=\"translate({cx:.2},{cy:.2})\">{}</g>",
+                        cell.svg
+                    ));
+                    x += col_w[ci] + col_gap;
+                }
+                y += row_h;
+            }
+            let (ld, rd) = match kind {
+                MatrixKind::Paren => ("(", ")"),
+                MatrixKind::Bracket => ("[", "]"),
+                MatrixKind::Brace => ("{", "}"),
+                MatrixKind::Cases => ("{", ""),
+                MatrixKind::Pipe => ("|", "|"),
+                MatrixKind::DoublePipe => ("‖", "‖"),
+                MatrixKind::Plain | MatrixKind::Aligned => ("", ""),
+            };
+            let body_box = MathSvgBox {
+                w: total_w,
+                h: y,
+                axis: y * 0.5,
+                svg: body_svg,
+            };
+            if ld.is_empty() && rd.is_empty() {
+                body_box
+            } else {
+                let delim_size = (body_box.h * 0.92).max(size);
+                let l = if ld.is_empty() {
+                    MathSvgBox {
+                        w: 0.0,
+                        h: body_box.h,
+                        axis: body_box.axis,
+                        svg: String::new(),
+                    }
+                } else {
+                    layout_math_svg_text(ld, delim_size, false, false, ink_hex)
+                };
+                let r = if rd.is_empty() {
+                    MathSvgBox {
+                        w: 0.0,
+                        h: body_box.h,
+                        axis: body_box.axis,
+                        svg: String::new(),
+                    }
+                } else {
+                    layout_math_svg_text(rd, delim_size, false, false, ink_hex)
+                };
+                let h = body_box.h.max(l.h).max(r.h);
+                let svg = format!(
+                    "<g transform=\"translate(0,{:.2})\">{}</g>\
+                     <g transform=\"translate({:.2},{:.2})\">{}</g>\
+                     <g transform=\"translate({:.2},{:.2})\">{}</g>",
+                    (h - l.h) * 0.5,
+                    l.svg,
+                    l.w,
+                    (h - body_box.h) * 0.5,
+                    body_box.svg,
+                    l.w + body_box.w,
+                    (h - r.h) * 0.5,
+                    r.svg,
+                );
+                MathSvgBox {
+                    w: l.w + body_box.w + r.w,
+                    h,
+                    axis: h * 0.5,
+                    svg,
+                }
+            }
+        }
+        MathNode::Styled { style, body } => {
+            let bold = matches!(style, MathFontStyle::Bold);
+            let italic = matches!(style, MathFontStyle::Italic);
+            if let MathNode::Ident(s) | MathNode::Number(s) | MathNode::Func(s) = body.as_ref() {
+                layout_math_svg_text(s, size, italic, bold, ink_hex)
+            } else {
+                layout_math_svg_node(body, size, ink_hex)
+            }
+        }
+    }
+}
+
+/// Rasterize a display LaTeX formula into a crisp 2× HiDPI PNG on a solid themed background
+/// so users can click "Copy Image" in the Math Lightbox and paste directly into chat/doc apps.
+pub(super) fn rasterize_math_png(raw: &str, p: Palette) -> Option<Vec<u8>> {
+    let lines = cached_latex_lines(raw);
+    if lines.is_empty() {
+        return None;
+    }
+    let font_size = 28.0_f32;
+    let ink = p.prose_ink();
+    let ink_hex = format!("#{:06X}", ink & 0x00FF_FFFF);
+    let bg = p.paper;
+    let bg_hex = format!("#{:06X}", bg & 0x00FF_FFFF);
+
+    let boxes: Vec<MathSvgBox> = lines
+        .iter()
+        .map(|l| layout_math_svg_node(l, font_size, &ink_hex))
+        .collect();
+    let pad_x = 32.0_f32;
+    let pad_y = 24.0_f32;
+    let line_gap = 16.0_f32;
+    let content_w = boxes.iter().map(|b| b.w).fold(0.0_f32, f32::max).max(40.0);
+    let content_h: f32 =
+        boxes.iter().map(|b| b.h).sum::<f32>() + line_gap * boxes.len().saturating_sub(1) as f32;
+    let total_w = (content_w + pad_x * 2.0).ceil();
+    let total_h = (content_h + pad_y * 2.0).ceil();
+
+    let mut body_svg = String::new();
+    let mut y = pad_y;
+    for (i, b) in boxes.iter().enumerate() {
+        if i > 0 {
+            y += line_gap;
+        }
+        let x = pad_x + (content_w - b.w) * 0.5;
+        body_svg.push_str(&format!(
+            "<g transform=\"translate({x:.2},{y:.2})\">{}</g>",
+            b.svg
+        ));
+        y += b.h;
+    }
+
+    let svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{total_w}\" height=\"{total_h}\" viewBox=\"0 0 {total_w} {total_h}\">\
+         <rect width=\"100%\" height=\"100%\" fill=\"{bg_hex}\"/>\
+         {body_svg}\
+         </svg>"
+    );
+
+    let renderer = gpui_kit::SvgRenderer::new(std::sync::Arc::new(super::assets::Assets));
+    let img = renderer.render_single_frame(svg.as_bytes(), 2.0).ok()?;
+    let sz = img.size(0);
+    let w = i32::from(sz.width).max(1) as u32;
+    let h = i32::from(sz.height).max(1) as u32;
+    let bgra = img.as_bytes(0)?;
+
+    let mut rgba = Vec::with_capacity(bgra.len());
+    for &[b, g, r, a] in bgra.as_chunks::<4>().0 {
+        rgba.extend_from_slice(&[r, g, b, a]);
+    }
+    let buf = image::RgbaImage::from_raw(w, h, rgba)?;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(buf)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .ok()?;
+    Some(png.into_inner())
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2126,5 +2755,16 @@ mod tests {
         let debug = format!("{ast:?}");
         assert!(debug.contains("Script { base: Ident(\"y\")"), "{debug}");
         assert!(debug.contains("Punct(\"…\")"), "{debug}");
+    }
+
+    #[test]
+    fn rasterizes_display_math_to_png_for_copy_image() {
+        let png = super::rasterize_math_png(
+            r"\int_{0}^{\infty} e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}",
+            crate::desktop::theme::THEME_FAMILIES[0].light,
+        )
+        .expect("display math should rasterize to PNG");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(png.len() > 256);
     }
 }

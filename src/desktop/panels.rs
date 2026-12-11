@@ -3256,6 +3256,7 @@ impl Workbench {
                 enum LightboxImageCopy {
                     File(std::path::PathBuf),
                     Mermaid(String, super::theme::Palette),
+                    Math(String, super::theme::Palette),
                 }
                 let (
                     title_text,
@@ -3365,11 +3366,12 @@ impl Workbench {
                                 cx,
                             ))
                             .into_any_element();
+                        let math_copy = source.clone();
                         (
                             "LaTeX".to_owned(),
                             source,
                             t.copy,
-                            None,
+                            Some(LightboxImageCopy::Math(math_copy, p)),
                             (!is_read_only).then_some(node_pos),
                             stage,
                         )
@@ -3508,6 +3510,11 @@ impl Workbench {
                                                 match img_src {
                                                     LightboxImageCopy::Mermaid(src, pal) => {
                                                         super::mermaid_preview::rasterize_mermaid_png(
+                                                            &src, pal,
+                                                        )
+                                                    }
+                                                    LightboxImageCopy::Math(src, pal) => {
+                                                        super::math_preview::rasterize_math_png(
                                                             &src, pal,
                                                         )
                                                     }
