@@ -2,7 +2,7 @@
 //! `@` context attachments, and Markdown proposal extraction for M4.
 
 use super::{
-    ChatMessage, ChatRole, ContextBudget, ContextItem, ContextKind, assemble_context_block,
+    ChatMessage, ChatRole, ContextBudget, ContextItem, ContextKind, Usage, assemble_context_block,
     inline::strip_accidental_markdown_fence,
     protocol::{apply_mv_patch, encode_numbered_blocks},
     tools::{AgentToolTrace, strip_tool_calls},
@@ -429,6 +429,7 @@ pub struct ChatTurn {
     pub attachment_labels: Vec<String>,
     pub streaming: bool,
     pub error: Option<String>,
+    pub usage: Option<Usage>,
 }
 
 const MAX_STORED_TURNS: usize = 64;
@@ -530,6 +531,7 @@ impl ChatConversation {
             attachment_labels: labels,
             streaming: false,
             error: None,
+            usage: None,
         });
 
         // Build bounded history (up to last 16 completed turns) + latest user message with visible context.
@@ -568,6 +570,7 @@ impl ChatConversation {
             attachment_labels: Vec::new(),
             streaming: true,
             error: None,
+            usage: None,
         });
         if self.turns.len() > MAX_STORED_TURNS {
             let excess = self.turns.len() - MAX_STORED_TURNS;
@@ -626,6 +629,15 @@ impl ChatConversation {
             } else if turn.content.trim().is_empty() && turn.reasoning.trim().is_empty() {
                 turn.error = Some("模型未返回有效回复，请重试".into());
             }
+        }
+    }
+
+    pub fn record_turn_usage(&mut self, turn_id: u64, usage: Usage) {
+        if usage.is_empty() {
+            return;
+        }
+        if let Some(turn) = self.turns.iter_mut().find(|t| t.id == turn_id) {
+            turn.usage = Some(usage);
         }
     }
 

@@ -12,6 +12,12 @@ use super::{
 };
 use serde_json::{Value, json};
 
+/// Canonical product name advertised to AI providers and gateways (`X-Title`).
+pub const AI_CLIENT_NAME: &str = "MarkVerse";
+
+/// Canonical `User-Agent` header sent on all AI HTTP requests (matches `updater.rs`).
+pub const AI_USER_AGENT: &str = concat!("MarkVerse/", env!("CARGO_PKG_VERSION"));
+
 /// Strategy trait implemented by every AI wire-protocol backend.
 pub trait AiProvider: Send + Sync {
     /// Human-readable protocol name (for diagnostics).
@@ -151,7 +157,10 @@ impl HttpAiProvider {
         let (url, mut headers) = match self.protocol {
             AiProtocol::OpenAiCompat => {
                 let root = base.trim_end_matches("/chat/completions");
-                let mut h = vec![("Accept".into(), "application/json".into())];
+                let mut h = vec![
+                    ("Accept".into(), "application/json".into()),
+                    ("X-Title".into(), AI_CLIENT_NAME.into()),
+                ];
                 if let Some(k) = key {
                     h.push(("Authorization".into(), format!("Bearer {k}")));
                 }
@@ -178,7 +187,7 @@ impl HttpAiProvider {
                 (format!("{base}/models?pageSize=100"), h)
             }
         };
-        headers.push(("User-Agent".into(), "MarkVerse/1.0".into()));
+        headers.push(("User-Agent".into(), AI_USER_AGENT.into()));
         Ok(PreparedRequest {
             url,
             headers,
@@ -292,6 +301,7 @@ pub fn build_openai_request(
         "model": req.model.trim(),
         "messages": messages,
         "stream": true,
+        "stream_options": { "include_usage": true },
     });
     if let Some(temp) = req.temperature {
         body["temperature"] = json!(temp);
@@ -303,6 +313,8 @@ pub fn build_openai_request(
     let mut headers = vec![
         ("Content-Type".into(), "application/json".into()),
         ("Accept".into(), "text/event-stream".into()),
+        ("User-Agent".into(), AI_USER_AGENT.into()),
+        ("X-Title".into(), AI_CLIENT_NAME.into()),
     ];
     if let Some(key) = api_key {
         headers.push(("Authorization".into(), format!("Bearer {key}")));
@@ -360,6 +372,7 @@ pub fn build_anthropic_request(
     let mut headers = vec![
         ("Content-Type".into(), "application/json".into()),
         ("Accept".into(), "text/event-stream".into()),
+        ("User-Agent".into(), AI_USER_AGENT.into()),
         ("anthropic-version".into(), "2023-06-01".into()),
     ];
     if let Some(key) = api_key {
@@ -425,6 +438,7 @@ pub fn build_gemini_request(
     let mut headers = vec![
         ("Content-Type".into(), "application/json".into()),
         ("Accept".into(), "text/event-stream".into()),
+        ("User-Agent".into(), AI_USER_AGENT.into()),
     ];
     if let Some(key) = api_key {
         headers.push(("x-goog-api-key".into(), key.to_owned()));
@@ -470,6 +484,19 @@ pub fn parse_protocol_sse_frame(
                 if let Some(c) = u.get("completion_tokens").and_then(Value::as_u64) {
                     usage.output_tokens = c;
                 }
+                if let Some(cached) = u
+                    .pointer("/prompt_tokens_details/cached_tokens")
+                    .or_else(|| u.get("prompt_cache_hit_tokens"))
+                    .and_then(Value::as_u64)
+                {
+                    usage.cached_input_tokens = cached;
+                }
+                if let Some(reasoning) = u
+                    .pointer("/completion_tokens_details/reasoning_tokens")
+                    .and_then(Value::as_u64)
+                {
+                    usage.reasoning_tokens = reasoning;
+                }
             }
             if let Some(choices) = val.get("choices").and_then(Value::as_array) {
                 for choice in choices {
@@ -500,10 +527,23 @@ pub fn parse_protocol_sse_frame(
                 .unwrap_or("");
             match kind {
                 "message_start" => {
-                    if let Some(u) = val.pointer("/message/usage")
-                        && let Some(i) = u.get("input_tokens").and_then(Value::as_u64)
-                    {
-                        usage.input_tokens = i;
+                    if let Some(u) = val.pointer("/message/usage") {
+                        let uncached = u.get("input_tokens").and_then(Value::as_u64);
+                        let cache_read = u.get("cache_read_input_tokens").and_then(Value::as_u64);
+                        let cache_create =
+                            u.get("cache_creation_input_tokens").and_then(Value::as_u64);
+                        if let Some(r) = cache_read {
+                            usage.cached_input_tokens = r;
+                        }
+                        if let Some(c) = cache_create {
+                            usage.cache_creation_input_tokens = c;
+                        }
+                        if uncached.is_some() || cache_read.is_some() || cache_create.is_some() {
+                            usage.input_tokens = uncached
+                                .unwrap_or(0)
+                                .saturating_add(usage.cached_input_tokens)
+                                .saturating_add(usage.cache_creation_input_tokens);
+                        }
                     }
                 }
                 "content_block_delta" => {
@@ -528,8 +568,25 @@ pub fn parse_protocol_sse_frame(
                     }
                 }
                 "message_delta" => {
-                    if let Some(o) = val.pointer("/usage/output_tokens").and_then(Value::as_u64) {
-                        usage.output_tokens = o;
+                    if let Some(u) = val.get("usage") {
+                        if let Some(o) = u.get("output_tokens").and_then(Value::as_u64) {
+                            usage.output_tokens = o;
+                        }
+                        let uncached = u.get("input_tokens").and_then(Value::as_u64);
+                        let cache_read = u.get("cache_read_input_tokens").and_then(Value::as_u64);
+                        let cache_create =
+                            u.get("cache_creation_input_tokens").and_then(Value::as_u64);
+                        if let Some(r) = cache_read {
+                            usage.cached_input_tokens = r;
+                        }
+                        if let Some(c) = cache_create {
+                            usage.cache_creation_input_tokens = c;
+                        }
+                        if let Some(i) = uncached {
+                            usage.input_tokens = i
+                                .saturating_add(usage.cached_input_tokens)
+                                .saturating_add(usage.cache_creation_input_tokens);
+                        }
                     }
                 }
                 "message_stop" => return Ok(false),
@@ -544,6 +601,12 @@ pub fn parse_protocol_sse_frame(
                 }
                 if let Some(o) = u.get("candidatesTokenCount").and_then(Value::as_u64) {
                     usage.output_tokens = o;
+                }
+                if let Some(cached) = u.get("cachedContentTokenCount").and_then(Value::as_u64) {
+                    usage.cached_input_tokens = cached;
+                }
+                if let Some(thoughts) = u.get("thoughtsTokenCount").and_then(Value::as_u64) {
+                    usage.reasoning_tokens = thoughts;
                 }
             }
             if let Some(candidates) = val.get("candidates").and_then(Value::as_array) {
@@ -884,6 +947,7 @@ fn execute_http_list_models(
 
     let build_agent = |proxy: Option<ureq::Proxy>| -> ureq::Agent {
         ureq::Agent::config_builder()
+            .user_agent(AI_USER_AGENT)
             .proxy(proxy)
             .timeout_connect(Some(Duration::from_secs(12)))
             .timeout_recv_response(Some(Duration::from_secs(20)))
@@ -944,20 +1008,37 @@ fn execute_http_list_models(
     parse_models_list_response(protocol, &body_text)
 }
 
+/// Detect legacy OpenAI-compatible servers that reject `stream_options.include_usage`
+/// with HTTP 400/422 so the client can transparently retry once without `stream_options`.
+#[cfg(any(feature = "desktop", test))]
+fn should_retry_without_stream_options(
+    protocol: AiProtocol,
+    status: u16,
+    body_text: &str,
+    request_body: &Value,
+) -> bool {
+    if protocol != AiProtocol::OpenAiCompat || !matches!(status, 400 | 422) {
+        return false;
+    }
+    if request_body.get("stream_options").is_none() {
+        return false;
+    }
+    let lower = body_text.to_ascii_lowercase();
+    lower.contains("stream_options") || lower.contains("include_usage")
+}
+
 #[cfg(feature = "desktop")]
 fn execute_http_sse(
     protocol: AiProtocol,
-    prepared: PreparedRequest,
+    mut prepared: PreparedRequest,
     abort: &AbortHandle,
     on_event: &mut dyn FnMut(StreamEvent),
 ) -> Result<Usage, AiError> {
     use std::{io::BufReader, time::Duration};
 
-    let payload = serde_json::to_vec(&prepared.body)
-        .map_err(|e| AiError::Protocol(format!("序列化请求体失败：{e}")))?;
-
     let build_agent = |proxy: Option<ureq::Proxy>| -> ureq::Agent {
         ureq::Agent::config_builder()
+            .user_agent(AI_USER_AGENT)
             .proxy(proxy)
             .timeout_connect(Some(Duration::from_secs(15)))
             .timeout_recv_response(Some(Duration::from_secs(60)))
@@ -967,53 +1048,75 @@ fn execute_http_sse(
             .into()
     };
 
-    let send_once = |proxy: Option<ureq::Proxy>| {
-        let agent = build_agent(proxy);
-        let mut req_builder = agent.post(&prepared.url);
-        for (k, v) in &prepared.headers {
-            req_builder = req_builder.header(k.as_str(), v.as_str());
-        }
-        req_builder.send(&payload)
-    };
-
     let (proxy, allow_direct_fallback) = resolve_ai_proxy(&prepared.url);
-    let first = send_once(proxy);
-    let resp = match first {
-        Ok(r) => r,
-        Err(err)
-            if allow_direct_fallback && !abort.is_aborted() && is_proxy_transport_error(&err) =>
-        {
-            send_once(None).map_err(|direct_err| {
-                if abort.is_aborted() {
-                    AiError::Cancelled
-                } else {
-                    AiError::Network(format!(
-                        "无法连接 AI 服务：{}",
-                        redact_secrets(&direct_err.to_string())
-                    ))
-                }
-            })?
-        }
-        Err(e) => {
-            return Err(if abort.is_aborted() {
+    let send_payload = |payload: &[u8]| {
+        let send_once = |proxy_opt: Option<ureq::Proxy>| {
+            let agent = build_agent(proxy_opt);
+            let mut req_builder = agent.post(&prepared.url);
+            for (k, v) in &prepared.headers {
+                req_builder = req_builder.header(k.as_str(), v.as_str());
+            }
+            req_builder.send(payload)
+        };
+        let first = send_once(proxy.clone());
+        match first {
+            Ok(r) => Ok(r),
+            Err(err)
+                if allow_direct_fallback
+                    && !abort.is_aborted()
+                    && is_proxy_transport_error(&err) =>
+            {
+                send_once(None).map_err(|direct_err| {
+                    if abort.is_aborted() {
+                        AiError::Cancelled
+                    } else {
+                        AiError::Network(format!(
+                            "无法连接 AI 服务：{}",
+                            redact_secrets(&direct_err.to_string())
+                        ))
+                    }
+                })
+            }
+            Err(e) => Err(if abort.is_aborted() {
                 AiError::Cancelled
             } else {
                 AiError::Network(format!(
                     "无法连接 AI 服务：{}",
                     redact_secrets(&e.to_string())
                 ))
-            });
+            }),
         }
     };
+
+    let payload = serde_json::to_vec(&prepared.body)
+        .map_err(|e| AiError::Protocol(format!("序列化请求体失败：{e}")))?;
+    let mut resp = send_payload(&payload)?;
 
     if abort.is_aborted() {
         return Err(AiError::Cancelled);
     }
 
-    let status = resp.status().as_u16();
+    let mut status = resp.status().as_u16();
     if !(200..300).contains(&status) {
         let body_text = resp.into_body().read_to_string().unwrap_or_default();
-        return Err(format_http_status_error(status, &body_text));
+        if should_retry_without_stream_options(protocol, status, &body_text, &prepared.body) {
+            if let Some(obj) = prepared.body.as_object_mut() {
+                obj.remove("stream_options");
+            }
+            let fallback_payload = serde_json::to_vec(&prepared.body)
+                .map_err(|e| AiError::Protocol(format!("序列化请求体失败：{e}")))?;
+            resp = send_payload(&fallback_payload)?;
+            if abort.is_aborted() {
+                return Err(AiError::Cancelled);
+            }
+            status = resp.status().as_u16();
+            if !(200..300).contains(&status) {
+                let retry_body = resp.into_body().read_to_string().unwrap_or_default();
+                return Err(format_http_status_error(status, &retry_body));
+            }
+        } else {
+            return Err(format_http_status_error(status, &body_text));
+        }
     }
 
     let mut reader = BufReader::new(resp.into_body().into_reader());
@@ -1126,6 +1229,164 @@ mod tests {
         assert_eq!(text, "Hello MarkVerse");
         assert_eq!(usage.input_tokens, 9);
         assert_eq!(usage.output_tokens, 3);
+    }
+
+    #[test]
+    fn all_ai_requests_advertise_markverse_identity_and_openai_requests_usage() {
+        let req = ChatRequest {
+            model: "gpt-4o-mini".into(),
+            messages: vec![ChatMessage::user("Hi")],
+            system_prompt: None,
+            temperature: Some(0.5),
+            max_tokens: Some(64),
+        };
+
+        let openai = build_openai_request("https://api.openai.com/v1", Some("sk-test"), &req);
+        assert_eq!(openai.body["stream"], true);
+        assert_eq!(openai.body["stream_options"]["include_usage"], true);
+        assert!(
+            openai
+                .headers
+                .iter()
+                .any(|(k, v)| k == "User-Agent" && v == AI_USER_AGENT)
+        );
+        assert!(
+            openai
+                .headers
+                .iter()
+                .any(|(k, v)| k == "X-Title" && v == AI_CLIENT_NAME)
+        );
+
+        let anthropic =
+            build_anthropic_request("https://api.anthropic.com/v1", Some("sk-ant"), &req);
+        assert!(
+            anthropic
+                .headers
+                .iter()
+                .any(|(k, v)| k == "User-Agent" && v == AI_USER_AGENT)
+        );
+
+        let gemini = build_gemini_request(
+            "https://generativelanguage.googleapis.com/v1beta",
+            Some("AIzaKey"),
+            &req,
+        );
+        assert!(
+            gemini
+                .headers
+                .iter()
+                .any(|(k, v)| k == "User-Agent" && v == AI_USER_AGENT)
+        );
+
+        let provider = HttpAiProvider {
+            protocol: AiProtocol::OpenAiCompat,
+            base_url: "https://api.openai.com/v1".into(),
+            api_key: Some("sk-test".into()),
+            requires_api_key: false,
+        };
+        let list_req = provider.build_list_models_request().unwrap();
+        assert!(
+            list_req
+                .headers
+                .iter()
+                .any(|(k, v)| k == "User-Agent" && v == AI_USER_AGENT)
+        );
+        assert!(
+            list_req
+                .headers
+                .iter()
+                .any(|(k, v)| k == "X-Title" && v == AI_CLIENT_NAME)
+        );
+
+        assert!(should_retry_without_stream_options(
+            AiProtocol::OpenAiCompat,
+            400,
+            r#"{"error":{"message":"Unrecognized request argument supplied: stream_options"}}"#,
+            &openai.body
+        ));
+        assert!(!should_retry_without_stream_options(
+            AiProtocol::OpenAiCompat,
+            401,
+            "stream_options",
+            &openai.body
+        ));
+        assert!(!should_retry_without_stream_options(
+            AiProtocol::Anthropic,
+            400,
+            "stream_options",
+            &openai.body
+        ));
+    }
+
+    #[test]
+    fn parses_cached_and_reasoning_usage_across_all_protocols() {
+        let abort = AbortHandle::new();
+
+        // OpenAI / vLLM / Qwen standard prompt_tokens_details.cached_tokens + reasoning_tokens
+        let openai_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":250,\"prompt_tokens_details\":{\"cached_tokens\":800},\"completion_tokens_details\":{\"reasoning_tokens\":90}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let usage = decode_protocol_sse_stream(
+            AiProtocol::OpenAiCompat,
+            &mut Cursor::new(openai_sse.as_bytes()),
+            &abort,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(usage.input_tokens, 1000);
+        assert_eq!(usage.output_tokens, 250);
+        assert_eq!(usage.cached_input_tokens, 800);
+        assert_eq!(usage.reasoning_tokens, 90);
+        assert!((usage.cache_hit_ratio().unwrap() - 0.8).abs() < 1e-6);
+
+        // DeepSeek prompt_cache_hit_tokens fallback
+        let deepseek_sse = concat!(
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":100,\"prompt_cache_hit_tokens\":300}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let ds_usage = decode_protocol_sse_stream(
+            AiProtocol::OpenAiCompat,
+            &mut Cursor::new(deepseek_sse.as_bytes()),
+            &abort,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(ds_usage.input_tokens, 500);
+        assert_eq!(ds_usage.cached_input_tokens, 300);
+
+        // Anthropic cache_read_input_tokens + cache_creation_input_tokens
+        let anthropic_sse = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":700,\"cache_creation_input_tokens\":200}}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":42}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        let ant_usage = decode_protocol_sse_stream(
+            AiProtocol::Anthropic,
+            &mut Cursor::new(anthropic_sse.as_bytes()),
+            &abort,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(ant_usage.input_tokens, 1000);
+        assert_eq!(ant_usage.cached_input_tokens, 700);
+        assert_eq!(ant_usage.cache_creation_input_tokens, 200);
+        assert_eq!(ant_usage.output_tokens, 42);
+
+        // Gemini cachedContentTokenCount + thoughtsTokenCount
+        let gemini_sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}],\"usageMetadata\":{\"promptTokenCount\":400,\"candidatesTokenCount\":60,\"cachedContentTokenCount\":250,\"thoughtsTokenCount\":20}}\n\n";
+        let gem_usage = decode_protocol_sse_stream(
+            AiProtocol::Gemini,
+            &mut Cursor::new(gemini_sse.as_bytes()),
+            &abort,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(gem_usage.input_tokens, 400);
+        assert_eq!(gem_usage.output_tokens, 60);
+        assert_eq!(gem_usage.cached_input_tokens, 250);
+        assert_eq!(gem_usage.reasoning_tokens, 20);
     }
 
     #[test]
