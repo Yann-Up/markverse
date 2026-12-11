@@ -3983,14 +3983,30 @@ fn render_block_node(
             }
 
             let soft_wrap = raw_kind.is_some();
+            let code_group = SharedString::from(format!("code-card-{block_id}"));
+            let sel_head = writer.prose.selection().head();
+            let caret_in_code = sel_head >= content_start && sel_head <= content_end;
+            let show_code_actions = copied || caret_in_code;
             div()
+                .group(code_group.clone())
                 .w_full()
                 .my(px(10.))
                 .bg(rgb(p.rail))
                 .border_1()
                 .border_color(Hsla {
                     a: 0.68,
-                    ..rgb(p.edge).into()
+                    ..rgb(if caret_in_code && !writer.read_only {
+                        p.accent
+                    } else {
+                        p.edge
+                    })
+                    .into()
+                })
+                .hover(move |s| {
+                    s.border_color(Hsla {
+                        a: 0.68,
+                        ..rgb(p.accent).into()
+                    })
                 })
                 .rounded(px(9.))
                 .overflow_hidden()
@@ -4038,6 +4054,8 @@ fn render_block_node(
                                 .flex()
                                 .items_center()
                                 .gap(px(2.))
+                                .opacity(if show_code_actions { 1. } else { 0. })
+                                .group_hover(code_group, |s| s.opacity(1.))
                                 .child(
                                     Button::new(("copy-code", block_id))
                                         .ghost()
