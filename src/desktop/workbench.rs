@@ -3900,18 +3900,9 @@ accent = "#88c0d0"
         }
         // 1. Same-document heading jump (`#Heading` or `[[#Heading]]`)
         if let Some(heading_query) = trimmed.strip_prefix('#') {
-            let needle = heading_query.trim().to_lowercase();
             let hit = self.active_writer().and_then(|writer| {
-                writer
-                    .read(c)
-                    .prose
-                    .headings()
-                    .into_iter()
-                    .find(|(_, _, text)| {
-                        let lower = text.trim().to_lowercase();
-                        lower == needle || lower.replace(' ', "-") == needle
-                    })
-                    .map(|(pos, _, _)| pos)
+                let headings = writer.read(c).prose.headings();
+                crate::markdown::resolve_heading_anchor(&headings, heading_query)
             });
             if let Some(pos) = hit
                 && let Some(writer) = self.active_writer()

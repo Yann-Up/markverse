@@ -630,9 +630,153 @@ fn code_range(source: &str, full: Range<usize>, language: String) -> Option<Code
     })
 }
 
+/// Compute a GitHub-Flavored Markdown (GFM) heading anchor slug.
+/// Keeps Unicode alphanumerics (including CJK), `-`, and `_`; maps whitespace
+/// to `-`; and drops ASCII/CJK punctuation (`.`, `、`, `：`, `（`, etc.).
+pub fn github_heading_slug(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.trim().chars() {
+        if ch.is_alphanumeric() || ch == '-' || ch == '_' {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        } else if ch.is_whitespace() {
+            out.push('-');
+        }
+    }
+    out
+}
+
+fn collapse_hyphens(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_hyphen = false;
+    for ch in s.chars() {
+        if ch == '-' {
+            if !prev_hyphen && !out.is_empty() {
+                out.push('-');
+                prev_hyphen = true;
+            }
+        } else {
+            out.push(ch);
+            prev_hyphen = false;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+fn percent_decode_utf8(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Resolve a Markdown in-document `#anchor` query against `(pos, level, heading_text)`
+/// entries using GitHub/GFM slugging, URL percent-decoding, duplicate `-1/-2` suffixes,
+/// and exact/collapsed fallbacks.
+pub fn resolve_heading_anchor(headings: &[(usize, u8, String)], query: &str) -> Option<usize> {
+    let decoded = percent_decode_utf8(query.trim());
+    let needle = decoded.trim().to_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    let needle_collapsed = collapse_hyphens(&needle);
+    let mut seen_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+
+    for (pos, _, text) in headings {
+        let lower = text.trim().to_lowercase();
+        if lower == needle || lower.replace(' ', "-") == needle {
+            return Some(*pos);
+        }
+        let base_slug = github_heading_slug(text);
+        let dup_idx = seen_counts
+            .entry(base_slug.clone())
+            .and_modify(|c| *c += 1)
+            .or_insert(0);
+        let gfm_slug = if *dup_idx == 0 {
+            base_slug.clone()
+        } else {
+            format!("{base_slug}-{}", *dup_idx)
+        };
+        if gfm_slug == needle {
+            return Some(*pos);
+        }
+        let collapsed = if *dup_idx == 0 {
+            collapse_hyphens(&base_slug)
+        } else {
+            format!("{}-{}", collapse_hyphens(&base_slug), *dup_idx)
+        };
+        if !collapsed.is_empty() && collapsed == needle_collapsed {
+            return Some(*pos);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{github_heading_slug, resolve_heading_anchor};
     use crate::{document::Document, projection::Projection};
+
+    #[test]
+    fn resolve_heading_anchor_handles_cjk_punctuation_percent_encoding_and_duplicates() {
+        let headings = vec![
+            (10, 2, "1. 标题层级测试".to_owned()),
+            (20, 2, "8. 甘特图、饼图与思维导图".to_owned()),
+            (30, 2, "附录 A：语法速查表".to_owned()),
+            (40, 2, "FAQ".to_owned()),
+            (50, 2, "FAQ".to_owned()),
+        ];
+        assert_eq!(github_heading_slug("1. 标题层级测试"), "1-标题层级测试");
+        assert_eq!(
+            resolve_heading_anchor(&headings, "1-标题层级测试"),
+            Some(10)
+        );
+        assert_eq!(
+            resolve_heading_anchor(&headings, "8-甘特图饼图与思维导图"),
+            Some(20)
+        );
+        assert_eq!(
+            resolve_heading_anchor(&headings, "附录-a语法速查表"),
+            Some(30)
+        );
+        // Percent-encoded UTF-8 anchor (`1-标题层级测试`)
+        assert_eq!(
+            resolve_heading_anchor(
+                &headings,
+                "1-%E6%A0%87%E9%A2%98%E5%B1%82%E7%BA%A7%E6%B5%8B%E8%AF%95"
+            ),
+            Some(10)
+        );
+        // Duplicate headings (`#faq` -> first, `#faq-1` -> second)
+        assert_eq!(resolve_heading_anchor(&headings, "faq"), Some(40));
+        assert_eq!(resolve_heading_anchor(&headings, "faq-1"), Some(50));
+    }
 
     #[test]
     fn single_and_double_tilde_strikethrough_preserve_utf8_boundaries() {
