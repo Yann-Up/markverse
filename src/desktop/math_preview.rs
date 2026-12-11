@@ -24,6 +24,7 @@ use gpui_kit::{
 struct MathHorizontalScroll {
     id: ElementId,
     content: Div,
+    parent_scroll: ScrollHandle,
 }
 
 impl RenderOnce for MathHorizontalScroll {
@@ -32,6 +33,7 @@ impl RenderOnce for MathHorizontalScroll {
             .use_keyed_state(self.id.clone(), cx, |_, _| ScrollHandle::new())
             .read(cx)
             .clone();
+        let parent_scroll = self.parent_scroll;
         div()
             .relative()
             .w_full()
@@ -40,7 +42,17 @@ impl RenderOnce for MathHorizontalScroll {
                     .id(self.id)
                     .w_full()
                     .overflow_x_scroll()
-                    .track_scroll(&handle),
+                    .track_scroll(&handle)
+                    .on_scroll(move |ev: &ScrollEvent, _w, cx| {
+                        let delta = ev.delta.pixel_delta(px(24.));
+                        if !ev.modifiers.shift && delta.y.abs() > delta.x.abs() {
+                            let mut off = parent_scroll.offset();
+                            let min_y = -parent_scroll.max_offset().y;
+                            off.y = (off.y + delta.y).clamp(min_y, px(0.));
+                            parent_scroll.set_offset(off);
+                            cx.stop_propagation();
+                        }
+                    }),
             )
             .horizontal_scrollbar(&handle)
     }
@@ -1788,23 +1800,38 @@ pub(super) fn render_math_block_preview(
         }
     }
 
+    let is_empty_math = lines.is_empty();
+    let lb_source = raw.to_owned();
+    let read_only = writer.read_only;
+
     div()
         .id(("math-preview", node_pos))
         .group(group_id.clone())
         .relative()
         .w_full()
         .my(px(8.))
-        .when(!writer.read_only, |d| {
-            d.cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
-                .on_click(cx.listener(move |s, _, w, c| {
-                    if !s.read_only && s.prose.focus_block(node_pos) {
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |s, ev: &MouseDownEvent, w, c| {
+                c.stop_propagation();
+                s.slash = None;
+                if !s.read_only && (is_empty_math || ev.click_count >= 2) {
+                    if s.prose.focus_block(node_pos) {
                         s.caret_placed = true;
                         s.changed(w, c);
                         s.focus(w, c);
                     }
-                }))
-        })
+                } else if !is_empty_math {
+                    c.emit(super::writer::Changed::Lightbox(
+                        super::writer::LightboxContent::Math {
+                            source: lb_source.clone(),
+                            node_pos,
+                        },
+                    ));
+                }
+            }),
+        )
         .child(
             div()
                 .w_full()
@@ -1820,44 +1847,91 @@ pub(super) fn render_math_block_preview(
                     a: 0.28,
                     ..rgb(p.edge).into()
                 })
-                .when(!writer.read_only, |d| {
-                    d.group_hover(group_id.clone(), move |s| {
-                        s.border_color(Hsla {
-                            a: 0.65,
-                            ..rgb(p.accent).into()
-                        })
+                .group_hover(group_id.clone(), move |s| {
+                    s.border_color(Hsla {
+                        a: 0.65,
+                        ..rgb(p.accent).into()
                     })
                 })
                 .child(MathHorizontalScroll {
                     id: ElementId::from(("math-scroll", node_pos)),
                     content: body,
+                    parent_scroll: writer.scroll.clone(),
                 }),
         )
-        .when(!writer.read_only, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .top(px(-9.))
-                    .right(px(10.))
-                    .px(px(7.))
-                    .py(px(1.5))
-                    .rounded(px(5.))
-                    .bg(rgb(p.paper))
-                    .border_1()
-                    .border_color(Hsla {
-                        a: 0.72,
-                        ..rgb(p.edge).into()
-                    })
-                    .shadow_xs()
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(p.muted))
-                    .opacity(0.)
-                    .group_hover(group_id, |s| s.opacity(1.))
-                    .child("LaTeX"),
-            )
-        })
+        .child(
+            div()
+                .absolute()
+                .top(px(-9.))
+                .right(px(10.))
+                .px(px(4.))
+                .py(px(1.5))
+                .rounded(px(5.))
+                .bg(rgb(p.paper))
+                .border_1()
+                .border_color(Hsla {
+                    a: 0.72,
+                    ..rgb(p.edge).into()
+                })
+                .shadow_xs()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(p.muted))
+                .opacity(0.)
+                .group_hover(group_id, |s| s.opacity(1.))
+                .child(div().px(px(4.)).child("LaTeX"))
+                .when(!read_only, |d| {
+                    d.child(div().w(px(1.)).h(px(10.)).bg(rgb(p.edge))).child(
+                        div()
+                            .id(("math-edit-btn", node_pos))
+                            .px(px(5.))
+                            .rounded(px(3.))
+                            .cursor_pointer()
+                            .text_color(rgb(p.ink))
+                            .hover(move |s| s.bg(rgb(p.hover)).text_color(rgb(p.accent)))
+                            .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+                            .on_click(cx.listener(move |s, _, w, c| {
+                                if !s.read_only && s.prose.focus_block(node_pos) {
+                                    s.caret_placed = true;
+                                    s.changed(w, c);
+                                    s.focus(w, c);
+                                }
+                            }))
+                            .child(crate::i18n::current().edit_source),
+                    )
+                }),
+        )
         .into_any_element()
+}
+
+/// Render display-mode 2D LaTeX lines at an arbitrary zoom font size inside the Unified Lightbox.
+pub(super) fn render_math_lightbox_body(
+    raw: &str,
+    p: Palette,
+    font_size: f32,
+    cx: &App,
+) -> AnyElement {
+    let lines = cached_latex_lines(raw);
+    let ctx = MathRenderCtx {
+        font: super::theme::default_math_font(cx),
+        mono: cx.theme().mono_font_family.clone(),
+        ink: rgb(p.prose_ink()).into(),
+        size: font_size.clamp(14., 64.),
+        display: true,
+        force_style: None,
+    };
+    let mut col = div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px((font_size * 0.55).max(10.)));
+    for line in lines.iter() {
+        col = col.child(div().flex_shrink_0().child(render_node(line, &ctx)));
+    }
+    col.into_any_element()
 }
 
 /// Render a compact live 2D math preview strip inside an active LaTeX editor card.
@@ -1926,6 +2000,7 @@ pub(super) fn render_math_live_preview(
     MathHorizontalScroll {
         id: ElementId::from(("math-live-scroll", node_pos)),
         content: body,
+        parent_scroll: writer.scroll.clone(),
     }
     .into_any_element()
 }

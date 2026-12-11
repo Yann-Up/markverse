@@ -297,6 +297,24 @@ pub fn bind(cx: &mut App) {
     ]);
 }
 
+/// Content displayed inside MarkVerse's unified visual-block Lightbox modal.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LightboxContent {
+    Image {
+        path: std::path::PathBuf,
+        caption: String,
+        url: String,
+    },
+    Mermaid {
+        source: String,
+        node_pos: usize,
+    },
+    Math {
+        source: String,
+        node_pos: usize,
+    },
+}
+
 pub enum Changed {
     Text,
     Selection,
@@ -307,11 +325,7 @@ pub enum Changed {
     PasteImage(crate::media::ImagePayload),
     PasteImageFiles(Vec<std::path::PathBuf>),
     PickImage,
-    Lightbox {
-        path: std::path::PathBuf,
-        caption: String,
-        url: String,
-    },
+    Lightbox(LightboxContent),
     InlineAiRun {
         generation: u64,
         extra_system: String,

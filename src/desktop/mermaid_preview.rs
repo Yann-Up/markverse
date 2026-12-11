@@ -1254,7 +1254,11 @@ fn refine_mermaid_svg(svg: String) -> String {
         .replace("stroke-opacity=\"0.25\"", "stroke-opacity=\"0\"")
 }
 
-fn cached_render_mermaid(source: &str, p: Palette, selected: bool) -> Option<RenderedMermaidSvg> {
+pub(super) fn cached_render_mermaid(
+    source: &str,
+    p: Palette,
+    selected: bool,
+) -> Option<RenderedMermaidSvg> {
     use std::cell::RefCell;
     use std::hash::{Hash, Hasher};
 
@@ -1370,6 +1374,9 @@ pub(super) fn render_mermaid_preview(
             .into_any_element()
     };
 
+    let lb_source = source.to_owned();
+    let read_only = writer.read_only;
+
     Some(
         div()
             .id(("mermaid-preview", node_pos))
@@ -1377,17 +1384,28 @@ pub(super) fn render_mermaid_preview(
             .relative()
             .w_full()
             .my(px(10.))
-            .when(!writer.read_only, |d| {
-                d.cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
-                    .on_click(cx.listener(move |s, _, w, c| {
-                        if !s.read_only && s.prose.focus_block(node_pos) {
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |s, ev: &MouseDownEvent, w, c| {
+                    c.stop_propagation();
+                    s.slash = None;
+                    if !s.read_only && ev.click_count >= 2 {
+                        if s.prose.focus_block(node_pos) {
                             s.caret_placed = true;
                             s.changed(w, c);
                             s.focus(w, c);
                         }
-                    }))
-            })
+                    } else {
+                        c.emit(super::writer::Changed::Lightbox(
+                            super::writer::LightboxContent::Mermaid {
+                                source: lb_source.clone(),
+                                node_pos,
+                            },
+                        ));
+                    }
+                }),
+            )
             .child(
                 div()
                     .w_full()
@@ -1400,40 +1418,59 @@ pub(super) fn render_mermaid_preview(
                         a: 0.52,
                         ..rgb(p.edge).into()
                     })
-                    .when(!writer.read_only, |d| {
-                        d.group_hover(group_id.clone(), move |s| {
-                            s.border_color(Hsla {
-                                a: 0.72,
-                                ..rgb(p.accent).into()
-                            })
+                    .group_hover(group_id.clone(), move |s| {
+                        s.border_color(Hsla {
+                            a: 0.72,
+                            ..rgb(p.accent).into()
                         })
                     })
                     .child(inner),
             )
-            .when(!writer.read_only, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top(px(-9.))
-                        .right(px(10.))
-                        .px(px(7.))
-                        .py(px(1.5))
-                        .rounded(px(4.))
-                        .bg(rgb(p.paper))
-                        .border_1()
-                        .border_color(Hsla {
-                            a: 0.72,
-                            ..rgb(p.edge).into()
-                        })
-                        .shadow_xs()
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(p.muted))
-                        .opacity(0.)
-                        .group_hover(group_id, |s| s.opacity(1.))
-                        .child(crate::i18n::current().mermaid_click_edit),
-                )
-            })
+            .child(
+                div()
+                    .absolute()
+                    .top(px(-9.))
+                    .right(px(10.))
+                    .px(px(4.))
+                    .py(px(1.5))
+                    .rounded(px(5.))
+                    .bg(rgb(p.paper))
+                    .border_1()
+                    .border_color(Hsla {
+                        a: 0.72,
+                        ..rgb(p.edge).into()
+                    })
+                    .shadow_xs()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(p.muted))
+                    .opacity(0.)
+                    .group_hover(group_id, |s| s.opacity(1.))
+                    .child(div().px(px(4.)).child("Mermaid"))
+                    .when(!read_only, |d| {
+                        d.child(div().w(px(1.)).h(px(10.)).bg(rgb(p.edge))).child(
+                            div()
+                                .id(("mermaid-edit-btn", node_pos))
+                                .px(px(5.))
+                                .rounded(px(3.))
+                                .cursor_pointer()
+                                .text_color(rgb(p.ink))
+                                .hover(move |s| s.bg(rgb(p.hover)).text_color(rgb(p.accent)))
+                                .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+                                .on_click(cx.listener(move |s, _, w, c| {
+                                    if !s.read_only && s.prose.focus_block(node_pos) {
+                                        s.caret_placed = true;
+                                        s.changed(w, c);
+                                        s.focus(w, c);
+                                    }
+                                }))
+                                .child(crate::i18n::current().edit_source),
+                        )
+                    }),
+            )
             .into_any_element(),
     )
 }

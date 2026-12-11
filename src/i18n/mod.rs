@@ -473,6 +473,7 @@ define_strings!(
     html_embed_audio,
     html_embed_iframe,
     mermaid_click_edit,
+    edit_source,
     math_empty_placeholder,
     // Inline AI & Ghost Ink
     inline_ai_generate,

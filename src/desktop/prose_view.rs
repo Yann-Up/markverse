@@ -4856,11 +4856,11 @@ pub(super) fn render_image_card(
                 .compact()
                 .quiet()
                 .on_click(cx.listener(move |_, _, _, c| {
-                    c.emit(Changed::Lightbox {
+                    c.emit(Changed::Lightbox(super::writer::LightboxContent::Image {
                         path: lb_path_btn.clone(),
                         caption: lb_alt_btn.clone(),
                         url: lb_url_btn.clone(),
-                    });
+                    }));
                 })),
             )
             .child(
@@ -4963,11 +4963,13 @@ pub(super) fn render_image_card(
                                     c.stop_propagation();
                                     s.slash = None;
                                     if s.read_only || ev.click_count >= 2 {
-                                        c.emit(Changed::Lightbox {
-                                            path: lb_path.clone(),
-                                            caption: lb_alt.clone(),
-                                            url: lb_url.clone(),
-                                        });
+                                        c.emit(Changed::Lightbox(
+                                            super::writer::LightboxContent::Image {
+                                                path: lb_path.clone(),
+                                                caption: lb_alt.clone(),
+                                                url: lb_url.clone(),
+                                            },
+                                        ));
                                     } else {
                                         s.selected_image = Some(select_key);
                                         let h = s.prose.selection().head();

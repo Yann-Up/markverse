@@ -98,11 +98,7 @@ pub(super) enum Panel {
     NewFolder(PathBuf),
     DeleteFile(PathBuf),
     NewFile,
-    ImageLightbox {
-        path: PathBuf,
-        caption: String,
-        url: String,
-    },
+    Lightbox(super::writer::LightboxContent),
     UpdateCenter,
     ExportPdf,
     ImageUploadFailed {
@@ -299,6 +295,7 @@ pub struct Workbench {
     pub(super) ai_send_picker_open: bool,
     pub(super) ai_review_pane: Option<(u64, crate::ai::ProposalViewMode)>,
     pub(super) ai_last_active_tab: Option<(usize, String, crate::preferences::UiLanguage, bool)>,
+    pub(super) lightbox_zoom: f32,
     pub(super) ai_chat: crate::ai::ChatConversation,
     pub(super) ai_chat_input: Entity<TextareaState>,
     pub(super) ai_chat_scroll: ScrollHandle,
@@ -869,6 +866,7 @@ impl Workbench {
             ai_send_picker_open: false,
             ai_review_pane: None,
             ai_last_active_tab: None,
+            lightbox_zoom: 1.0,
             ai_chat: crate::ai::ChatConversation::new(),
             ai_chat_input,
             ai_chat_scroll: ScrollHandle::new(),
@@ -1179,16 +1177,9 @@ impl Workbench {
                     s.prompt_insert_image(w, c);
                     return;
                 }
-                super::writer::Changed::Lightbox { path, caption, url } => {
-                    s.show_panel(
-                        Panel::ImageLightbox {
-                            path: path.clone(),
-                            caption: caption.clone(),
-                            url: url.clone(),
-                        },
-                        w,
-                        c,
-                    );
+                super::writer::Changed::Lightbox(content) => {
+                    s.lightbox_zoom = 1.0;
+                    s.show_panel(Panel::Lightbox(content.clone()), w, c);
                     return;
                 }
                 super::writer::Changed::InlineAiRun {

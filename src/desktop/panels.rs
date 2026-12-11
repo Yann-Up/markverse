@@ -3241,16 +3241,117 @@ impl Workbench {
             )
             .into_any_element(),
 
-            Panel::ImageLightbox { path, caption, url } => {
+            Panel::Lightbox(content) => {
+                let t = crate::i18n::t(self.prefs.language);
                 let viewport = window.viewport_size();
                 let max_w = (viewport.width - px(96.)).max(px(320.));
                 let max_h = (viewport.height - px(144.)).max(px(240.));
-                let url_copy = url.clone();
-                let title_text = if caption.trim().is_empty() {
-                    url.clone()
-                } else {
-                    caption
+                let max_w_f = f32::from(max_w);
+                let max_h_f = f32::from(max_h);
+                let zoom = self.lightbox_zoom.clamp(0.5, 3.0);
+                let zoom_pct = format!("{}%", (zoom * 100.0).round() as u32);
+                let is_read_only = self.active_writer().is_none_or(|w| w.read(cx).read_only);
+
+                let (title_text, copy_payload, copy_label, edit_node_pos, stage_inner): (
+                    String,
+                    String,
+                    &'static str,
+                    Option<usize>,
+                    AnyElement,
+                ) = match content {
+                    super::writer::LightboxContent::Image { path, caption, url } => {
+                        let title = if caption.trim().is_empty() {
+                            url.clone()
+                        } else {
+                            caption
+                        };
+                        let stage = div()
+                            .p(px(6.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                img(ImageSource::from(path))
+                                    .max_w(px(max_w_f * zoom))
+                                    .max_h(px(max_h_f * zoom))
+                                    .rounded(px(10.))
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                            .into_any_element();
+                        (title, url, t.dlg_copy_image_url, None, stage)
+                    }
+                    super::writer::LightboxContent::Mermaid { source, node_pos } => {
+                        let rendered =
+                            super::mermaid_preview::cached_render_mermaid(&source, p, false);
+                        let stage = if let Some(r) = rendered {
+                            // Fit comfortably at 100% zoom, then scale crisply up to 300%.
+                            let fit_w = (max_w_f - 56.0).max(240.0);
+                            let fit_h = (max_h_f - 56.0).max(200.0);
+                            let base_scale =
+                                (fit_w / r.width).min(fit_h / r.height).clamp(0.35, 1.15);
+                            let disp_w = (r.width * base_scale * zoom).max(120.0);
+                            let disp_h = (r.height * base_scale * zoom).max(80.0);
+                            div()
+                                .p(px(24.))
+                                .rounded(px(12.))
+                                .bg(rgb(p.paper))
+                                .border_1()
+                                .border_color(rgb(p.edge))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    img(ImageSource::Image(r.image))
+                                        .w(px(disp_w))
+                                        .h(px(disp_h))
+                                        .object_fit(ObjectFit::Contain),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .p(px(24.))
+                                .rounded(px(12.))
+                                .bg(rgb(p.paper))
+                                .text_color(rgb(p.muted))
+                                .child(source.clone())
+                                .into_any_element()
+                        };
+                        (
+                            "Mermaid".to_owned(),
+                            source,
+                            t.copy,
+                            (!is_read_only).then_some(node_pos),
+                            stage,
+                        )
+                    }
+                    super::writer::LightboxContent::Math { source, node_pos } => {
+                        let stage = div()
+                            .px(px(40.))
+                            .py(px(32.))
+                            .rounded(px(12.))
+                            .bg(rgb(p.paper))
+                            .border_1()
+                            .border_color(rgb(p.edge))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(super::math_preview::render_math_lightbox_body(
+                                &source,
+                                p,
+                                24.0 * zoom,
+                                cx,
+                            ))
+                            .into_any_element();
+                        (
+                            "LaTeX".to_owned(),
+                            source,
+                            t.copy,
+                            (!is_read_only).then_some(node_pos),
+                            stage,
+                        )
+                    }
                 };
+
                 div()
                     .id("lightbox-backdrop")
                     .occlude()
@@ -3270,24 +3371,26 @@ impl Workbench {
                     .gap(px(14.))
                     .p(px(28.))
                     .on_mouse_down(MouseButton::Left, cx.listener(|s, _, w, c| s.dismiss(w, c)))
-                    .on_scroll(|_, _, c| c.stop_propagation())
+                    .on_scroll(cx.listener(|s, ev: &ScrollEvent, _, c| {
+                        c.stop_propagation();
+                        let dy = f32::from(ev.delta.pixel_delta(px(24.)).y);
+                        if dy.abs() > 0.5 {
+                            let step = if dy > 0.0 { 0.15 } else { -0.15 };
+                            s.lightbox_zoom = (s.lightbox_zoom + step).clamp(0.5, 3.0);
+                            c.notify();
+                        }
+                    }))
                     .child(
                         div()
                             .id("lightbox-stage")
                             .opacity(progress)
                             .max_w(max_w)
                             .max_h(max_h)
-                            .rounded(px(10.))
-                            .overflow_hidden()
+                            .rounded(px(12.))
+                            .overflow_scroll()
                             .shadow_lg()
                             .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
-                            .child(
-                                img(ImageSource::from(path))
-                                    .max_w(max_w)
-                                    .max_h(max_h)
-                                    .rounded(px(10.))
-                                    .object_fit(ObjectFit::Contain),
-                            ),
+                            .child(stage_inner),
                     )
                     .child(
                         div()
@@ -3303,51 +3406,96 @@ impl Workbench {
                             .shadow_md()
                             .flex()
                             .items_center()
-                            .gap(px(10.))
+                            .gap(px(8.))
                             .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
                             .child(
                                 div()
-                                    .max_w(px(360.))
+                                    .max_w(px(260.))
                                     .text_ellipsis()
                                     .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(p.ink))
                                     .child(title_text),
                             )
-                            .when(!url.is_empty(), |d| {
-                                d.child(
-                                    UiButton::new(
-                                        "lightbox-copy-url",
-                                        crate::i18n::t(self.prefs.language).dlg_copy_image_url,
-                                        p,
+                            .child(div().w(px(1.)).h(px(16.)).bg(rgb(p.edge)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .child(
+                                        UiButton::new("lightbox-zoom-out", "−", p)
+                                            .tone(ButtonTone::Ghost)
+                                            .scale(ButtonScale::Sm)
+                                            .on_click(cx.listener(|s, _, _, c| {
+                                                s.lightbox_zoom =
+                                                    (s.lightbox_zoom - 0.25).clamp(0.5, 3.0);
+                                                c.notify();
+                                            })),
                                     )
-                                    .tone(ButtonTone::Ghost)
-                                    .scale(ButtonScale::Sm)
-                                    .icon("copy")
-                                    .on_click(cx.listener(
-                                        move |s, _, w, c| {
+                                    .child(
+                                        UiButton::new("lightbox-zoom-reset", zoom_pct, p)
+                                            .tone(ButtonTone::Ghost)
+                                            .scale(ButtonScale::Sm)
+                                            .on_click(cx.listener(|s, _, _, c| {
+                                                s.lightbox_zoom = 1.0;
+                                                c.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        UiButton::new("lightbox-zoom-in", "+", p)
+                                            .tone(ButtonTone::Ghost)
+                                            .scale(ButtonScale::Sm)
+                                            .on_click(cx.listener(|s, _, _, c| {
+                                                s.lightbox_zoom =
+                                                    (s.lightbox_zoom + 0.25).clamp(0.5, 3.0);
+                                                c.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(div().w(px(1.)).h(px(16.)).bg(rgb(p.edge)))
+                            .when(!copy_payload.is_empty(), |d| {
+                                d.child(
+                                    UiButton::new("lightbox-copy", copy_label, p)
+                                        .tone(ButtonTone::Ghost)
+                                        .scale(ButtonScale::Sm)
+                                        .icon("copy")
+                                        .on_click(cx.listener(move |s, _, w, c| {
                                             c.write_to_clipboard(ClipboardItem::new_string(
-                                                url_copy.clone(),
+                                                copy_payload.clone(),
                                             ));
                                             s.dismiss(w, c);
-                                            s.notice = Some(
-                                                crate::i18n::t(s.prefs.language)
-                                                    .notice_copied_image_url
-                                                    .into(),
-                                            );
+                                            s.notice =
+                                                Some(crate::i18n::t(s.prefs.language).copy.into());
                                             c.notify();
-                                        },
-                                    )),
+                                        })),
+                                )
+                            })
+                            .when_some(edit_node_pos, |d, pos| {
+                                d.child(
+                                    UiButton::new("lightbox-edit", t.edit_source, p)
+                                        .tone(ButtonTone::Primary)
+                                        .scale(ButtonScale::Sm)
+                                        .icon("edit")
+                                        .on_click(cx.listener(move |s, _, w, c| {
+                                            s.dismiss(w, c);
+                                            if let Some(writer) = s.active_writer() {
+                                                writer.update(c, |wr, c| {
+                                                    if !wr.read_only && wr.prose.focus_block(pos) {
+                                                        wr.caret_placed = true;
+                                                        wr.changed(w, c);
+                                                        wr.focus(w, c);
+                                                    }
+                                                });
+                                            }
+                                        })),
                                 )
                             })
                             .child(
-                                UiButton::new(
-                                    "lightbox-close",
-                                    crate::i18n::t(self.prefs.language).close,
-                                    p,
-                                )
-                                .tone(ButtonTone::Secondary)
-                                .scale(ButtonScale::Sm)
-                                .on_click(cx.listener(|s, _, w, c| s.dismiss(w, c))),
+                                UiButton::new("lightbox-close", t.close, p)
+                                    .tone(ButtonTone::Secondary)
+                                    .scale(ButtonScale::Sm)
+                                    .on_click(cx.listener(|s, _, w, c| s.dismiss(w, c))),
                             ),
                     )
                     .into_any_element()
