@@ -354,6 +354,35 @@ pub(super) struct ScrollAnim {
     pub(super) duration: std::time::Duration,
 }
 
+/// Above this line count in Source Mode (`Ctrl+Shift+M`), `WriterElement` activates
+/// viewport virtualization so only lines inside the visible window + overscan are shaped.
+const SOURCE_VIRTUALIZE_THRESHOLD: usize = 300;
+
+#[derive(Default)]
+struct SourceVirtualState {
+    line_heights: Vec<f32>,
+    cached_metrics: (f32, f32),
+    total_lines: usize,
+    last_virtual_scroll_y: f32,
+}
+
+impl SourceVirtualState {
+    fn is_virtualized(&self) -> bool {
+        self.total_lines > SOURCE_VIRTUALIZE_THRESHOLD
+    }
+
+    fn reconcile(&mut self, metrics: (f32, f32), total_lines: usize) {
+        self.total_lines = total_lines;
+        if self.cached_metrics != metrics || self.line_heights.is_empty() {
+            self.cached_metrics = metrics;
+            self.line_heights.clear();
+            self.line_heights.resize(total_lines, 0.0);
+        } else if self.line_heights.len() != total_lines {
+            self.line_heights.resize(total_lines, 0.0);
+        }
+    }
+}
+
 type CachedHeadings = (u64, bool, Vec<(usize, u8, String)>);
 
 pub struct Writer {
@@ -385,11 +414,19 @@ pub struct Writer {
     pub(super) scroll: ScrollHandle,
     layout: Vec<Row>,
     pub(super) prose_layout: Rc<RefCell<super::prose_view::ProseLayout>>,
+    source_virtual: Rc<RefCell<SourceVirtualState>>,
     pub(super) hovered_block: Option<usize>,
     pub(super) selected_image: Option<usize>,
     pub(super) image_dims:
         RefCell<std::collections::HashMap<std::path::PathBuf, Option<(u32, u32)>>>,
-    cached_stats: RefCell<Option<(u64, crate::document::DocumentStats, bool)>>,
+    cached_stats: RefCell<
+        Option<(
+            u64,
+            crate::document::DocumentStats,
+            bool,
+            std::time::Instant,
+        )>,
+    >,
     cached_headings: RefCell<Option<CachedHeadings>>,
     pub(super) block_drag: Option<super::prose_view::BlockDrag>,
     pub(super) inline_ai: Option<crate::ai::InlineAiSession>,
@@ -782,6 +819,7 @@ impl Writer {
             scroll: ScrollHandle::new(),
             layout: vec![],
             prose_layout: Rc::new(RefCell::new(super::prose_view::ProseLayout::default())),
+            source_virtual: Rc::new(RefCell::new(SourceVirtualState::default())),
             hovered_block: None,
             selected_image: None,
             image_dims: RefCell::new(std::collections::HashMap::new()),
@@ -843,17 +881,25 @@ impl Writer {
     }
 
     /// Cached document word/char stats and CRLF flag keyed by document revision.
+    /// For large documents (>= 32 KiB), continuous typing is debounced (250ms) so
+    /// status-bar statistics never stall the UI thread on every keystroke.
     pub(super) fn document_stats_and_crlf(&self) -> (crate::document::DocumentStats, bool) {
+        const LARGE_DOC_BYTES: usize = 32 * 1024;
+        const LARGE_DOC_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
+
         let rev = self.editor.document.revision();
-        if let Some((cached_rev, stats, has_crlf)) = *self.cached_stats.borrow()
-            && cached_rev == rev
-        {
-            return (stats, has_crlf);
-        }
         let source = self.editor.document.source();
+        if let Some((cached_rev, stats, has_crlf, computed_at)) = *self.cached_stats.borrow() {
+            if cached_rev == rev {
+                return (stats, has_crlf);
+            }
+            if source.len() >= LARGE_DOC_BYTES && computed_at.elapsed() < LARGE_DOC_DEBOUNCE {
+                return (stats, has_crlf);
+            }
+        }
         let stats = crate::document::count_document_stats(source);
         let has_crlf = source.contains("\r\n");
-        *self.cached_stats.borrow_mut() = Some((rev, stats, has_crlf));
+        *self.cached_stats.borrow_mut() = Some((rev, stats, has_crlf, std::time::Instant::now()));
         (stats, has_crlf)
     }
 
@@ -3922,13 +3968,20 @@ impl Render for Writer {
                     .track_scroll(&self.scroll)
                     .on_scroll(cx.listener(|s, _, _, c| {
                         s.scroll_anim = None;
-                        let layout = s.prose_layout.borrow();
-                        if layout.is_virtualized() {
-                            let cur_y = f32::from(-s.scroll.offset().y).max(0.0);
-                            if (cur_y - layout.last_virtual_scroll_y).abs() >= 240.0 {
-                                drop(layout);
-                                c.notify();
-                            }
+                        let cur_y = f32::from(-s.scroll.offset().y).max(0.0);
+                        let needs_prose_refresh = {
+                            let layout = s.prose_layout.borrow();
+                            layout.is_virtualized()
+                                && (cur_y - layout.last_virtual_scroll_y).abs() >= 240.0
+                        };
+                        let needs_source_refresh = {
+                            let sv = s.source_virtual.borrow();
+                            s.editor.source_mode()
+                                && sv.is_virtualized()
+                                && (cur_y - sv.last_virtual_scroll_y).abs() >= 240.0
+                        };
+                        if needs_prose_refresh || needs_source_refresh {
+                            c.notify();
                         }
                     }))
                     .on_hover(cx.listener(|s, hovered: &bool, _, c| {
@@ -5166,7 +5219,67 @@ impl Element for Surface {
             let mut prev_code = false;
             let mut prev_table: Option<usize> = None;
             let mut shaped = vec![];
-            for (line_idx, line) in text.split('\n').enumerate() {
+            let source_lines: Vec<&str> = text.split('\n').collect();
+            let total_source_lines = source_lines.len();
+            let source_virt = source_mode && total_source_lines > SOURCE_VIRTUALIZE_THRESHOLD;
+            let (sv_win_top, sv_win_bot) = if source_virt {
+                let font_px = view.code_size.clamp(12., 18.);
+                let line_h_px = font_px * 1.62;
+                let line_w_px = (f32::from(width) - 52.0).max(40.0);
+                let chars_per_line = (line_w_px / (font_px * 0.58)).max(12.0);
+                let metrics = (font_px, f32::from(width).round());
+                let mut sv = view.source_virtual.borrow_mut();
+                sv.reconcile(metrics, total_source_lines);
+                for (i, line) in source_lines.iter().enumerate() {
+                    if sv.line_heights[i] <= 0.0 {
+                        let wraps = ((line.chars().count().max(1) as f32) / chars_per_line)
+                            .ceil()
+                            .max(1.0);
+                        sv.line_heights[i] = wraps * line_h_px;
+                    }
+                }
+                let view_h = f32::from(view.scroll.bounds().size.height).max(900.0);
+                let mut scroll_y = f32::from(-view.scroll.offset().y).max(0.0);
+                let overscan = (view_h * 1.25).max(1000.0);
+                // If caret reveal targets a line outside the current virtualized window
+                // (e.g. Ctrl+Home / Ctrl+End / PageUp / PageDown), jump scroll immediately
+                // before shaping so the destination lines render on this frame.
+                if view.reveal {
+                    let mut byte_acc = 0usize;
+                    let mut caret_line = total_source_lines.saturating_sub(1);
+                    for (idx, line) in source_lines.iter().enumerate() {
+                        if sel_head <= byte_acc + line.len() {
+                            caret_line = idx;
+                            break;
+                        }
+                        byte_acc += line.len() + 1;
+                    }
+                    let target_y: f32 = sv.line_heights[..caret_line].iter().sum();
+                    if target_y < (scroll_y - overscan * 0.5).max(0.0)
+                        || target_y > scroll_y + view_h + overscan * 0.5
+                    {
+                        scroll_y = (target_y - view_h * 0.35).max(0.0);
+                        view.scroll.set_offset(point(px(0.), px(-scroll_y)));
+                    }
+                }
+                sv.last_virtual_scroll_y = scroll_y;
+                ((scroll_y - overscan).max(0.0), scroll_y + view_h + overscan)
+            } else {
+                let mut sv = view.source_virtual.borrow_mut();
+                sv.total_lines = if source_mode { total_source_lines } else { 0 };
+                (0.0_f32, f32::MAX)
+            };
+            for (line_idx, line) in source_lines.into_iter().enumerate() {
+                if source_virt {
+                    let est_h = view.source_virtual.borrow().line_heights[line_idx];
+                    let top_f = f32::from(top);
+                    let contains_caret = sel_head >= start && sel_head <= start + line.len();
+                    if !contains_caret && (top_f + est_h < sv_win_top || top_f > sv_win_bot) {
+                        top += px(est_h);
+                        start += line.len() + 1;
+                        continue;
+                    }
+                }
                 let heading = view.editor.heading_at(start);
                 let block = view.editor.block_at(start);
                 let code = matches!(block, Block::Code { .. });
@@ -5507,12 +5620,14 @@ impl Element for Surface {
                         .text_system()
                         .shape_text(shown, font_size, &runs, Some(line_width), None)
                 {
+                    let mut line_total_h = 0.0_f32;
                     for shape in lines {
                         let height = if table_visual || image_visual {
                             line_height
                         } else {
                             shape.size(line_height).height
                         };
+                        line_total_h += f32::from(height);
                         shaped.push(Row {
                             range: start..start + line.len(),
                             shape: Rc::new(shape),
@@ -5529,6 +5644,12 @@ impl Element for Surface {
                             line_no: source_mode.then_some(line_idx + 1),
                         });
                         top += height;
+                    }
+                    if source_virt && line_total_h > 0.0 {
+                        let mut sv = view.source_virtual.borrow_mut();
+                        if line_idx < sv.line_heights.len() {
+                            sv.line_heights[line_idx] = line_total_h;
+                        }
                     }
                 }
                 prev_code = code;
@@ -5549,7 +5670,7 @@ impl Element for Surface {
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         state: &mut Self::RequestLayoutState,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut App,
     ) -> Vec<Row> {
         let mut rows = state.borrow().clone();
@@ -5575,14 +5696,37 @@ impl Element for Surface {
             }
             if writer.reveal {
                 if let Some(caret) = writer.caret(writer.editor.selection().head) {
+                    let viewport = writer.scroll.bounds();
+                    let current_offset = writer.scroll.offset();
+                    let max_y = f32::from(writer.scroll.max_offset().y).abs();
+                    let caret_content_y =
+                        f32::from(caret.top() - viewport.top() - current_offset.y);
+                    let view_h = f32::from(viewport.size.height);
+                    let old_scroll = f32::from(-current_offset.y).max(0.0);
+                    let mut new_scroll = None;
                     if writer.typewriter {
-                        let viewport = writer.scroll.bounds();
-                        let current_offset = writer.scroll.offset();
-                        let caret_content_y = caret.top() - viewport.top() - current_offset.y;
-                        let target_y = (caret_content_y - viewport.size.height * 0.42).max(px(0.));
-                        writer.scroll.set_offset(point(px(0.), -target_y));
-                    } else {
-                        window.request_autoscroll(caret);
+                        let target_y = (caret_content_y - view_h * 0.42).clamp(0.0, max_y);
+                        new_scroll = Some(target_y);
+                    } else if view_h > 40.0 {
+                        let margin_top = 36.0_f32;
+                        let margin_bottom = 48.0_f32;
+                        let caret_h = f32::from(caret.size.height);
+                        if caret_content_y < old_scroll + margin_top {
+                            new_scroll = Some((caret_content_y - margin_top).clamp(0.0, max_y));
+                        } else if caret_content_y + caret_h > old_scroll + view_h - margin_bottom {
+                            new_scroll = Some(
+                                (caret_content_y + caret_h - view_h + margin_bottom)
+                                    .clamp(0.0, max_y),
+                            );
+                        }
+                    }
+                    if let Some(target_y) = new_scroll {
+                        writer.scroll.set_offset(point(px(0.), px(-target_y)));
+                        if writer.source_virtual.borrow().is_virtualized()
+                            && (target_y - old_scroll).abs() >= 120.0
+                        {
+                            cx.notify();
+                        }
                     }
                 }
                 writer.reveal = false;

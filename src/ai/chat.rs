@@ -625,7 +625,17 @@ impl ChatConversation {
         if let Some(turn) = self.turns.iter_mut().find(|t| t.id == turn_id) {
             turn.streaming = false;
             if let Some(err) = error {
-                turn.error = Some(err);
+                let has_partial = !turn.content.trim().is_empty();
+                if has_partial {
+                    // If the stream dropped mid-<mv_doc>, auto-close the envelope so
+                    // already-received Markdown remains a clean, insertable draft card.
+                    if turn.content.contains("<mv_doc") && !turn.content.contains("</mv_doc>") {
+                        turn.content.push_str("\n</mv_doc>");
+                    }
+                    turn.error = Some(format!("{err}（已保留中断前生成的内容）"));
+                } else {
+                    turn.error = Some(err);
+                }
             } else if turn.content.trim().is_empty() && turn.reasoning.trim().is_empty() {
                 turn.error = Some("模型未返回有效回复，请重试".into());
             }

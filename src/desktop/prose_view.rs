@@ -141,6 +141,39 @@ impl ProseLayout {
         self.total_blocks > VIRTUALIZE_THRESHOLD
     }
 
+    /// Incrementally reconcile `measured_heights` when top-level blocks are
+    /// inserted or removed around `pivot_block`, preserving measured heights of
+    /// all untouched blocks so pressing Enter/Backspace in large documents does
+    /// not wipe the height cache and cause scroll jumps.
+    pub fn reconcile_measured_heights(
+        &mut self,
+        metrics: (f32, f32),
+        total_blocks: usize,
+        pivot_block: usize,
+    ) {
+        if self.cached_metrics != metrics || self.measured_heights.is_empty() {
+            self.cached_metrics = metrics;
+            self.measured_heights.clear();
+            self.measured_heights.resize(total_blocks, 0.0);
+            return;
+        }
+        let old_len = self.measured_heights.len();
+        if old_len < total_blocks {
+            let added = total_blocks - old_len;
+            let insert_at = pivot_block.min(old_len);
+            self.measured_heights
+                .splice(insert_at..insert_at, std::iter::repeat_n(0.0_f32, added));
+        } else if old_len > total_blocks {
+            let removed = old_len - total_blocks;
+            let remove_at = pivot_block.min(total_blocks);
+            let remove_end = (remove_at + removed).min(old_len);
+            self.measured_heights.drain(remove_at..remove_end);
+            if self.measured_heights.len() != total_blocks {
+                self.measured_heights.resize(total_blocks, 0.0);
+            }
+        }
+    }
+
     pub fn estimated_y_for_block(&self, block_index: usize) -> Option<f32> {
         if self.measured_heights.is_empty() {
             return None;
@@ -2679,11 +2712,7 @@ pub(super) fn render_prose_canvas(writer: &Writer, cx: &mut Context<Writer>) -> 
             (0, total_blocks, 0.0_f32, 0.0_f32)
         } else {
             let metrics = (prose_size, effective_col.round());
-            if layout.cached_metrics != metrics || layout.measured_heights.len() != total_blocks {
-                layout.cached_metrics = metrics;
-                layout.measured_heights.clear();
-                layout.measured_heights.resize(total_blocks, 0.0);
-            }
+            layout.reconcile_measured_heights(metrics, total_blocks, active_top);
             for (i, h) in layout
                 .measured_heights
                 .iter_mut()
@@ -9191,5 +9220,35 @@ mod tests {
         // Click inside the table box hits the table.
         assert_eq!(layout.table_at(point(px(210.), px(160.))), Some(12));
         assert_eq!(layout.table_at(point(px(790.), px(230.))), Some(12));
+    }
+
+    #[::core::prelude::v1::test]
+    fn reconcile_measured_heights_preserves_untouched_blocks_on_insert_and_delete() {
+        let mut layout = ProseLayout::default();
+        let metrics = (16.0_f32, 720.0_f32);
+        layout.reconcile_measured_heights(metrics, 1000, 0);
+        for (i, h) in layout.measured_heights.iter_mut().enumerate() {
+            *h = 40.0 + (i % 10) as f32 * 8.0;
+        }
+        let before_500 = layout.measured_heights[499];
+        let after_500 = layout.measured_heights[500];
+
+        // Inserting 2 blocks at block 500 preserves all measured heights before and after.
+        layout.reconcile_measured_heights(metrics, 1002, 500);
+        assert_eq!(layout.measured_heights.len(), 1002);
+        assert_eq!(layout.measured_heights[499], before_500);
+        assert_eq!(layout.measured_heights[500], 0.0);
+        assert_eq!(layout.measured_heights[501], 0.0);
+        assert_eq!(layout.measured_heights[502], after_500);
+
+        // Deleting those 2 blocks restores exact prior alignment.
+        layout.reconcile_measured_heights(metrics, 1000, 500);
+        assert_eq!(layout.measured_heights.len(), 1000);
+        assert_eq!(layout.measured_heights[499], before_500);
+        assert_eq!(layout.measured_heights[500], after_500);
+
+        // Changing font size or column width triggers a full reset.
+        layout.reconcile_measured_heights((18.0, 720.0), 1000, 500);
+        assert!(layout.measured_heights.iter().all(|&h| h == 0.0));
     }
 }
