@@ -17,6 +17,9 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
+/// Sentinel recording ID for capturing the OS-level global summon/hide hotkey.
+pub(super) const GLOBAL_HOTKEY_RECORD_ID: &str = "__global_hotkey__";
+
 /// Process-wide preferences store shared across all open windows so saving
 /// settings from a second window never conflicts with the first window's snapshot.
 fn shared_preferences_store() -> &'static Arc<Mutex<Option<preferences::Store>>> {
@@ -186,6 +189,8 @@ pub struct Workbench {
     pub(super) update_changelog_scroll: ScrollHandle,
     pub(super) recording_shortcut: Option<&'static str>,
     pub(super) shortcut_conflict: Option<String>,
+    pub(super) global_hotkey_error: Option<String>,
+    pub(super) occupied_shortcuts: std::collections::HashSet<String>,
     pub(super) font_picker: Option<FontPickerTarget>,
     pub(super) font_picker_anchors: [std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>; 8],
     pub(super) font_picker_highlight: Option<usize>,
@@ -747,6 +752,8 @@ impl Workbench {
             update_changelog_scroll: ScrollHandle::new(),
             recording_shortcut: None,
             shortcut_conflict: None,
+            global_hotkey_error: None,
+            occupied_shortcuts: std::collections::HashSet::new(),
             font_picker: None,
             font_picker_anchors: [
                 std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
@@ -1318,7 +1325,11 @@ impl Workbench {
         self.panel_anchor = w.mouse_position();
         self.panel_highlight = None;
         self.view_export_submenu = false;
+        let should_probe = matches!(panel, Panel::ShortcutsHelp | Panel::Appearance);
         self.panel = Some(panel);
+        if should_probe {
+            self.refresh_occupied_shortcuts();
+        }
         w.focus(&self.panel_focus, c);
         c.notify();
     }
@@ -1447,7 +1458,7 @@ impl Workbench {
             && !self.save_and_exit
             && !self.discard_on_exit
         {
-            w.minimize_window();
+            super::hide_to_tray_or_minimize(w, c);
             return false;
         }
         if self.tabs.iter().any(|t| t.saving) {
@@ -2460,6 +2471,7 @@ impl Workbench {
         );
         super::apply_menus(self.prefs.language, c);
         super::apply_custom_shortcuts(&self.prefs.shortcuts, c);
+        self.sync_tray_state();
         self.sync_language_placeholders(w, c);
         self.sync_media_inputs_from_prefs(w, c);
         self.sync_ai_inputs_from_prefs(w, c);
@@ -2750,6 +2762,7 @@ impl Workbench {
         super::apply_menus(lang, c);
         if !self.ephemeral {
             super::sync_os_jump_list(&self.recent, lang, c);
+            self.sync_tray_state();
         }
         self.sync_language_placeholders(w, c);
         self.sync_writers_preferences(c);
@@ -3078,8 +3091,42 @@ impl Workbench {
         c: &mut Context<Self>,
     ) {
         self.prefs.close_behavior = behavior;
+        self.sync_tray_state();
         c.notify();
         self.persist_preferences(c);
+    }
+
+    pub(super) fn sync_tray_state(&mut self) {
+        if self.ephemeral {
+            return;
+        }
+        match super::sync_tray_from_prefs(&self.prefs) {
+            Ok(()) => self.global_hotkey_error = None,
+            Err(_) => {
+                let t = crate::i18n::t(self.prefs.language);
+                self.global_hotkey_error = Some(t.set_global_hotkey_conflict.into());
+            }
+        }
+    }
+
+    pub(super) fn set_global_hotkey_enabled(&mut self, enabled: bool, c: &mut Context<Self>) {
+        self.prefs.global_hotkey_enabled = enabled;
+        self.sync_tray_state();
+        c.notify();
+        self.persist_preferences(c);
+    }
+
+    pub(super) fn reset_global_hotkey(&mut self, c: &mut Context<Self>) {
+        self.prefs.global_hotkey = preferences::DEFAULT_GLOBAL_HOTKEY.into();
+        self.recording_shortcut = None;
+        self.shortcut_conflict = None;
+        self.sync_tray_state();
+        c.notify();
+        self.persist_preferences(c);
+    }
+
+    pub(super) fn new_document_from_tray(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        self.new_document(w, c);
     }
 
     pub(super) fn set_external_change_policy(
@@ -3153,6 +3200,71 @@ impl Workbench {
         }
     }
 
+    pub(super) fn refresh_occupied_shortcuts(&mut self) {
+        let is_mac = cfg!(target_os = "macos");
+        let mut candidates: Vec<String> = preferences::CUSTOMIZABLE_SHORTCUTS
+            .iter()
+            .map(|spec| self.effective_shortcut(spec.id))
+            .collect();
+        let fixed: &[&str] = if is_mac {
+            &[
+                "cmd-alt-s",
+                "cmd-shift-k",
+                "alt-\\",
+                "f11",
+                "cmd-b",
+                "cmd-i",
+                "cmd-u",
+                "cmd-shift-x",
+                "cmd-shift-h",
+                "cmd-e",
+                "cmd-k",
+                "cmd-enter",
+                "cmd-shift-v",
+                "cmd-shift-backspace",
+                "alt-up",
+                "alt-down",
+                "shift-alt-up",
+                "shift-alt-down",
+            ]
+        } else {
+            &[
+                "ctrl-alt-s",
+                "ctrl-shift-k",
+                "alt-\\",
+                "f11",
+                "ctrl-b",
+                "ctrl-i",
+                "ctrl-u",
+                "ctrl-shift-x",
+                "ctrl-shift-h",
+                "ctrl-e",
+                "ctrl-k",
+                "ctrl-enter",
+                "ctrl-shift-v",
+                "ctrl-shift-backspace",
+                "alt-up",
+                "alt-down",
+                "shift-alt-up",
+                "shift-alt-down",
+                "ctrl-shift-delete",
+            ]
+        };
+        candidates.extend(fixed.iter().map(|s| (*s).to_owned()));
+        let own = if self.prefs.global_hotkey_enabled {
+            Some(self.prefs.global_hotkey.as_str())
+        } else {
+            None
+        };
+        self.occupied_shortcuts =
+            markverse_win_jumplist::tray::probe_occupied_hotkeys(&candidates, own);
+    }
+
+    pub(super) fn is_shortcut_occupied(&self, binding: &str) -> bool {
+        self.occupied_shortcuts
+            .contains(&binding.trim().to_ascii_lowercase())
+    }
+
     pub(super) fn start_recording_shortcut(
         &mut self,
         id: &'static str,
@@ -3182,6 +3294,22 @@ impl Workbench {
         let Some(binding) = super::keystroke_to_binding(ks) else {
             return;
         };
+        if target_id == GLOBAL_HOTKEY_RECORD_ID {
+            if markverse_win_jumplist::tray::parse_global_hotkey(&binding).is_err() {
+                let t = crate::i18n::t(self.prefs.language);
+                self.global_hotkey_error = Some(t.set_global_hotkey_invalid.into());
+                c.notify();
+                return;
+            }
+            self.prefs.global_hotkey = binding;
+            self.prefs.global_hotkey_enabled = true;
+            self.recording_shortcut = None;
+            self.shortcut_conflict = None;
+            self.sync_tray_state();
+            c.notify();
+            self.persist_preferences(c);
+            return;
+        }
         // Check for conflicts against all other customizable shortcuts.
         for spec in preferences::CUSTOMIZABLE_SHORTCUTS {
             if spec.id == target_id {
@@ -3211,6 +3339,7 @@ impl Workbench {
         self.recording_shortcut = None;
         self.shortcut_conflict = None;
         super::apply_custom_shortcuts(&self.prefs.shortcuts, c);
+        self.refresh_occupied_shortcuts();
         c.notify();
         self.persist_preferences(c);
     }
@@ -3220,6 +3349,7 @@ impl Workbench {
         self.recording_shortcut = None;
         self.shortcut_conflict = None;
         super::apply_custom_shortcuts(&self.prefs.shortcuts, c);
+        self.refresh_occupied_shortcuts();
         c.notify();
         self.persist_preferences(c);
     }
@@ -3229,6 +3359,7 @@ impl Workbench {
         self.recording_shortcut = None;
         self.shortcut_conflict = None;
         super::apply_custom_shortcuts(&self.prefs.shortcuts, c);
+        self.refresh_occupied_shortcuts();
         c.notify();
         self.persist_preferences(c);
     }

@@ -301,6 +301,9 @@ impl StartupBehavior {
     }
 }
 
+/// Default global summon/hide hotkey (`Ctrl+Alt+M` on Windows/Linux, `⌃⌥M` on macOS).
+pub const DEFAULT_GLOBAL_HOTKEY: &str = "ctrl-alt-m";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum CloseBehavior {
     #[default]
@@ -1087,6 +1090,10 @@ pub struct Preferences {
     // ── General / Window & Lifecycle ────────────────────────────────────────
     pub startup_behavior: StartupBehavior,
     pub close_behavior: CloseBehavior,
+    /// Enable OS-level global shortcut to summon/hide MarkVerse from anywhere.
+    pub global_hotkey_enabled: bool,
+    /// Canonical GPUI-style shortcut string for global summon/hide (e.g. `"ctrl-alt-m"`).
+    pub global_hotkey: String,
     /// Automatically save named, non-conflicting dirty documents when the window loses focus.
     pub autosave_on_blur: bool,
     pub external_change_policy: ExternalChangePolicy,
@@ -1145,6 +1152,8 @@ impl Default for Preferences {
             tab_size: 2,
             startup_behavior: StartupBehavior::RestoreSession,
             close_behavior: CloseBehavior::Quit,
+            global_hotkey_enabled: false,
+            global_hotkey: DEFAULT_GLOBAL_HOTKEY.into(),
             autosave_on_blur: false,
             external_change_policy: ExternalChangePolicy::Prompt,
             multi_tab: true,
@@ -1482,6 +1491,14 @@ impl Preferences {
                     result.close_behavior = CloseBehavior::parse(value)
                         .ok_or_else(|| io::Error::other("未知关闭窗口行为配置"))?;
                 }
+                "global_hotkey_enabled" => {
+                    result.global_hotkey_enabled = value.parse().map_err(io::Error::other)?;
+                }
+                "global_hotkey" => {
+                    if valid_shortcut_binding(value) {
+                        result.global_hotkey = value.to_owned();
+                    }
+                }
                 "autosave_on_blur" => {
                     result.autosave_on_blur = value.parse().map_err(io::Error::other)?;
                 }
@@ -1622,6 +1639,8 @@ update_source={}\n\
 update_include_prerelease={}\n\
 startup_behavior={}\n\
 close_behavior={}\n\
+global_hotkey_enabled={}\n\
+global_hotkey={}\n\
 autosave_on_blur={}\n\
 external_change_policy={}\n\
 multi_tab={}\n\
@@ -1683,6 +1702,12 @@ update_auto_check={}\n",
             self.update_include_prerelease,
             self.startup_behavior.as_str(),
             self.close_behavior.as_str(),
+            self.global_hotkey_enabled,
+            if valid_shortcut_binding(&self.global_hotkey) {
+                self.global_hotkey.as_str()
+            } else {
+                DEFAULT_GLOBAL_HOTKEY
+            },
             self.autosave_on_blur,
             self.external_change_policy.as_str(),
             self.multi_tab,
@@ -2118,6 +2143,8 @@ mod tests {
             },
             startup_behavior: StartupBehavior::BlankPage,
             close_behavior: CloseBehavior::Minimize,
+            global_hotkey_enabled: true,
+            global_hotkey: "alt-shift-m".into(),
             autosave_on_blur: true,
             external_change_policy: ExternalChangePolicy::AutoReload,
             multi_tab: false,

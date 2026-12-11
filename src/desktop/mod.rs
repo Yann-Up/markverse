@@ -22,8 +22,85 @@ mod workbench;
 pub mod writer;
 
 use gpui_kit::{component::TitleBar, *};
+use std::sync::OnceLock;
 use theme::THEME_FAMILIES;
 pub use workbench::Workbench;
+
+static TRAY_HANDLE: OnceLock<markverse_win_jumplist::tray::TrayHandle> = OnceLock::new();
+
+pub(super) fn tray_labels_for(
+    lang: crate::preferences::UiLanguage,
+) -> markverse_win_jumplist::tray::TrayLabels {
+    let t = crate::i18n::t(lang);
+    markverse_win_jumplist::tray::TrayLabels {
+        tooltip: "MarkVerse".into(),
+        show_hide: t.tray_show_hide.into(),
+        new_document: t.tray_new_document.into(),
+        quit: t.tray_quit.into(),
+    }
+}
+
+pub(super) fn sync_tray_from_prefs(prefs: &crate::preferences::Preferences) -> Result<(), String> {
+    let Some(tray) = TRAY_HANDLE.get() else {
+        return Ok(());
+    };
+    tray.update_labels(tray_labels_for(prefs.language));
+    let show_tray = prefs.close_behavior == crate::preferences::CloseBehavior::Minimize
+        || prefs.global_hotkey_enabled;
+    tray.set_visible(show_tray);
+    let binding = if prefs.global_hotkey_enabled {
+        Some(prefs.global_hotkey.as_str())
+    } else {
+        None
+    };
+    tray.set_global_hotkey(binding)
+}
+
+pub(super) fn hide_to_tray_or_minimize(w: &mut Window, cx: &mut App) {
+    if markverse_win_jumplist::tray::is_supported()
+        && let Some(tray) = TRAY_HANDLE.get()
+    {
+        tray.set_visible(true);
+        if tray.hide_app_windows() {
+            return;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = w;
+        cx.hide();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cx;
+        w.minimize_window();
+    }
+}
+
+fn restore_from_tray(cx: &mut App) {
+    if let Some(tray) = TRAY_HANDLE.get() {
+        tray.show_app_windows();
+    }
+    if let Some((handle, _)) = active_workbench_window(cx) {
+        let _ = handle.update(cx, |_, w, c| {
+            w.activate_window();
+            c.activate(true);
+        });
+    } else {
+        open_paths_in_app(false, Vec::new(), cx);
+    }
+}
+
+fn toggle_tray_window(cx: &mut App) {
+    if let Some(tray) = TRAY_HANDLE.get()
+        && tray.is_app_foreground()
+    {
+        tray.set_visible(true);
+        tray.hide_app_windows();
+        return;
+    }
+    restore_from_tray(cx);
+}
 
 actions!(
     markverse,
@@ -459,6 +536,11 @@ fn open_paths_in_app(open_new_window: bool, paths: Vec<std::path::PathBuf>, cx: 
         active_workbench_window(cx)
     };
     if let Some((handle, view)) = existing {
+        if let Some(tray) = TRAY_HANDLE.get()
+            && tray.has_hidden_windows()
+        {
+            tray.show_app_windows();
+        }
         let _ = handle.update(cx, |_, w, c| {
             if !paths.is_empty() {
                 view.update(c, |s, c| s.open_external(paths, w, c));
@@ -492,6 +574,11 @@ pub(super) fn quit_application(cx: &mut App) {
     // Prompt on any window that is currently saving or has unsaved edits first.
     for (handle, view) in &windows {
         if view.read(cx).has_saving_or_dirty_tabs(cx) {
+            if let Some(tray) = TRAY_HANDLE.get()
+                && tray.has_hidden_windows()
+            {
+                tray.show_app_windows();
+            }
             let view = view.clone();
             let _ = handle.update(cx, |_, w, c| {
                 w.activate_window();
@@ -629,6 +716,55 @@ pub fn run() {
         let mut options = options(cx);
         if preview {
             options.app_id = Some("dev.markverse.writing-preview".into());
+        }
+        if !preview && markverse_win_jumplist::tray::is_supported() {
+            let initial_labels = tray_labels_for(crate::preferences::UiLanguage::ZhCn);
+            if let Ok((tray_handle, tray_rx)) = markverse_win_jumplist::tray::start(initial_labels)
+            {
+                let _ = TRAY_HANDLE.set(tray_handle.clone());
+                let quit_tray = tray_handle.clone();
+                cx.on_app_quit(move |_| {
+                    quit_tray.shutdown();
+                    async {}
+                })
+                .detach();
+                cx.spawn(async move |cx| {
+                    let _keep = tray_handle;
+                    loop {
+                        let ev = match tray_rx.try_recv() {
+                            Ok(ev) => Some(ev),
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(50))
+                                    .await;
+                                continue;
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+                        };
+                        let Some(ev) = ev else {
+                            break;
+                        };
+                        cx.update(|cx| match ev {
+                            markverse_win_jumplist::tray::TrayEvent::ToggleWindow
+                            | markverse_win_jumplist::tray::TrayEvent::GlobalHotkey => {
+                                toggle_tray_window(cx);
+                            }
+                            markverse_win_jumplist::tray::TrayEvent::NewDocument => {
+                                restore_from_tray(cx);
+                                if let Some((handle, view)) = active_workbench_window(cx) {
+                                    let _ = handle.update(cx, |_, w, c| {
+                                        view.update(c, |s, c| s.new_document_from_tray(w, c));
+                                    });
+                                }
+                            }
+                            markverse_win_jumplist::tray::TrayEvent::Quit => {
+                                quit_application(cx);
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
         }
         let (handle, view) = gpui_kit::open_window(options, cx, |window, cx| {
             cx.new(|cx| Workbench::new(preview, window, cx))

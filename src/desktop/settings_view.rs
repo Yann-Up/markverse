@@ -805,8 +805,9 @@ impl Workbench {
                                 cx,
                             ),
                         ))
-                        .child(
-                            setting_row(
+                        .child({
+                            let has_global_hotkey = markverse_win_jumplist::tray::is_supported();
+                            let row = setting_row(
                                 t.set_close_behavior,
                                 t.set_close_behavior_desc,
                                 fp,
@@ -822,8 +823,138 @@ impl Workbench {
                                     window,
                                     cx,
                                 ),
-                            )
-                            .border_b_0(),
+                            );
+                            if has_global_hotkey {
+                                row
+                            } else {
+                                row.border_b_0()
+                            }
+                        })
+                        .when(
+                            markverse_win_jumplist::tray::is_supported(),
+                            |grp| {
+                                let is_recording = self.recording_shortcut
+                                    == Some(super::workbench::GLOBAL_HOTKEY_RECORD_ID);
+                                let display = crate::preferences::format_shortcut_display(
+                                    &self.prefs.global_hotkey,
+                                );
+                                let is_custom = !self.prefs.global_hotkey.eq_ignore_ascii_case(
+                                    crate::preferences::DEFAULT_GLOBAL_HOTKEY,
+                                );
+                                let keycap_btn: AnyElement = if is_recording {
+                                    div()
+                                        .id("global-hk-rec")
+                                        .px(px(10.))
+                                        .py(px(4.))
+                                        .rounded(px(6.))
+                                        .bg(fp.accent_soft(if fp.dark { 0.28 } else { 0.16 }))
+                                        .border_1()
+                                        .border_color(rgb(fp.accent))
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(fp.accent))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|s, _, _, c| {
+                                            s.recording_shortcut = None;
+                                            s.shortcut_conflict = None;
+                                            c.notify();
+                                        }))
+                                        .child(t.sc_recording_prompt)
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .id("global-hk-key")
+                                        .px(px(4.))
+                                        .py(px(2.))
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .when(!self.prefs.global_hotkey_enabled, |d| {
+                                            d.opacity(0.45)
+                                        })
+                                        .hover(move |s| {
+                                            s.bg(Hsla {
+                                                a: if fp.dark { 0.12 } else { 0.06 },
+                                                ..rgb(fp.ink).into()
+                                            })
+                                        })
+                                        .on_click(cx.listener(|s, _, w, c| {
+                                            s.start_recording_shortcut(
+                                                super::workbench::GLOBAL_HOTKEY_RECORD_ID,
+                                                w,
+                                                c,
+                                            );
+                                        }))
+                                        .child(UiKbd::new(display, fp).keycap())
+                                        .into_any_element()
+                                };
+                                let controls = div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(keycap_btn)
+                                    .when(is_custom, |d| {
+                                        d.child(
+                                            div()
+                                                .id("global-hk-reset")
+                                                .px(px(7.))
+                                                .py(px(3.))
+                                                .rounded(px(5.))
+                                                .text_size(px(11.))
+                                                .text_color(rgb(fp.muted))
+                                                .cursor_pointer()
+                                                .hover(move |s| {
+                                                    s.bg(Hsla {
+                                                        a: if fp.dark { 0.14 } else { 0.07 },
+                                                        ..rgb(fp.ink).into()
+                                                    })
+                                                    .text_color(rgb(fp.ink))
+                                                })
+                                                .on_click(cx.listener(|s, _, _, c| {
+                                                    s.reset_global_hotkey(c);
+                                                }))
+                                                .child(t.sc_reset_one),
+                                        )
+                                    })
+                                    .child(
+                                        UiSwitch::new(
+                                            "pref-global-hotkey",
+                                            self.prefs.global_hotkey_enabled,
+                                            t.set_global_hotkey,
+                                            fp,
+                                        )
+                                        .on_click(
+                                            cx.listener(|s, _, _, c| {
+                                                let next = !s.prefs.global_hotkey_enabled;
+                                                s.set_global_hotkey_enabled(next, c);
+                                            }),
+                                        ),
+                                    );
+                                let err_msg = self.global_hotkey_error.clone();
+                                grp.child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            setting_row(
+                                                t.set_global_hotkey,
+                                                t.set_global_hotkey_desc,
+                                                fp,
+                                                controls,
+                                            )
+                                            .border_b_0(),
+                                        )
+                                        .when_some(err_msg, |d, msg| {
+                                            d.child(
+                                                div()
+                                                    .pb(px(10.))
+                                                    .text_size(px(11.5))
+                                                    .text_color(rgb(fp.danger()))
+                                                    .child(msg),
+                                            )
+                                        }),
+                                )
+                            },
                         ),
                     )
                     .child(
@@ -2611,6 +2742,7 @@ impl Workbench {
                     let display = crate::preferences::format_shortcut_display(&effective);
                     let is_custom = self.prefs.shortcuts.contains_key(id);
                     let is_recording = self.recording_shortcut == Some(id);
+                    let is_occupied = !is_recording && self.is_shortcut_occupied(&effective);
 
                     let keycap_btn: AnyElement = if is_recording {
                         div()
@@ -2672,6 +2804,27 @@ impl Workbench {
                                 )
                                 .when(is_custom, |d| {
                                     d.child(div().size(px(6.)).rounded_full().bg(rgb(fp.accent)))
+                                })
+                                .when(is_occupied, |d| {
+                                    d.child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(Hsla {
+                                                a: if fp.dark { 0.20 } else { 0.12 },
+                                                ..rgb(fp.danger()).into()
+                                            })
+                                            .border_1()
+                                            .border_color(Hsla {
+                                                a: 0.40,
+                                                ..rgb(fp.danger()).into()
+                                            })
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(fp.danger()))
+                                            .child(t.sc_occupied_badge),
+                                    )
                                 }),
                         )
                         .child(
@@ -4211,10 +4364,19 @@ impl Workbench {
             "Linux"
         };
 
-        let eff = |id: &str| fmt(&self.effective_shortcut(id));
+        let eff_row = |label: String, id: &str| {
+            let b = self.effective_shortcut(id);
+            let occ = self.is_shortcut_occupied(&b);
+            (label, fmt(&b), occ)
+        };
+        let fix_row = |label: String, win_k: &str, mac_k: &str| {
+            let b = if is_mac { mac_k } else { win_k };
+            let occ = self.is_shortcut_occupied(b);
+            (label, fmt(b), occ)
+        };
         let k = |win_k: &str, mac_k: &str| fmt(if is_mac { mac_k } else { win_k });
 
-        let render_section = |title: &str, rows: Vec<(String, String)>| -> Div {
+        let render_section = |title: &str, rows: Vec<(String, String, bool)>| -> Div {
             let mut col = div().w_full().flex().flex_col().gap(px(1.)).child(
                 div()
                     .w_full()
@@ -4230,7 +4392,7 @@ impl Workbench {
                     .text_color(rgb(fp.muted))
                     .child(title.to_owned()),
             );
-            for (label, key_str) in rows {
+            for (label, key_str, occupied) in rows {
                 col = col.child(
                     div()
                         .w_full()
@@ -4238,7 +4400,7 @@ impl Workbench {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(10.))
+                        .gap(px(8.))
                         .child(
                             div()
                                 .flex_1()
@@ -4248,7 +4410,35 @@ impl Workbench {
                                 .text_color(rgb(fp.ink))
                                 .child(label),
                         )
-                        .child(UiKbd::new(key_str, fp).keycap()),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .flex_shrink_0()
+                                .when(occupied, |d| {
+                                    d.child(
+                                        div()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(Hsla {
+                                                a: if fp.dark { 0.22 } else { 0.12 },
+                                                ..rgb(fp.danger()).into()
+                                            })
+                                            .border_1()
+                                            .border_color(Hsla {
+                                                a: 0.40,
+                                                ..rgb(fp.danger()).into()
+                                            })
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(fp.danger()))
+                                            .child(t.sc_occupied_badge),
+                                    )
+                                })
+                                .child(UiKbd::new(key_str, fp).keycap()),
+                        ),
                 );
             }
             col
@@ -4256,73 +4446,63 @@ impl Workbench {
 
         // Top Band: 9 rows left (Workspace) × 9 rows right (Formatting & Blocks) — flush aligned!
         let workspace_rows = vec![
-            (self.shortcut_label("new_doc").to_owned(), eff("new_doc")),
-            (self.shortcut_label("open_doc").to_owned(), eff("open_doc")),
-            (self.shortcut_label("save_doc").to_owned(), eff("save_doc")),
-            (t.menu_save_all.to_owned(), k("ctrl-alt-s", "cmd-alt-s")),
-            (
-                self.shortcut_label("close_doc").to_owned(),
-                eff("close_doc"),
-            ),
-            (
+            eff_row(self.shortcut_label("new_doc").to_owned(), "new_doc"),
+            eff_row(self.shortcut_label("open_doc").to_owned(), "open_doc"),
+            eff_row(self.shortcut_label("save_doc").to_owned(), "save_doc"),
+            fix_row(t.menu_save_all.to_owned(), "ctrl-alt-s", "cmd-alt-s"),
+            eff_row(self.shortcut_label("close_doc").to_owned(), "close_doc"),
+            eff_row(
                 self.shortcut_label("command_palette").to_owned(),
-                eff("command_palette"),
+                "command_palette",
             ),
-            (
+            eff_row(
                 self.shortcut_label("toggle_sidebar").to_owned(),
-                eff("toggle_sidebar"),
+                "toggle_sidebar",
             ),
-            (
+            eff_row(
                 self.shortcut_label("toggle_source").to_owned(),
-                eff("toggle_source"),
+                "toggle_source",
             ),
-            (
-                self.shortcut_label("export_html").to_owned(),
-                eff("export_html"),
-            ),
+            eff_row(self.shortcut_label("export_html").to_owned(), "export_html"),
         ];
 
         // Bottom Left: 9 rows (AI & View)
         let ai_view_rows = vec![
-            (
-                self.shortcut_label("ai_drawer").to_owned(),
-                eff("ai_drawer"),
-            ),
-            (
+            eff_row(self.shortcut_label("ai_drawer").to_owned(), "ai_drawer"),
+            fix_row(
                 if is_zh {
                     "行内 AI 改写"
                 } else {
                     "Inline AI Rewrite"
                 }
                 .to_owned(),
-                k("ctrl-shift-k", "cmd-shift-k"),
+                "ctrl-shift-k",
+                "cmd-shift-k",
             ),
-            (
+            fix_row(
                 if is_zh {
                     "AI 行内续写"
                 } else {
                     "AI Ghost Continue"
                 }
                 .to_owned(),
-                fmt("alt-\\"),
+                "alt-\\",
+                "alt-\\",
             ),
-            (
+            eff_row(
                 self.shortcut_label("find_replace").to_owned(),
-                eff("find_replace"),
+                "find_replace",
             ),
-            (
+            eff_row(
                 self.shortcut_label("folder_search").to_owned(),
-                eff("folder_search"),
+                "folder_search",
             ),
-            (
+            eff_row(
                 self.shortcut_label("paragraph_focus").to_owned(),
-                eff("paragraph_focus"),
+                "paragraph_focus",
             ),
-            (
-                self.shortcut_label("typewriter").to_owned(),
-                eff("typewriter"),
-            ),
-            (t.fullscreen_immersive.to_owned(), fmt("f11")),
+            eff_row(self.shortcut_label("typewriter").to_owned(), "typewriter"),
+            fix_row(t.fullscreen_immersive.to_owned(), "f11", "f11"),
             (
                 if is_zh {
                     "缩放 / 重置"
@@ -4335,21 +4515,23 @@ impl Workbench {
                     k("ctrl-=", "cmd-="),
                     k("ctrl-shift-0", "cmd-shift-0")
                 ),
+                false,
             ),
         ];
 
         // Top Right: 9 rows (Formatting & Blocks)
         let format_rows = vec![
-            (t.fmt_bold.to_owned(), k("ctrl-b", "cmd-b")),
-            (t.fmt_italic.to_owned(), k("ctrl-i", "cmd-i")),
-            (t.fmt_underline.to_owned(), k("ctrl-u", "cmd-u")),
-            (t.fmt_strike.to_owned(), k("ctrl-shift-x", "cmd-shift-x")),
-            (
+            fix_row(t.fmt_bold.to_owned(), "ctrl-b", "cmd-b"),
+            fix_row(t.fmt_italic.to_owned(), "ctrl-i", "cmd-i"),
+            fix_row(t.fmt_underline.to_owned(), "ctrl-u", "cmd-u"),
+            fix_row(t.fmt_strike.to_owned(), "ctrl-shift-x", "cmd-shift-x"),
+            fix_row(
                 if is_zh { "高亮" } else { "Highlight" }.to_owned(),
-                k("ctrl-shift-h", "cmd-shift-h"),
+                "ctrl-shift-h",
+                "cmd-shift-h",
             ),
-            (t.fmt_inline_code.to_owned(), k("ctrl-e", "cmd-e")),
-            (t.fmt_edit_link.to_owned(), k("ctrl-k", "cmd-k")),
+            fix_row(t.fmt_inline_code.to_owned(), "ctrl-e", "cmd-e"),
+            fix_row(t.fmt_edit_link.to_owned(), "ctrl-k", "cmd-k"),
             (
                 if is_zh {
                     "正文 / 标题 1–6"
@@ -4358,37 +4540,41 @@ impl Workbench {
                 }
                 .to_owned(),
                 format!("{}–6", k("ctrl-0", "cmd-0")),
+                false,
             ),
-            (
+            fix_row(
                 if is_zh {
                     "切换任务完成"
                 } else {
                     "Toggle Task"
                 }
                 .to_owned(),
-                k("ctrl-enter", "cmd-enter"),
+                "ctrl-enter",
+                "cmd-enter",
             ),
         ];
 
         // Bottom Right: 9 rows on both macOS and Windows/Linux — exact symmetry!
         let mut edit_rows = vec![
-            (
+            fix_row(
                 if is_zh {
                     "渐进全选（块 → 全文）"
                 } else {
                     "Select Block → All"
                 }
                 .to_owned(),
-                k("ctrl-a", "cmd-a"),
+                "ctrl-a",
+                "cmd-a",
             ),
-            (
+            fix_row(
                 if is_zh {
                     "删除整段 / 整块"
                 } else {
                     "Delete Whole Block"
                 }
                 .to_owned(),
-                k("ctrl-shift-backspace", "cmd-shift-backspace"),
+                "ctrl-shift-backspace",
+                "cmd-shift-backspace",
             ),
             (
                 if is_zh {
@@ -4398,6 +4584,7 @@ impl Workbench {
                 }
                 .to_owned(),
                 format!("{} / {}", k("ctrl-c", "cmd-c"), k("ctrl-x", "cmd-x")),
+                false,
             ),
             (
                 if is_zh {
@@ -4407,6 +4594,7 @@ impl Workbench {
                 }
                 .to_owned(),
                 format!("{} / {}", fmt("alt-up"), fmt("alt-down")),
+                self.is_shortcut_occupied("alt-up") || self.is_shortcut_occupied("alt-down"),
             ),
             (
                 if is_zh {
@@ -4416,15 +4604,18 @@ impl Workbench {
                 }
                 .to_owned(),
                 format!("{} / {}", fmt("shift-alt-up"), fmt("shift-alt-down")),
+                self.is_shortcut_occupied("shift-alt-up")
+                    || self.is_shortcut_occupied("shift-alt-down"),
             ),
-            (
+            fix_row(
                 if is_zh {
                     "纯文本粘贴"
                 } else {
                     "Paste Plain Text"
                 }
                 .to_owned(),
-                k("ctrl-shift-v", "cmd-shift-v"),
+                "ctrl-shift-v",
+                "cmd-shift-v",
             ),
         ];
         if is_mac {
@@ -4436,6 +4627,7 @@ impl Workbench {
                 }
                 .to_owned(),
                 format!("{} / {}", fmt("cmd-backspace"), fmt("cmd-delete")),
+                false,
             ));
             edit_rows.push((
                 if is_zh {
@@ -4451,6 +4643,7 @@ impl Workbench {
                     fmt("cmd-up"),
                     fmt("cmd-down")
                 ),
+                false,
             ));
             edit_rows.push((
                 if is_zh {
@@ -4460,20 +4653,23 @@ impl Workbench {
                 }
                 .to_owned(),
                 format!("{} / {} / {}", fmt("ctrl-a"), fmt("ctrl-e"), fmt("ctrl-k")),
+                false,
             ));
         } else {
             edit_rows.push((
                 if is_zh { "按词删除" } else { "Delete Word" }.to_owned(),
                 format!("{} / {}", fmt("ctrl-backspace"), fmt("ctrl-delete")),
+                false,
             ));
-            edit_rows.push((
+            edit_rows.push(fix_row(
                 if is_zh {
                     "删到行尾"
                 } else {
                     "Delete to Line End"
                 }
                 .to_owned(),
-                fmt("ctrl-shift-delete"),
+                "ctrl-shift-delete",
+                "cmd-delete",
             ));
             edit_rows.push((
                 if is_zh {
@@ -4483,6 +4679,7 @@ impl Workbench {
                 }
                 .to_owned(),
                 format!("{} / {}", fmt("ctrl-home"), fmt("ctrl-end")),
+                false,
             ));
         }
 

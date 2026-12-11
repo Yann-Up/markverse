@@ -8,6 +8,7 @@
 
 pub mod clipboard;
 pub mod file_assoc;
+pub mod tray;
 
 pub use clipboard::copy_file_to_clipboard;
 
