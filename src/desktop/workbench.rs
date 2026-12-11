@@ -108,6 +108,12 @@ pub(super) enum Panel {
         error: String,
         tab_id: usize,
     },
+    RenameAiSession(String),
+    DeleteAiSession {
+        id: String,
+        title: String,
+    },
+    ClearAiHistory,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,6 +313,23 @@ pub struct Workbench {
     pub(super) ai_chat_busy: bool,
     pub(super) ai_chat_abort: Option<crate::ai::AbortHandle>,
     pub(super) ai_chat_active_turn: Option<u64>,
+    pub(super) ai_chat_stream_gen: u64,
+    pub(super) ai_history_index: crate::ai::HistoryIndex,
+    pub(super) ai_session_meta: Option<crate::ai::ChatSessionMeta>,
+    pub(super) ai_session_bound_tab: Option<usize>,
+    pub(super) ai_history_open: bool,
+    pub(super) ai_history_filter_doc: bool,
+    pub(super) ai_history_search: Entity<InputState>,
+    pub(super) ai_history_scroll: ScrollHandle,
+    pub(super) ai_history_load_gen: u64,
+    pub(super) ai_history_save_gen: u64,
+    pub(super) ai_history_writing: bool,
+    pub(super) ai_history_in_flight_save: Option<crate::ai::PersistedChatSession>,
+    pub(super) ai_history_write_queue:
+        std::collections::VecDeque<(u64, super::ai_history::AiHistoryWriteOp)>,
+    pub(super) ai_history_dismissed_docs: std::collections::HashSet<(String, String)>,
+    pub(super) ai_history_ephemeral_sessions:
+        std::collections::HashMap<String, crate::ai::PersistedChatSession>,
     _subscriptions: Vec<Subscription>,
     preferences_generation: u64,
     pub(super) preferences_writing: bool,
@@ -363,11 +386,13 @@ impl Workbench {
                     } else {
                         s.persist_preferences(c);
                     }
+                    s.load_ai_history_index(c);
                     c.notify();
                 }
                 Err(error) => {
                     s.notice =
                         Some(crate::i18n::t(s.prefs.language).prefs_load_error(&error.to_string()));
+                    s.load_ai_history_index(c);
                     c.notify();
                 }
             });
@@ -489,6 +514,8 @@ impl Workbench {
                 .placeholder(t.ph_ai_chat_input)
                 .submit_on_enter(Preferences::default().ai.enter_to_send)
         });
+        let ai_history_search =
+            cx.new(|c| InputState::new(window, c).placeholder(t.ai_history_search_ph));
         let secrets = crate::secrets::default_store(preview);
         let image_cache = crate::media::RemoteImageCache::new(preview);
         let subscriptions = vec![
@@ -503,6 +530,10 @@ impl Workbench {
                 }
             }),
             cx.subscribe(&folder_filter, |_, _, _: &InputEvent, c| c.notify()),
+            cx.subscribe(&ai_history_search, |s, _, _: &InputEvent, c| {
+                s.ai_history_scroll.set_offset(point(px(0.), px(0.)));
+                c.notify();
+            }),
             cx.subscribe_in(&recent_filter, window, |s, _, event, w, c| match event {
                 InputEvent::Change => {
                     s.panel_highlight = None;
@@ -550,6 +581,7 @@ impl Workbench {
                     match s.panel.clone() {
                         Some(Panel::RenameFile(old)) => s.confirm_rename_file(old, w, c),
                         Some(Panel::NewFolder(parent)) => s.confirm_new_folder(parent, w, c),
+                        Some(Panel::RenameAiSession(id)) => s.confirm_rename_ai_session(id, w, c),
                         _ => s.create_folder_file(w, c),
                     }
                 }
@@ -880,6 +912,21 @@ impl Workbench {
             ai_chat_busy: false,
             ai_chat_abort: None,
             ai_chat_active_turn: None,
+            ai_chat_stream_gen: 0,
+            ai_history_index: crate::ai::HistoryIndex::default(),
+            ai_session_meta: None,
+            ai_session_bound_tab: None,
+            ai_history_open: false,
+            ai_history_filter_doc: false,
+            ai_history_search,
+            ai_history_scroll: ScrollHandle::new(),
+            ai_history_load_gen: 0,
+            ai_history_save_gen: 0,
+            ai_history_writing: false,
+            ai_history_in_flight_save: None,
+            ai_history_write_queue: std::collections::VecDeque::new(),
+            ai_history_dismissed_docs: std::collections::HashSet::new(),
+            ai_history_ephemeral_sessions: std::collections::HashMap::new(),
             _subscriptions: subscriptions,
             preferences_generation: 0,
             preferences_writing: false,
@@ -1041,6 +1088,136 @@ impl Workbench {
         // A cancelled asynchronous file dialog also restores focus. It must
         // respect a still-open modal rather than expose the editor below it.
         self.focus_writer(w, c);
+    }
+    #[cfg(feature = "render-check")]
+    pub fn scroll_settings_to_bottom(&self) {
+        self.settings_scroll.scroll_to_bottom();
+    }
+    #[cfg(feature = "render-check")]
+    pub fn ai_history_fixture(
+        &mut self,
+        open_history_panel: bool,
+        switch_to_second_doc: bool,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        use crate::ai::{
+            ChatMode, ChatSessionMeta, HistoryIndex, PersistedChatSession, Usage, normalize_doc_key,
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .unwrap_or(1_765_000_000);
+        self.prefs.ai.enabled = true;
+        self.ai_drawer_open = true;
+        self.sidebar = false;
+
+        let path_a = PathBuf::from(r"C:\Writing\architecture-notes.md");
+        let path_b = PathBuf::from(r"C:\Writing\release-plan.md");
+        if let Some(first) = self.tabs.first_mut() {
+            first.name = "architecture-notes.md".into();
+            first.path = Some(path_a.clone());
+        }
+        if self.tabs.len() < 2 {
+            self.add_tab(
+                "release-plan.md".into(),
+                "# 发布计划 v0.2\n\n整理本周发版清单与验收里程碑。\n".into(),
+                None,
+                w,
+                c,
+            );
+        }
+        if let Some(second) = self.tabs.get_mut(1) {
+            second.name = "release-plan.md".into();
+            second.path = Some(path_b.clone());
+        }
+
+        let mut conv_a = crate::ai::ChatConversation::new();
+        let (t1, _, _) = conv_a.begin_turn("帮我梳理架构文档里的模块边界".into());
+        conv_a.push_delta(
+            t1,
+            "已按核心层与桌面端边界完成梳理。\n\n<mv_doc op=\"replace_doc\" summary=\"补充存储层与 UI 线程边界说明\"># 架构笔记\n\n- `ai::history` 负责原子落盘与去重。\n- `desktop` 仅在 UI 线程调度异步任务。</mv_doc>",
+            false,
+        );
+        conv_a.record_turn_usage(
+            t1,
+            Usage {
+                input_tokens: 420,
+                output_tokens: 180,
+                ..Usage::default()
+            },
+        );
+        conv_a.finish_turn(t1, None);
+
+        let key_a = normalize_doc_key(&path_a.to_string_lossy());
+        let key_b = normalize_doc_key(&path_b.to_string_lossy());
+        let meta_a = ChatSessionMeta {
+            id: "20261211-140000-0001".into(),
+            title: "梳理架构文档里的模块边界与持久化方案".into(),
+            title_manual: false,
+            created_at: now - 900,
+            updated_at: now - 300,
+            pinned: true,
+            mode: ChatMode::Edit,
+            turn_count: 3,
+            preview: "帮我梳理架构文档里的模块边界".into(),
+            doc_path: Some(path_a.to_string_lossy().into_owned()),
+            doc_key: Some(key_a),
+            doc_name: Some("architecture-notes.md".into()),
+            workspace_root: None,
+            last_model: Some("claude-sonnet-4".into()),
+            total_usage: Usage::default(),
+        };
+        let meta_b = ChatSessionMeta {
+            id: "20261211-130000-0002".into(),
+            title: "整理 v0.2 发布计划验收项".into(),
+            title_manual: false,
+            created_at: now - 3600,
+            updated_at: now - 1800,
+            pinned: false,
+            mode: ChatMode::Edit,
+            turn_count: 2,
+            preview: "整理本周发版清单与验收里程碑".into(),
+            doc_path: Some(path_b.to_string_lossy().into_owned()),
+            doc_key: Some(key_b),
+            doc_name: Some("release-plan.md".into()),
+            workspace_root: None,
+            last_model: Some("gpt-4o".into()),
+            total_usage: Usage::default(),
+        };
+        let meta_c = ChatSessionMeta {
+            id: "20261210-100000-0003".into(),
+            title: "润色中英文混排的排版指南并检查标点规范与长标题截断效果".into(),
+            title_manual: true,
+            created_at: now - 90_000,
+            updated_at: now - 88_000,
+            pinned: false,
+            mode: ChatMode::Ask,
+            turn_count: 5,
+            preview: "润色中英文混排的排版指南".into(),
+            doc_path: None,
+            doc_key: None,
+            doc_name: Some("style-guide.md".into()),
+            workspace_root: None,
+            last_model: Some("deepseek-chat".into()),
+            total_usage: Usage::default(),
+        };
+
+        let persisted_a = PersistedChatSession::from_conversation(meta_a.clone(), &conv_a);
+        self.ai_chat = conv_a;
+        self.ai_session_meta = Some(meta_a.clone());
+        self.ai_history_index = HistoryIndex {
+            schema: crate::ai::HISTORY_SCHEMA,
+            active_id: Some(meta_a.id.clone()),
+            sessions: vec![meta_a.clone(), meta_b, meta_c],
+        };
+        self.ai_history_ephemeral_sessions
+            .insert(meta_a.id, persisted_a);
+        self.ai_history_dismissed_docs.clear();
+        self.ai_history_open = open_history_panel;
+        self.active = if switch_to_second_doc { 1 } else { 0 };
+        c.notify();
     }
     #[cfg(feature = "render-check")]
     pub fn menu_fixture(&mut self, w: &mut Window, c: &mut Context<Self>) {
@@ -2001,13 +2178,15 @@ impl Workbench {
                                 }
                             });
                         }
+                        let prev_path = s.tabs[index].path.clone();
                         s.tabs[index].saved = file.source.clone();
-                        s.tabs[index].name = file
+                        let saved_name = file
                             .path
                             .file_name()
                             .unwrap_or_default()
                             .to_string_lossy()
                             .into_owned();
+                        s.tabs[index].name = saved_name.clone();
                         s.tabs[index].file = Some(file);
                         s.tabs[index].path = s.tabs[index].file.as_ref().map(|f| f.path.clone());
                         let base = s.tabs[index]
@@ -2021,6 +2200,14 @@ impl Workbench {
                         s.tabs[index].conflict = false;
                         if let Some(path) = s.tabs[index].path.clone() {
                             s.remember(&path, c);
+                            s.sync_ai_session_bound_doc_on_save(
+                                id,
+                                prev_path.as_deref(),
+                                &path,
+                                &saved_name,
+                                false,
+                                c,
+                            );
                         }
                         s.session_changed();
                         if let Some(all) = close {
@@ -2726,6 +2913,8 @@ impl Workbench {
             .update(c, |i, c| i.set_placeholder(t.ph_ai_system_prompt, w, c));
         self.ai_chat_input
             .update(c, |i, c| i.set_placeholder(t.ph_ai_chat_input, w, c));
+        self.ai_history_search
+            .update(c, |i, c| i.set_placeholder(t.ai_history_search_ph, w, c));
     }
     pub(super) fn committed_language(&self) -> UiLanguage {
         self.language_before_preview.unwrap_or(self.prefs.language)
@@ -3632,10 +3821,12 @@ impl Workbench {
             let _ = this.update_in(c, |s, w, c| match result {
                 Ok(()) => {
                     let old_key = super::recent_path_key(&old_path.to_string_lossy());
+                    let mut renamed_tab_id = None;
                     for tab in &mut s.tabs {
                         if tab.path.as_ref().is_some_and(|p| {
                             super::recent_path_key(&p.to_string_lossy()) == old_key
                         }) {
+                            renamed_tab_id = Some(tab.id);
                             tab.path = Some(new_path.clone());
                             tab.name = final_name.clone();
                             if let Some(f) = &mut tab.file {
@@ -3646,6 +3837,14 @@ impl Workbench {
                         }
                     }
                     s.rename_recent(&old_path, &new_path, c);
+                    s.sync_ai_session_bound_doc_on_save(
+                        renamed_tab_id.unwrap_or(usize::MAX),
+                        Some(&old_path),
+                        &new_path,
+                        &final_name,
+                        true,
+                        c,
+                    );
                     s.panel = None;
                     s.entry_error = None;
                     s.notice = Some(crate::i18n::t(s.prefs.language).renamed_to(&final_name));

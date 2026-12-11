@@ -1,5 +1,6 @@
 mod ai_actions;
 mod ai_drawer;
+mod ai_history;
 pub mod assets;
 mod controls;
 mod highlight;

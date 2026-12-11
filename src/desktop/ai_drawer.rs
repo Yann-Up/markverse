@@ -80,7 +80,7 @@ impl Workbench {
                 self.sidebar_resize_hover = false;
                 self.sidebar_resize_anchor = None;
             }
-            if self.ai_chat.attachments.is_empty() {
+            if self.ai_chat.attachments.is_empty() && !self.is_ai_doc_switch_pending() {
                 self.attach_active_document_to_chat(c);
             }
             w.focus(&self.ai_chat_input.focus_handle(c), c);
@@ -88,6 +88,7 @@ impl Workbench {
             self.ai_drawer_resizing = false;
             self.ai_drawer_resize_hover = false;
             self.ai_drawer_resize_anchor = None;
+            self.ai_history_open = false;
             self.ai_context_picker_open = false;
             self.ai_model_picker_open = false;
             self.ai_send_picker_open = false;
@@ -116,14 +117,7 @@ impl Workbench {
     }
 
     pub(super) fn clear_ai_chat(&mut self, c: &mut Context<Self>) {
-        self.cancel_ai_chat(c);
-        self.ai_chat.clear();
-        self.ai_context_picker_open = false;
-        self.ai_model_picker_open = false;
-        self.ai_send_picker_open = false;
-        self.ai_review_pane = None;
-        self.attach_active_document_to_chat(c);
-        c.notify();
+        self.start_new_ai_chat_session(c);
     }
 
     pub(super) fn toggle_ai_review_pane(
@@ -221,6 +215,13 @@ impl Workbench {
             *id == tab_id && name == &tab_name && *l == lang && *prev_non_empty == has_content
         });
         if same_meta {
+            return;
+        }
+
+        if !same_tab && self.is_ai_doc_switch_pending() {
+            // Do not silently overwrite the bound document context while the user
+            // has not decided whether to switch/start a new session or stay here.
+            self.ai_review_pane = None;
             return;
         }
 
@@ -345,13 +346,18 @@ impl Workbench {
     }
 
     pub(super) fn cancel_ai_chat(&mut self, c: &mut Context<Self>) {
+        self.ai_chat_stream_gen = self.ai_chat_stream_gen.wrapping_add(1);
         if let Some(handle) = self.ai_chat_abort.take() {
             handle.abort();
         }
+        let had_active = self.ai_chat_active_turn.is_some();
         if let Some(turn_id) = self.ai_chat_active_turn.take() {
             self.ai_chat.finish_turn(turn_id, None);
         }
         self.ai_chat_busy = false;
+        if had_active {
+            self.persist_active_ai_session(true, c);
+        }
         c.notify();
     }
 
@@ -372,10 +378,20 @@ impl Workbench {
         if user_text.is_empty() {
             return;
         }
+        self.invalidate_pending_ai_history_load();
+        self.ai_history_open = false;
         self.ai_context_picker_open = false;
         self.ai_model_picker_open = false;
         self.ai_send_picker_open = false;
         self.ai_chat_input.update(c, |st, c| st.set_value("", w, c));
+
+        // If the user sends directly without clicking the switch banner, treat it as
+        // "Stay here": dismiss the prompt for this (session, doc) pair so the following
+        // `reconcile_ai_active_document` syncs the currently viewed document into context.
+        if let Some(prompt) = self.ai_doc_switch_prompt() {
+            self.ai_history_dismissed_docs
+                .insert((prompt.session_id, prompt.current_doc_token));
+        }
 
         // Refresh live content for any attached open tabs and snapshot all open tabs
         // so read-only workspace tools can inspect open/unsaved documents even without a folder.
@@ -412,10 +428,14 @@ impl Workbench {
             workspace_root,
             open_tabs,
         };
+        self.ensure_active_ai_session_meta(&user_text);
         let (turn_id, mut extra_system, mut messages) = self
             .ai_chat
             .begin_turn_with_options(user_text, has_tools, None);
+        self.persist_active_ai_session(true, c);
         let abort = AbortHandle::new();
+        self.ai_chat_stream_gen = self.ai_chat_stream_gen.wrapping_add(1);
+        let stream_gen = self.ai_chat_stream_gen;
         self.ai_chat_busy = true;
         self.ai_chat_abort = Some(abort.clone());
         self.ai_chat_active_turn = Some(turn_id);
@@ -566,43 +586,53 @@ impl Workbench {
                         }
                     }
                 }
-                if reset_content
+                if poll_abort.is_aborted() {
+                    break;
+                }
+                let has_chunk = reset_content
                     || !traces_buf.is_empty()
                     || !delta_buf.is_empty()
-                    || !reason_buf.is_empty()
-                {
-                    let _ = this.update(cx, |s, c| {
-                        if reset_content {
-                            s.ai_chat.reset_turn_content(turn_id);
-                        }
-                        for tr in traces_buf {
-                            s.ai_chat.push_tool_trace(turn_id, tr);
-                        }
-                        if !reason_buf.is_empty() {
-                            s.ai_chat.push_delta(turn_id, &reason_buf, true);
-                        }
-                        if !delta_buf.is_empty() {
-                            s.ai_chat.push_delta(turn_id, &delta_buf, false);
-                        }
-                        s.ai_chat_scroll.scroll_to_bottom();
-                        c.notify();
-                    });
-                }
-                if let Some((usage, err)) = done_payload {
-                    let clean_err = err.filter(|m| !m.is_empty());
-                    let _ = this.update(cx, |s, c| {
-                        if s.ai_chat_active_turn == Some(turn_id) {
-                            s.ai_chat_busy = false;
-                            s.ai_chat_abort = None;
-                            s.ai_chat_active_turn = None;
-                        }
-                        if let Some(usage) = usage {
-                            s.ai_chat.record_turn_usage(turn_id, usage);
-                        }
-                        s.ai_chat.finish_turn(turn_id, clean_err);
-                        s.ai_chat_scroll.scroll_to_bottom();
-                        c.notify();
-                    });
+                    || !reason_buf.is_empty();
+                if has_chunk || done_payload.is_some() {
+                    let stale = this
+                        .update(cx, |s, c| {
+                            if s.ai_chat_stream_gen != stream_gen
+                                || s.ai_chat_active_turn != Some(turn_id)
+                            {
+                                return true;
+                            }
+                            if reset_content {
+                                s.ai_chat.reset_turn_content(turn_id);
+                            }
+                            for tr in traces_buf {
+                                s.ai_chat.push_tool_trace(turn_id, tr);
+                            }
+                            if !reason_buf.is_empty() {
+                                s.ai_chat.push_delta(turn_id, &reason_buf, true);
+                            }
+                            if !delta_buf.is_empty() {
+                                s.ai_chat.push_delta(turn_id, &delta_buf, false);
+                            }
+                            if let Some((usage, err)) = done_payload {
+                                let clean_err = err.filter(|m| !m.is_empty());
+                                s.ai_chat_busy = false;
+                                s.ai_chat_abort = None;
+                                s.ai_chat_active_turn = None;
+                                if let Some(usage) = usage {
+                                    s.ai_chat.record_turn_usage(turn_id, usage);
+                                }
+                                s.ai_chat.finish_turn(turn_id, clean_err);
+                                s.persist_active_ai_session(true, c);
+                            }
+                            s.ai_chat_scroll.scroll_to_bottom();
+                            c.notify();
+                            false
+                        })
+                        .unwrap_or(true);
+                    if stale {
+                        poll_abort.abort();
+                        break;
+                    }
                 }
             }
         })
@@ -748,6 +778,7 @@ impl Workbench {
             if let Some(tid) = turn_id {
                 self.ai_chat
                     .set_proposal_status(tid, ProposalStatus::Applied);
+                self.persist_active_ai_session(true, c);
             }
             self.notice = Some(match mode {
                 ChatApplyMode::ReplaceDocument => t.notice_ai_replaced_doc.into(),
@@ -788,6 +819,7 @@ impl Workbench {
         if undone {
             self.ai_chat
                 .set_proposal_status(turn_id, ProposalStatus::Pending);
+            self.persist_active_ai_session(true, c);
             self.notice = Some(crate::i18n::t(self.prefs.language).notice_ai_undone.into());
             c.notify();
         }
@@ -796,6 +828,7 @@ impl Workbench {
     pub(super) fn reject_ai_chat_proposal(&mut self, turn_id: u64, c: &mut Context<Self>) {
         self.ai_chat
             .set_proposal_status(turn_id, ProposalStatus::Rejected);
+        self.persist_active_ai_session(true, c);
         if self.ai_review_pane.is_some_and(|(id, _)| id == turn_id) {
             self.ai_review_pane = None;
         }
@@ -841,6 +874,23 @@ impl Workbench {
         let preview_prose_engine = active_writer.as_ref().map(|w| &w.prose);
 
         // ── Luminous Studio Header ──────────────────────────────────────────
+        let header_title: SharedString = if self.ai_history_open {
+            t.ai_history_title.into()
+        } else if let Some(title) = self
+            .ai_session_meta
+            .as_ref()
+            .map(|m| m.title.trim())
+            .filter(|s| !s.is_empty())
+        {
+            title.to_owned().into()
+        } else {
+            t.ai_drawer_title.into()
+        };
+        let history_btn = button("ai-drawer-history", "history", t.ai_history_tip, p, cx)
+            .compact()
+            .quiet()
+            .active(self.ai_history_open)
+            .on_click(cx.listener(|s, _, w, c| s.toggle_ai_history_view(w, c)));
         let header = div()
             .h(px(46.))
             .flex_shrink_0()
@@ -856,10 +906,11 @@ impl Workbench {
             .gap(px(8.))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .min_w_0()
                     .child(
                         // Glowing accent orb emblem
                         div()
@@ -873,14 +924,24 @@ impl Workbench {
                             .items_center()
                             .justify_center()
                             .text_color(rgb(p.accent))
-                            .child(icon("sparkles").with_size(px(13.))),
+                            .child(
+                                icon(if self.ai_history_open {
+                                    "history"
+                                } else {
+                                    "sparkles"
+                                })
+                                .with_size(px(13.)),
+                            ),
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(13.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(p.ink))
-                            .child(t.ai_drawer_title),
+                            .child(header_title),
                     ),
             )
             .child(
@@ -889,6 +950,7 @@ impl Workbench {
                     .items_center()
                     .gap(px(2.))
                     .flex_shrink_0()
+                    .child(history_btn)
                     .child(
                         button("ai-drawer-new", "plus", t.ai_drawer_new_chat, p, cx)
                             .compact()
@@ -1089,7 +1151,117 @@ impl Workbench {
                                     .child(t.ai_drawer_privacy_note),
                             ),
                     )
-                    .child(starter_cards),
+                    .child(starter_cards)
+                    .when(
+                        self.prefs.ai.save_history && !self.ai_history_index.sessions.is_empty(),
+                        |d| {
+                            let mut recent_col = div()
+                                .w_full()
+                                .pt(px(4.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .px(px(2.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(p.muted))
+                                                .child(t.ai_history_title),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("ai-welcome-view-all-history")
+                                                .cursor_pointer()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(p.accent))
+                                                .hover(move |s| s.opacity(0.8))
+                                                .on_mouse_down(MouseButton::Left, |_, _, c| {
+                                                    c.stop_propagation()
+                                                })
+                                                .on_click(cx.listener(|s, _, w, c| {
+                                                    s.toggle_ai_history_view(w, c);
+                                                }))
+                                                .child(t.ai_history_filter_all),
+                                        ),
+                                );
+                            for (idx, meta) in
+                                self.ai_history_index.sessions.iter().take(3).enumerate()
+                            {
+                                let sid = meta.id.clone();
+                                let title = if meta.title.trim().is_empty() {
+                                    t.ai_history_untitled.to_owned()
+                                } else {
+                                    meta.title.clone()
+                                };
+                                recent_col = recent_col.child(
+                                    div()
+                                        .id(("ai-welcome-recent", idx))
+                                        .w_full()
+                                        .px(px(10.))
+                                        .py(px(7.))
+                                        .rounded(px(8.))
+                                        .bg(rgb(p.paper))
+                                        .border_1()
+                                        .border_color(Hsla {
+                                            a: 0.45,
+                                            ..rgb(p.edge).into()
+                                        })
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(rgb(p.hover)))
+                                        .on_mouse_down(MouseButton::Left, |_, _, c| {
+                                            c.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |s, _, w, c| {
+                                            s.open_ai_history_session(sid.clone(), w, c);
+                                        }))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_color(rgb(p.muted))
+                                                        .child(icon("history").with_size(px(12.))),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(12.))
+                                                        .text_color(rgb(p.ink))
+                                                        .child(title),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(p.muted))
+                                                .child(t.ai_history_turns_badge(
+                                                    meta.turn_count.max(1),
+                                                )),
+                                        ),
+                                );
+                            }
+                            d.child(recent_col)
+                        },
+                    ),
             );
         } else {
             for turn in &self.ai_chat.turns {
@@ -1818,6 +1990,7 @@ impl Workbench {
                                                         turn_id,
                                                         ProposalStatus::Pending,
                                                     );
+                                                    s.persist_active_ai_session(true, c);
                                                     c.notify();
                                                 })),
                                             )
@@ -1862,6 +2035,24 @@ impl Workbench {
                                                     c.notify();
                                                 })),
                                         ),
+                                );
+                            }
+
+                            if is_pending && proposal.complete && self.ai_proposal_doc_mismatch() {
+                                prop_card = prop_card.child(
+                                    div()
+                                        .w_full()
+                                        .px(px(10.))
+                                        .py(px(5.))
+                                        .bg(p.accent_soft(if p.dark { 0.12 } else { 0.06 }))
+                                        .border_t_1()
+                                        .border_color(Hsla {
+                                            a: 0.4,
+                                            ..rgb(p.edge).into()
+                                        })
+                                        .text_size(px(11.))
+                                        .text_color(rgb(p.muted))
+                                        .child(t.ai_history_doc_mismatch_warn),
                                 );
                             }
 
@@ -2859,23 +3050,41 @@ impl Workbench {
                     ),
             );
 
-        div()
+        let drawer_root = div()
             .w(px((drawer_inner_w - 1.).max(260.)))
             .h_full()
             .flex_shrink_0()
             .flex()
             .flex_col()
             .bg(rgb(p.rail))
-            .child(header)
-            .child(
+            .child(header);
+
+        if self.ai_history_open {
+            drawer_root.child(
                 div()
-                    .relative()
+                    .w_full()
                     .flex_1()
                     .min_h_0()
-                    .child(messages_col)
-                    .vertical_scrollbar(&self.ai_chat_scroll),
+                    .flex()
+                    .flex_col()
+                    .child(self.ai_history_panel_view(cx)),
             )
-            .child(composer)
+        } else {
+            let doc_switch_banner = self
+                .ai_doc_switch_prompt()
+                .map(|prompt| self.ai_doc_switch_banner_view(prompt, cx));
+            drawer_root
+                .children(doc_switch_banner)
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .child(messages_col)
+                        .vertical_scrollbar(&self.ai_chat_scroll),
+                )
+                .child(composer)
+        }
     }
 
     /// Render the spacious far-right AI Review Drawer (code-editor-style Diff & Markdown Preview)
@@ -3292,6 +3501,7 @@ impl Workbench {
                                                     cx.listener(move |s, _, _, c| {
                                                         s.ai_chat
                                                             .toggle_proposal_hunk(turn_id, hid);
+                                                        s.persist_active_ai_session(true, c);
                                                         c.notify();
                                                     }),
                                                 )

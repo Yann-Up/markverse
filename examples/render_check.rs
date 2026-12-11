@@ -92,7 +92,7 @@ fn icon_assets(output: &str) {
     use gpui_kit::{
         AssetSource, Context, IntoElement, ParentElement, Render, Styled, Window, div, rgb,
     };
-    const ICONS: [&str; 54] = [
+    const ICONS: [&str; 56] = [
         "mark",
         "file",
         "folder",
@@ -129,6 +129,8 @@ fn icon_assets(output: &str) {
         "outline",
         "grip",
         "highlight",
+        "history",
+        "pin",
         "trash",
         "row-above",
         "row-below",
@@ -966,6 +968,11 @@ fn main() {
         mermaid_captures(&output);
         return;
     }
+    if std::env::args().any(|arg| arg == "--ai-history-only") {
+        icon_assets(&output);
+        ai_history_surfaces(&output);
+        return;
+    }
     for (name, width, height, palette, dark, preview) in [
         ("paper", 1320., 840., 0, false, true),
         ("warm", 1320., 840., 1, false, true),
@@ -1030,7 +1037,129 @@ fn main() {
     icon_assets(&output);
     workbench_surfaces(&output);
     ai_settings_surfaces(&output);
+    ai_history_surfaces(&output);
     workbench_motion(&output);
+}
+
+fn ai_history_surfaces(output: &str) {
+    for (name, width, height, palette, dark, open_history, switch_doc) in [
+        ("ai-history-paper", 1320., 840., 0, false, true, false),
+        (
+            "ai-history-switch-paper",
+            1320.,
+            840.,
+            0,
+            false,
+            false,
+            true,
+        ),
+        ("ai-history-graphite", 1320., 840., 4, true, true, false),
+        ("ai-history-narrow", 960., 640., 0, false, false, true),
+    ] {
+        let mut cx = context();
+        cx.update(desktop::init);
+        let (handle, view) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds {
+                            origin: Default::default(),
+                            size: size(px(width), px(height)),
+                        })),
+                        show: false,
+                        focus: false,
+                        ..Default::default()
+                    },
+                    cx,
+                    |w, c| c.new(|c| Workbench::new(true, w, c)),
+                )
+            })
+            .unwrap();
+        cx.update_window(handle, |_, w, c| {
+            view.update(c, |v, c| {
+                v.set_appearance(
+                    if dark {
+                        AppearanceMode::Dark
+                    } else {
+                        AppearanceMode::Light
+                    },
+                    w,
+                    c,
+                );
+                v.set_palette(palette, w, c);
+                v.ai_history_fixture(open_history, switch_doc, w, c);
+            });
+            w.render_frame(c);
+            if open_history {
+                assert!(
+                    w.try_find("ai-history-scope-all").is_some(),
+                    "history scope pill missing in {name}"
+                );
+                assert!(
+                    w.try_find("ai-history-back").is_some(),
+                    "history back button missing in {name}"
+                );
+            }
+            if switch_doc {
+                assert!(
+                    w.try_find("ai-switch-resume").is_some(),
+                    "doc switch resume CTA missing in {name}"
+                );
+                assert!(
+                    w.try_find("ai-switch-new").is_some(),
+                    "doc switch new CTA missing in {name}"
+                );
+                assert!(
+                    w.try_find("ai-switch-stay").is_some(),
+                    "doc switch stay CTA missing in {name}"
+                );
+            }
+        })
+        .unwrap();
+        save_screenshot(&mut cx, handle, format!("{output}/{name}.png"));
+        if switch_doc && name == "ai-history-switch-paper" {
+            cx.update_window(handle, |_, w, c| {
+                w.click("ai-switch-stay", c);
+                w.render_frame(c);
+                assert!(
+                    w.try_find("ai-switch-stay").is_none(),
+                    "doc switch banner should dismiss after clicking stay"
+                );
+                w.click("ai-drawer-history", c);
+                w.render_frame(c);
+                assert!(
+                    w.try_find("ai-history-back").is_some(),
+                    "history view should open from header button"
+                );
+                w.click("ai-history-back", c);
+                w.render_frame(c);
+                assert!(
+                    w.try_find("ai-history-back").is_none(),
+                    "history view should close on back button"
+                );
+                // Verify Settings -> AI -> Keep Agent conversation history switch & disabled banner.
+                w.click("appearance", c);
+                w.click(("settings-tab", 4usize), c);
+                w.render_frame(c);
+                view.read(c).scroll_settings_to_bottom();
+                w.render_frame(c);
+                assert!(
+                    w.try_find("pref-ai-save-history").is_some(),
+                    "AI history retention switch missing in Settings"
+                );
+                w.click("pref-ai-save-history", c);
+                w.click("close-panel", c);
+                w.click("ai-drawer-history", c);
+                w.render_frame(c);
+                assert!(
+                    w.try_find("ai-history-open-settings").is_some(),
+                    "disabled history banner should offer quick link back to Settings"
+                );
+            })
+            .unwrap();
+        }
+        println!("Validated {name} ({width} × {height})");
+    }
 }
 
 fn rich_interactions(output: &str) {

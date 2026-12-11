@@ -26,7 +26,8 @@ impl ChatAttachment {
 }
 
 /// Interaction mode of the side-drawer AI Companion.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ChatMode {
     /// Document-editing agent: emits structured `<mv_doc>` edit cards alongside concise notes.
     #[default]
@@ -85,7 +86,8 @@ pub struct ParsedAssistantReply {
 }
 
 /// Review decision state for a `<mv_doc>` proposal card.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ProposalStatus {
     #[default]
     Pending,
@@ -447,6 +449,41 @@ pub struct ChatConversation {
 impl ChatConversation {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn from_persisted(next_turn_id: u64, mode: ChatMode, turns: Vec<ChatTurn>) -> Self {
+        let max_id = turns.iter().map(|t| t.id).max().unwrap_or(0);
+        Self {
+            next_turn_id: next_turn_id.max(max_id),
+            mode,
+            turns,
+            attachments: Vec::new(),
+        }
+    }
+
+    pub fn next_turn_id(&self) -> u64 {
+        self.next_turn_id
+    }
+
+    pub fn has_turns(&self) -> bool {
+        !self.turns.is_empty()
+    }
+
+    pub fn user_turn_count(&self) -> usize {
+        self.turns
+            .iter()
+            .filter(|t| t.role == ChatRole::User)
+            .count()
+    }
+
+    pub fn total_usage(&self) -> Usage {
+        let mut total = Usage::default();
+        for turn in &self.turns {
+            if let Some(u) = turn.usage {
+                total.accumulate(u);
+            }
+        }
+        total
     }
 
     pub fn add_attachment(&mut self, att: ChatAttachment) {
