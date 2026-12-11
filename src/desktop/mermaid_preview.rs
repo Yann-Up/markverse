@@ -10,7 +10,11 @@
 //! `prose_view.rs` cleanly keeps the standard syntax-highlighted code card.
 
 use super::{theme::Palette, writer::Writer};
-use gpui_kit::{component::scroll::ScrollableElement, prelude::*, *};
+use gpui_kit::{
+    component::{Sizable, scroll::ScrollableElement},
+    prelude::*,
+    *,
+};
 use mermaid_rs_renderer::{
     DiagramKind, Direction, Layout, LayoutConfig, NodeLayout, NodeShape, Theme as MermaidTheme,
     compute_layout, measure_svg_dimensions, parse_mermaid_strict, render_svg,
@@ -336,6 +340,41 @@ fn render_mermaid_svg_inner(
 /// Compile a Mermaid source block into a themed SVG string and natural dimensions.
 pub(super) fn render_mermaid_svg(source: &str, p: Palette) -> Option<(String, f32, f32)> {
     render_mermaid_svg_inner(source, p, false)
+}
+
+/// Rasterize a Mermaid diagram into a crisp 2× HiDPI PNG on a solid themed background
+/// so it can be copied directly to the OS image clipboard and pasted into chat/doc apps.
+pub(super) fn rasterize_mermaid_png(source: &str, p: Palette) -> Option<Vec<u8>> {
+    let (svg, _, _) = render_mermaid_svg_inner(source, p, false)?;
+    let renderer = gpui_kit::SvgRenderer::new(Arc::new(super::assets::Assets));
+    let img = renderer.render_single_frame(svg.as_bytes(), 2.0).ok()?;
+    let sz = img.size(0);
+    let w = i32::from(sz.width).max(1) as u32;
+    let h = i32::from(sz.height).max(1) as u32;
+    let bgra = img.as_bytes(0)?;
+
+    let bg = card_surface_rgb(p);
+    let bg_r = (bg >> 16) & 0xFF;
+    let bg_g = (bg >> 8) & 0xFF;
+    let bg_b = bg & 0xFF;
+
+    let mut rgba = Vec::with_capacity(bgra.len());
+    for &[b, g, r, a] in bgra.as_chunks::<4>().0 {
+        // Composite premultiplied/alpha pixels cleanly over the solid card background.
+        let alpha = a as u32;
+        let inv = 255 - alpha;
+        let out_r = ((r as u32 * alpha + bg_r * inv) / 255) as u8;
+        let out_g = ((g as u32 * alpha + bg_g * inv) / 255) as u8;
+        let out_b = ((b as u32 * alpha + bg_b * inv) / 255) as u8;
+        rgba.extend_from_slice(&[out_r, out_g, out_b, 255]);
+    }
+
+    let buf = image::RgbaImage::from_raw(w, h, rgba)?;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(buf)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .ok()?;
+    Some(png.into_inner())
 }
 
 /// Insert tight, text-only selection highlight `<rect>`s immediately behind each
@@ -1374,7 +1413,8 @@ pub(super) fn render_mermaid_preview(
             .into_any_element()
     };
 
-    let lb_source = source.to_owned();
+    let lb_source_card = source.to_owned();
+    let lb_source_btn = source.to_owned();
     let read_only = writer.read_only;
 
     Some(
@@ -1390,19 +1430,17 @@ pub(super) fn render_mermaid_preview(
                 cx.listener(move |s, ev: &MouseDownEvent, w, c| {
                     c.stop_propagation();
                     s.slash = None;
-                    if !s.read_only && ev.click_count >= 2 {
-                        if s.prose.focus_block(node_pos) {
-                            s.caret_placed = true;
-                            s.changed(w, c);
-                            s.focus(w, c);
-                        }
-                    } else {
+                    if s.read_only {
                         c.emit(super::writer::Changed::Lightbox(
                             super::writer::LightboxContent::Mermaid {
-                                source: lb_source.clone(),
+                                source: lb_source_card.clone(),
                                 node_pos,
                             },
                         ));
+                    } else if ev.click_count >= 2 && s.prose.focus_block(node_pos) {
+                        s.caret_placed = true;
+                        s.changed(w, c);
+                        s.focus(w, c);
                     }
                 }),
             )
@@ -1429,11 +1467,10 @@ pub(super) fn render_mermaid_preview(
             .child(
                 div()
                     .absolute()
-                    .top(px(-9.))
+                    .top(px(-12.))
                     .right(px(10.))
-                    .px(px(4.))
-                    .py(px(1.5))
-                    .rounded(px(5.))
+                    .p(px(2.))
+                    .rounded(px(7.))
                     .bg(rgb(p.paper))
                     .border_1()
                     .border_color(Hsla {
@@ -1443,22 +1480,55 @@ pub(super) fn render_mermaid_preview(
                     .shadow_xs()
                     .flex()
                     .items_center()
-                    .gap(px(4.))
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(p.muted))
+                    .gap(px(2.))
                     .opacity(0.)
                     .group_hover(group_id, |s| s.opacity(1.))
-                    .child(div().px(px(4.)).child("Mermaid"))
+                    .child(
+                        div()
+                            .id(("mermaid-view-btn", node_pos))
+                            .size(px(24.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(rgb(p.muted))
+                            .hover(move |s| s.bg(rgb(p.hover)).text_color(rgb(p.ink)))
+                            .tooltip(|w, c| {
+                                gpui_kit::component::tooltip::Tooltip::new(
+                                    crate::i18n::current().img_zoom_tip,
+                                )
+                                .build(w, c)
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+                            .on_click(cx.listener(move |_, _, _, c| {
+                                c.emit(super::writer::Changed::Lightbox(
+                                    super::writer::LightboxContent::Mermaid {
+                                        source: lb_source_btn.clone(),
+                                        node_pos,
+                                    },
+                                ));
+                            }))
+                            .child(super::assets::icon("eye").with_size(px(13.5))),
+                    )
                     .when(!read_only, |d| {
-                        d.child(div().w(px(1.)).h(px(10.)).bg(rgb(p.edge))).child(
+                        d.child(div().w(px(1.)).h(px(12.)).bg(rgb(p.edge))).child(
                             div()
                                 .id(("mermaid-edit-btn", node_pos))
-                                .px(px(5.))
-                                .rounded(px(3.))
+                                .size(px(24.))
+                                .rounded(px(5.))
                                 .cursor_pointer()
-                                .text_color(rgb(p.ink))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(rgb(p.muted))
                                 .hover(move |s| s.bg(rgb(p.hover)).text_color(rgb(p.accent)))
+                                .tooltip(|w, c| {
+                                    gpui_kit::component::tooltip::Tooltip::new(
+                                        crate::i18n::current().edit_source,
+                                    )
+                                    .build(w, c)
+                                })
                                 .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
                                 .on_click(cx.listener(move |s, _, w, c| {
                                     if !s.read_only && s.prose.focus_block(node_pos) {
@@ -1467,7 +1537,7 @@ pub(super) fn render_mermaid_preview(
                                         s.focus(w, c);
                                     }
                                 }))
-                                .child(crate::i18n::current().edit_source),
+                                .child(super::assets::icon("edit").with_size(px(13.))),
                         )
                     }),
             )

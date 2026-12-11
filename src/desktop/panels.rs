@@ -3252,10 +3252,23 @@ impl Workbench {
                 let zoom_pct = format!("{}%", (zoom * 100.0).round() as u32);
                 let is_read_only = self.active_writer().is_none_or(|w| w.read(cx).read_only);
 
-                let (title_text, copy_payload, copy_label, edit_node_pos, stage_inner): (
+                #[derive(Clone)]
+                enum LightboxImageCopy {
+                    File(std::path::PathBuf),
+                    Mermaid(String, super::theme::Palette),
+                }
+                let (
+                    title_text,
+                    copy_payload,
+                    copy_label,
+                    copy_img_src,
+                    edit_node_pos,
+                    stage_inner,
+                ): (
                     String,
                     String,
                     &'static str,
+                    Option<LightboxImageCopy>,
                     Option<usize>,
                     AnyElement,
                 ) = match content {
@@ -3265,6 +3278,7 @@ impl Workbench {
                         } else {
                             caption
                         };
+                        let img_copy_path = path.clone();
                         let stage = div()
                             .p(px(6.))
                             .flex()
@@ -3278,7 +3292,14 @@ impl Workbench {
                                     .object_fit(ObjectFit::Contain),
                             )
                             .into_any_element();
-                        (title, url, t.dlg_copy_image_url, None, stage)
+                        (
+                            title,
+                            url,
+                            t.dlg_copy_image_url,
+                            Some(LightboxImageCopy::File(img_copy_path)),
+                            None,
+                            stage,
+                        )
                     }
                     super::writer::LightboxContent::Mermaid { source, node_pos } => {
                         let rendered =
@@ -3316,10 +3337,12 @@ impl Workbench {
                                 .child(source.clone())
                                 .into_any_element()
                         };
+                        let mermaid_copy = source.clone();
                         (
                             "Mermaid".to_owned(),
                             source,
                             t.copy,
+                            Some(LightboxImageCopy::Mermaid(mermaid_copy, p)),
                             (!is_read_only).then_some(node_pos),
                             stage,
                         )
@@ -3346,6 +3369,7 @@ impl Workbench {
                             "LaTeX".to_owned(),
                             source,
                             t.copy,
+                            None,
                             (!is_read_only).then_some(node_pos),
                             stage,
                         )
@@ -3468,6 +3492,67 @@ impl Workbench {
                                             s.notice =
                                                 Some(crate::i18n::t(s.prefs.language).copy.into());
                                             c.notify();
+                                        })),
+                                )
+                            })
+                            .when_some(copy_img_src, |d, img_src| {
+                                d.child(
+                                    UiButton::new("lightbox-copy-image", t.copy_as_image, p)
+                                        .tone(ButtonTone::Ghost)
+                                        .scale(ButtonScale::Sm)
+                                        .icon("image")
+                                        .on_click(cx.listener(move |s, _, w, c| {
+                                            s.dismiss(w, c);
+                                            let img_src = img_src.clone();
+                                            let worker = c.background_executor().spawn(async move {
+                                                match img_src {
+                                                    LightboxImageCopy::Mermaid(src, pal) => {
+                                                        super::mermaid_preview::rasterize_mermaid_png(
+                                                            &src, pal,
+                                                        )
+                                                    }
+                                                    LightboxImageCopy::File(path) => {
+                                                        let raw = std::fs::read(&path).ok()?;
+                                                        if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+                                                            Some(raw)
+                                                        } else {
+                                                            let decoded =
+                                                                image::load_from_memory(&raw)
+                                                                    .ok()?;
+                                                            let mut out =
+                                                                std::io::Cursor::new(Vec::new());
+                                                            decoded
+                                                                .write_to(
+                                                                    &mut out,
+                                                                    image::ImageFormat::Png,
+                                                                )
+                                                                .ok()?;
+                                                            Some(out.into_inner())
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                            c.spawn(async move |this, cx| {
+                                                let png_opt = worker.await;
+                                                let _ = this.update(cx, |s, c| {
+                                                    if let Some(png_bytes) = png_opt {
+                                                        let img = Image::from_bytes(
+                                                            ImageFormat::Png,
+                                                            png_bytes,
+                                                        );
+                                                        c.write_to_clipboard(
+                                                            ClipboardItem::new_image(&img),
+                                                        );
+                                                        s.notice = Some(
+                                                            crate::i18n::t(s.prefs.language)
+                                                                .notice_copied_image
+                                                                .into(),
+                                                        );
+                                                        c.notify();
+                                                    }
+                                                });
+                                            })
+                                            .detach();
                                         })),
                                 )
                             })

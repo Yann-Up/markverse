@@ -13,7 +13,7 @@
 
 use super::{theme::Palette, writer::Writer};
 use gpui_kit::{
-    component::{ActiveTheme, scroll::ScrollableElement},
+    component::{ActiveTheme, Sizable, scroll::ScrollableElement},
     prelude::*,
     *,
 };
@@ -1801,7 +1801,8 @@ pub(super) fn render_math_block_preview(
     }
 
     let is_empty_math = lines.is_empty();
-    let lb_source = raw.to_owned();
+    let lb_source_card = raw.to_owned();
+    let lb_source_btn = raw.to_owned();
     let read_only = writer.read_only;
 
     div()
@@ -1816,19 +1817,19 @@ pub(super) fn render_math_block_preview(
             cx.listener(move |s, ev: &MouseDownEvent, w, c| {
                 c.stop_propagation();
                 s.slash = None;
-                if !s.read_only && (is_empty_math || ev.click_count >= 2) {
-                    if s.prose.focus_block(node_pos) {
-                        s.caret_placed = true;
-                        s.changed(w, c);
-                        s.focus(w, c);
+                if s.read_only {
+                    if !is_empty_math {
+                        c.emit(super::writer::Changed::Lightbox(
+                            super::writer::LightboxContent::Math {
+                                source: lb_source_card.clone(),
+                                node_pos,
+                            },
+                        ));
                     }
-                } else if !is_empty_math {
-                    c.emit(super::writer::Changed::Lightbox(
-                        super::writer::LightboxContent::Math {
-                            source: lb_source.clone(),
-                            node_pos,
-                        },
-                    ));
+                } else if (is_empty_math || ev.click_count >= 2) && s.prose.focus_block(node_pos) {
+                    s.caret_placed = true;
+                    s.changed(w, c);
+                    s.focus(w, c);
                 }
             }),
         )
@@ -1859,51 +1860,90 @@ pub(super) fn render_math_block_preview(
                     parent_scroll: writer.scroll.clone(),
                 }),
         )
-        .child(
-            div()
-                .absolute()
-                .top(px(-9.))
-                .right(px(10.))
-                .px(px(4.))
-                .py(px(1.5))
-                .rounded(px(5.))
-                .bg(rgb(p.paper))
-                .border_1()
-                .border_color(Hsla {
-                    a: 0.72,
-                    ..rgb(p.edge).into()
-                })
-                .shadow_xs()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .text_size(px(10.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(p.muted))
-                .opacity(0.)
-                .group_hover(group_id, |s| s.opacity(1.))
-                .child(div().px(px(4.)).child("LaTeX"))
-                .when(!read_only, |d| {
-                    d.child(div().w(px(1.)).h(px(10.)).bg(rgb(p.edge))).child(
-                        div()
-                            .id(("math-edit-btn", node_pos))
-                            .px(px(5.))
-                            .rounded(px(3.))
-                            .cursor_pointer()
-                            .text_color(rgb(p.ink))
-                            .hover(move |s| s.bg(rgb(p.hover)).text_color(rgb(p.accent)))
-                            .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
-                            .on_click(cx.listener(move |s, _, w, c| {
-                                if !s.read_only && s.prose.focus_block(node_pos) {
-                                    s.caret_placed = true;
-                                    s.changed(w, c);
-                                    s.focus(w, c);
-                                }
-                            }))
-                            .child(crate::i18n::current().edit_source),
-                    )
-                }),
-        )
+        .when(!is_empty_math || !read_only, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(px(-12.))
+                    .right(px(10.))
+                    .p(px(2.))
+                    .rounded(px(7.))
+                    .bg(rgb(p.paper))
+                    .border_1()
+                    .border_color(Hsla {
+                        a: 0.72,
+                        ..rgb(p.edge).into()
+                    })
+                    .shadow_xs()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .opacity(0.)
+                    .group_hover(group_id, |s| s.opacity(1.))
+                    .when(!is_empty_math, |bar| {
+                        bar.child(
+                            div()
+                                .id(("math-view-btn", node_pos))
+                                .size(px(24.))
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(rgb(p.muted))
+                                .hover(move |s| s.bg(rgb(p.hover)).text_color(rgb(p.ink)))
+                                .tooltip(|w, c| {
+                                    gpui_kit::component::tooltip::Tooltip::new(
+                                        crate::i18n::current().img_zoom_tip,
+                                    )
+                                    .build(w, c)
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+                                .on_click(cx.listener(move |_, _, _, c| {
+                                    c.emit(super::writer::Changed::Lightbox(
+                                        super::writer::LightboxContent::Math {
+                                            source: lb_source_btn.clone(),
+                                            node_pos,
+                                        },
+                                    ));
+                                }))
+                                .child(super::assets::icon("eye").with_size(px(13.5))),
+                        )
+                    })
+                    .when(!read_only, |bar| {
+                        bar.when(!is_empty_math, |b| {
+                            b.child(div().w(px(1.)).h(px(12.)).bg(rgb(p.edge)))
+                        })
+                        .child(
+                            div()
+                                .id(("math-edit-btn", node_pos))
+                                .size(px(24.))
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(rgb(p.muted))
+                                .hover(move |s| s.bg(rgb(p.hover)).text_color(rgb(p.accent)))
+                                .tooltip(|w, c| {
+                                    gpui_kit::component::tooltip::Tooltip::new(
+                                        crate::i18n::current().edit_source,
+                                    )
+                                    .build(w, c)
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+                                .on_click(cx.listener(move |s, _, w, c| {
+                                    if !s.read_only && s.prose.focus_block(node_pos) {
+                                        s.caret_placed = true;
+                                        s.changed(w, c);
+                                        s.focus(w, c);
+                                    }
+                                }))
+                                .child(super::assets::icon("edit").with_size(px(13.))),
+                        )
+                    }),
+            )
+        })
         .into_any_element()
 }
 

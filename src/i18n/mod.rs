@@ -474,6 +474,7 @@ define_strings!(
     html_embed_iframe,
     mermaid_click_edit,
     edit_source,
+    copy_as_image,
     math_empty_placeholder,
     // Inline AI & Ghost Ink
     inline_ai_generate,
@@ -931,6 +932,7 @@ define_strings!(
     notice_preview_copied_html,
     notice_copied_file_path,
     notice_copied_file,
+    notice_copied_image,
     notice_save_before_copy_file,
     notice_copied_image_url,
     notice_copied_ai_reply,
