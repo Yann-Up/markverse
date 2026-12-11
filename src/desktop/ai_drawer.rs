@@ -13,7 +13,7 @@ use crate::{
     ai::{
         AbortHandle, AgentToolTrace, AiError, AiManager, ChatAttachment, ChatMessage, ChatRole,
         ContextKind, DiffRow, DocProposalOp, MAX_AGENT_TOOL_ROUNDS, OpenTabDoc, ProposalStatus,
-        ProposalViewMode, StreamEvent, ToolContext, apply_selected_hunks, compute_line_diff,
+        ProposalViewMode, StreamEvent, ToolContext, Usage, apply_selected_hunks, compute_line_diff,
         execute_tool_call_in_context, extract_insertable_markdown, load_workspace_style_guide,
         parse_assistant_reply_with_base, parse_tool_calls,
     },
@@ -427,7 +427,10 @@ impl Workbench {
             Reasoning(String),
             ToolTrace(AgentToolTrace),
             ResetContent,
-            Done(Option<String>),
+            Done {
+                usage: Option<Usage>,
+                error: Option<String>,
+            },
         }
         let (tx, rx) = mpsc::channel::<Chunk>();
         let ai_prefs = self.prefs.ai.clone();
@@ -446,6 +449,7 @@ impl Workbench {
                 }
 
                 let mgr = AiManager::new(ai_prefs, secrets);
+                let mut total_usage = Usage::default();
                 let mut err_msg: Option<String> = None;
 
                 for round in 0..=MAX_AGENT_TOOL_ROUNDS {
@@ -472,12 +476,15 @@ impl Workbench {
                             StreamEvent::Done(_) => {}
                         },
                     );
-                    if let Err(e) = res {
-                        err_msg = match e {
-                            AiError::Cancelled => Some(String::new()),
-                            other => Some(other.to_string()),
-                        };
-                        break;
+                    match res {
+                        Ok(round_usage) => total_usage.accumulate(round_usage),
+                        Err(e) => {
+                            err_msg = match e {
+                                AiError::Cancelled => Some(String::new()),
+                                other => Some(other.to_string()),
+                            };
+                            break;
+                        }
                     }
 
                     // Fast-path: if no `<mv_tool .../>` calls were emitted, we are done in 1 round!
@@ -514,7 +521,10 @@ impl Workbench {
                     let _ = tx.send(Chunk::ResetContent);
                 }
 
-                let _ = tx.send(Chunk::Done(err_msg));
+                let _ = tx.send(Chunk::Done {
+                    usage: (!total_usage.is_empty()).then_some(total_usage),
+                    error: err_msg,
+                });
             })
             .detach();
 
@@ -533,7 +543,7 @@ impl Workbench {
                 let mut reason_buf = String::new();
                 let mut traces_buf: Vec<AgentToolTrace> = Vec::new();
                 let mut reset_content = false;
-                let mut done_err: Option<Option<String>> = None;
+                let mut done_payload: Option<(Option<Usage>, Option<String>)> = None;
                 loop {
                     match rx.try_recv() {
                         Ok(Chunk::Delta(s)) => delta_buf.push_str(&s),
@@ -543,14 +553,14 @@ impl Workbench {
                             delta_buf.clear();
                             reset_content = true;
                         }
-                        Ok(Chunk::Done(err)) => {
-                            done_err = Some(err);
+                        Ok(Chunk::Done { usage, error }) => {
+                            done_payload = Some((usage, error));
                             finished = true;
                             break;
                         }
                         Err(mpsc::TryRecvError::Empty) => break,
                         Err(mpsc::TryRecvError::Disconnected) => {
-                            done_err = Some(None);
+                            done_payload = Some((None, None));
                             finished = true;
                             break;
                         }
@@ -578,13 +588,16 @@ impl Workbench {
                         c.notify();
                     });
                 }
-                if let Some(err) = done_err {
+                if let Some((usage, err)) = done_payload {
                     let clean_err = err.filter(|m| !m.is_empty());
                     let _ = this.update(cx, |s, c| {
                         if s.ai_chat_active_turn == Some(turn_id) {
                             s.ai_chat_busy = false;
                             s.ai_chat_abort = None;
                             s.ai_chat_active_turn = None;
+                        }
+                        if let Some(usage) = usage {
+                            s.ai_chat.record_turn_usage(turn_id, usage);
                         }
                         s.ai_chat.finish_turn(turn_id, clean_err);
                         s.ai_chat_scroll.scroll_to_bottom();

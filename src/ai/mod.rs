@@ -136,6 +136,44 @@ impl ChatMessage {
 pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Prompt/input tokens served from provider prompt cache (`cached_tokens`,
+    /// `prompt_cache_hit_tokens`, `cache_read_input_tokens`, `cachedContentTokenCount`).
+    pub cached_input_tokens: u64,
+    /// Input tokens written into provider prompt cache (`cache_creation_input_tokens`).
+    pub cache_creation_input_tokens: u64,
+    /// Output tokens spent on chain-of-thought reasoning (`reasoning_tokens`, `thoughtsTokenCount`).
+    pub reasoning_tokens: u64,
+}
+
+impl Usage {
+    pub fn is_empty(&self) -> bool {
+        self.input_tokens == 0
+            && self.output_tokens == 0
+            && self.cached_input_tokens == 0
+            && self.cache_creation_input_tokens == 0
+            && self.reasoning_tokens == 0
+    }
+
+    /// Prompt cache hit ratio in `[0.0, 1.0]`, when input and cached counts are present.
+    pub fn cache_hit_ratio(&self) -> Option<f64> {
+        if self.input_tokens == 0 || self.cached_input_tokens == 0 {
+            return None;
+        }
+        Some((self.cached_input_tokens.min(self.input_tokens) as f64) / (self.input_tokens as f64))
+    }
+
+    /// Accumulate token usage across multiple agent/tool rounds within one turn.
+    pub fn accumulate(&mut self, other: Self) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cached_input_tokens = self
+            .cached_input_tokens
+            .saturating_add(other.cached_input_tokens);
+        self.cache_creation_input_tokens = self
+            .cache_creation_input_tokens
+            .saturating_add(other.cache_creation_input_tokens);
+        self.reasoning_tokens = self.reasoning_tokens.saturating_add(other.reasoning_tokens);
+    }
 }
 
 /// Incremental event emitted while streaming an AI completion.
