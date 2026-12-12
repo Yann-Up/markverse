@@ -95,13 +95,18 @@ fn restore_from_tray(cx: &mut App) {
     }
 }
 
-fn toggle_tray_window(cx: &mut App) {
-    if let Some(tray) = TRAY_HANDLE.get()
-        && tray.is_app_foreground()
-    {
-        tray.set_visible(true);
-        tray.hide_app_windows();
-        return;
+fn toggle_tray_window(from_hotkey: bool, cx: &mut App) {
+    if let Some(tray) = TRAY_HANDLE.get() {
+        let should_hide = if from_hotkey {
+            tray.is_app_foreground()
+        } else {
+            !tray.has_hidden_windows() && tray.has_visible_app_window()
+        };
+        if should_hide {
+            tray.set_visible(true);
+            tray.hide_app_windows();
+            return;
+        }
     }
     restore_from_tray(cx);
 }
@@ -875,9 +880,11 @@ pub fn run() {
                             break;
                         };
                         cx.update(|cx| match ev {
-                            markverse_win_jumplist::tray::TrayEvent::ToggleWindow
-                            | markverse_win_jumplist::tray::TrayEvent::GlobalHotkey => {
-                                toggle_tray_window(cx);
+                            markverse_win_jumplist::tray::TrayEvent::ToggleWindow => {
+                                toggle_tray_window(false, cx);
+                            }
+                            markverse_win_jumplist::tray::TrayEvent::GlobalHotkey => {
+                                toggle_tray_window(true, cx);
                             }
                             markverse_win_jumplist::tray::TrayEvent::NewDocument => {
                                 restore_from_tray(cx);

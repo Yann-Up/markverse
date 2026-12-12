@@ -225,6 +225,9 @@ mod imp {
         pub fn is_app_foreground(&self) -> bool {
             false
         }
+        pub fn has_visible_app_window(&self) -> bool {
+            false
+        }
         pub fn has_hidden_windows(&self) -> bool {
             false
         }
@@ -470,6 +473,20 @@ mod imp {
                     && IsWindowVisible(fg).as_bool()
                     && !IsIconic(fg).as_bool()
             }
+        }
+
+        /// Returns `true` if at least one non-minimized top-level MarkVerse window
+        /// is currently visible (used by tray icon / context-menu toggle, where the
+        /// taskbar or tray host temporarily steals foreground focus).
+        pub fn has_visible_app_window(&self) -> bool {
+            let tray_raw = self.state.tray_hwnd.load(Ordering::Acquire);
+            enumerate_own_top_windows(tray_raw, true)
+                .into_iter()
+                .any(|raw| {
+                    let hwnd = HWND(raw as *mut std::ffi::c_void);
+                    // SAFETY: `hwnd` is a verified visible top-level window owned by this process.
+                    unsafe { !IsIconic(hwnd).as_bool() }
+                })
         }
 
         pub fn has_hidden_windows(&self) -> bool {
