@@ -37,6 +37,9 @@ pub(super) fn tray_labels_for(
         tooltip: "MarkVerse".into(),
         show_hide: t.tray_show_hide.into(),
         new_document: t.tray_new_document.into(),
+        open_document: t.menu_open_doc.into(),
+        recent_documents: t.recent_opened.into(),
+        settings: t.menu_settings.into(),
         quit: t.tray_quit.into(),
     }
 }
@@ -418,6 +421,39 @@ pub(super) fn sync_os_jump_list(recent: &[String], lang: crate::preferences::UiL
             .into_iter()
             .map(std::path::PathBuf::from)
             .collect();
+        if let Some(tray) = TRAY_HANDLE.get() {
+            let top5: Vec<&std::path::PathBuf> = files.iter().take(5).collect();
+            let mut name_counts: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            for p in &top5 {
+                let fname = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.to_string_lossy().into_owned());
+                *name_counts.entry(fname).or_insert(0) += 1;
+            }
+            let tray_items: Vec<markverse_win_jumplist::tray::TrayRecentItem> = top5
+                .into_iter()
+                .map(|p| {
+                    let fname = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| p.to_string_lossy().into_owned());
+                    let label = if name_counts.get(&fname).copied().unwrap_or(0) > 1
+                        && let Some(parent) = p.parent().and_then(|d| d.file_name())
+                    {
+                        format!("{fname} ({})", parent.to_string_lossy())
+                    } else {
+                        fname
+                    };
+                    markverse_win_jumplist::tray::TrayRecentItem {
+                        label,
+                        path: p.to_string_lossy().into_owned(),
+                    }
+                })
+                .collect();
+            tray.set_recent(tray_items);
+        }
         let tasks = vec![markverse_win_jumplist::JumpTask {
             title: t.menu_new_window.into(),
             description: t.menu_new_window_desc.into(),
@@ -848,6 +884,36 @@ pub fn run() {
                                 if let Some((handle, view)) = active_workbench_window(cx) {
                                     let _ = handle.update(cx, |_, w, c| {
                                         view.update(c, |s, c| s.new_document_from_tray(w, c));
+                                    });
+                                }
+                            }
+                            markverse_win_jumplist::tray::TrayEvent::OpenDocument => {
+                                restore_from_tray(cx);
+                                if let Some((handle, view)) = active_workbench_window(cx) {
+                                    let _ = handle.update(cx, |_, w, c| {
+                                        view.update(c, |s, c| s.open_document_from_tray(w, c));
+                                    });
+                                }
+                            }
+                            markverse_win_jumplist::tray::TrayEvent::OpenRecent(path) => {
+                                restore_from_tray(cx);
+                                if let Some((handle, view)) = active_workbench_window(cx) {
+                                    let _ = handle.update(cx, |_, w, c| {
+                                        view.update(c, |s, c| {
+                                            s.open_external(
+                                                vec![std::path::PathBuf::from(path)],
+                                                w,
+                                                c,
+                                            )
+                                        });
+                                    });
+                                }
+                            }
+                            markverse_win_jumplist::tray::TrayEvent::OpenSettings => {
+                                restore_from_tray(cx);
+                                if let Some((handle, view)) = active_workbench_window(cx) {
+                                    let _ = handle.update(cx, |_, w, c| {
+                                        view.update(c, |s, c| s.open_settings_from_tray(w, c));
                                     });
                                 }
                             }

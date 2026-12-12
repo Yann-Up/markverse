@@ -15,8 +15,21 @@ pub enum TrayEvent {
     GlobalHotkey,
     /// "New Document" clicked from tray context menu.
     NewDocument,
+    /// "Open Document…" clicked from tray context menu.
+    OpenDocument,
+    /// A recent document item clicked from the tray "Recent" submenu.
+    OpenRecent(String),
+    /// "Settings…" clicked from tray context menu.
+    OpenSettings,
     /// "Quit" clicked from tray context menu.
     Quit,
+}
+
+/// A single entry in the tray "Recent" cascading submenu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayRecentItem {
+    pub label: String,
+    pub path: String,
 }
 
 /// Localized labels for the system tray tooltip and context menu.
@@ -25,6 +38,9 @@ pub struct TrayLabels {
     pub tooltip: String,
     pub show_hide: String,
     pub new_document: String,
+    pub open_document: String,
+    pub recent_documents: String,
+    pub settings: String,
     pub quit: String,
 }
 
@@ -34,6 +50,9 @@ impl Default for TrayLabels {
             tooltip: "MarkVerse".into(),
             show_hide: "Show / Hide MarkVerse".into(),
             new_document: "New Document".into(),
+            open_document: "Open Document…".into(),
+            recent_documents: "Recent".into(),
+            settings: "Settings…".into(),
             quit: "Quit".into(),
         }
     }
@@ -179,7 +198,7 @@ fn map_key_to_vk(key: &str) -> Option<(u32, bool)> {
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
-    use super::{TrayEvent, TrayLabels};
+    use super::{TrayEvent, TrayLabels, TrayRecentItem};
     use std::sync::mpsc;
 
     #[derive(Clone, Default)]
@@ -193,6 +212,7 @@ mod imp {
     impl TrayHandle {
         pub fn set_visible(&self, _visible: bool) {}
         pub fn update_labels(&self, _labels: TrayLabels) {}
+        pub fn set_recent(&self, _items: Vec<TrayRecentItem>) {}
         pub fn set_global_hotkey(&self, _binding: Option<&str>) -> Result<(), String> {
             Ok(())
         }
@@ -214,7 +234,7 @@ mod imp {
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::{ParsedHotkey, TrayEvent, TrayLabels, parse_global_hotkey};
+    use super::{ParsedHotkey, TrayEvent, TrayLabels, TrayRecentItem, parse_global_hotkey};
     use std::{
         sync::{
             Arc, Mutex, OnceLock,
@@ -245,12 +265,12 @@ mod imp {
                     GW_OWNER, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindow,
                     GetWindowThreadProcessId, HICON, IDI_APPLICATION, IMAGE_ICON, IsIconic,
                     IsWindow, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED, LoadIconW, LoadImageW,
-                    MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-                    RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow,
-                    ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
-                    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
-                    WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
-                    WM_RBUTTONUP, WNDCLASSW,
+                    MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+                    RegisterClassW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW,
+                    SetForegroundWindow, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+                    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
+                    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
+                    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
                 },
             },
         },
@@ -267,12 +287,17 @@ mod imp {
 
     const CMD_SHOW_HIDE: usize = 1001;
     const CMD_NEW_DOC: usize = 1002;
-    const CMD_QUIT: usize = 1003;
+    const CMD_OPEN_DOC: usize = 1003;
+    const CMD_SETTINGS: usize = 1004;
+    const CMD_QUIT: usize = 1005;
+    const CMD_RECENT_BASE: usize = 1010;
+    const MAX_TRAY_RECENT: usize = 5;
 
     type PendingHotkeyReq = (Option<ParsedHotkey>, mpsc::SyncSender<Result<(), String>>);
 
     struct SharedState {
         labels: Mutex<TrayLabels>,
+        recent: Mutex<Vec<TrayRecentItem>>,
         visible: AtomicBool,
         icon_added: AtomicBool,
         hotkey_registered: AtomicBool,
@@ -294,6 +319,7 @@ mod imp {
         let (tx, rx) = mpsc::channel();
         let state = Arc::new(SharedState {
             labels: Mutex::new(labels),
+            recent: Mutex::new(Vec::new()),
             visible: AtomicBool::new(false),
             icon_added: AtomicBool::new(false),
             hotkey_registered: AtomicBool::new(false),
@@ -347,6 +373,13 @@ mod imp {
                 // SAFETY: Posting an application-defined message to our own hidden tray window.
                 let _ =
                     unsafe { PostMessageW(Some(hwnd), WM_APP_SYNC_LABELS, WPARAM(0), LPARAM(0)) };
+            }
+        }
+
+        pub fn set_recent(&self, mut items: Vec<TrayRecentItem>) {
+            items.truncate(MAX_TRAY_RECENT);
+            if let Ok(mut guard) = self.state.recent.lock() {
+                *guard = items;
             }
         }
 
@@ -641,6 +674,7 @@ mod imp {
 
     fn show_context_menu(hwnd: HWND, state: &SharedState) {
         let labels = state.labels.lock().map(|l| l.clone()).unwrap_or_default();
+        let recent = state.recent.lock().map(|r| r.clone()).unwrap_or_default();
         // SAFETY: Standard Win32 tray popup menu creation and tracking.
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
@@ -652,13 +686,44 @@ mod imp {
                 CMD_SHOW_HIDE,
                 &HSTRING::from(&labels.show_hide),
             );
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,
                 CMD_NEW_DOC,
                 &HSTRING::from(&labels.new_document),
             );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_OPEN_DOC,
+                &HSTRING::from(&labels.open_document),
+            );
+            if !recent.is_empty()
+                && let Ok(sub) = CreatePopupMenu()
+            {
+                for (idx, item) in recent.iter().take(MAX_TRAY_RECENT).enumerate() {
+                    let _ = AppendMenuW(
+                        sub,
+                        MF_STRING,
+                        CMD_RECENT_BASE + idx,
+                        &HSTRING::from(&item.label),
+                    );
+                }
+                let _ = AppendMenuW(
+                    menu,
+                    MF_POPUP,
+                    sub.0 as usize,
+                    &HSTRING::from(&labels.recent_documents),
+                );
+            }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_SETTINGS,
+                &HSTRING::from(&labels.settings),
+            );
             let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, &HSTRING::from(&labels.quit));
 
             let mut pt = POINT::default();
@@ -734,8 +799,25 @@ mod imp {
                     CMD_NEW_DOC => {
                         let _ = state.tx.send(TrayEvent::NewDocument);
                     }
+                    CMD_OPEN_DOC => {
+                        let _ = state.tx.send(TrayEvent::OpenDocument);
+                    }
+                    CMD_SETTINGS => {
+                        let _ = state.tx.send(TrayEvent::OpenSettings);
+                    }
                     CMD_QUIT => {
                         let _ = state.tx.send(TrayEvent::Quit);
+                    }
+                    id if (CMD_RECENT_BASE..CMD_RECENT_BASE + MAX_TRAY_RECENT).contains(&id) => {
+                        let idx = id - CMD_RECENT_BASE;
+                        if let Some(path) = state
+                            .recent
+                            .lock()
+                            .ok()
+                            .and_then(|r| r.get(idx).map(|item| item.path.clone()))
+                        {
+                            let _ = state.tx.send(TrayEvent::OpenRecent(path));
+                        }
                     }
                     _ => {}
                 }

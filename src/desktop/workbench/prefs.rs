@@ -657,6 +657,20 @@ impl Workbench {
     ) {
         self.new_document(w, c);
     }
+    pub(in crate::desktop) fn open_document_from_tray(
+        &mut self,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        self.prompt_open(false, w, c);
+    }
+    pub(in crate::desktop) fn open_settings_from_tray(
+        &mut self,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        self.show_panel(super::Panel::Appearance, w, c);
+    }
 
     pub(in crate::desktop) fn set_external_change_policy(
         &mut self,
