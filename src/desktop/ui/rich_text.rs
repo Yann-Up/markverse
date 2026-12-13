@@ -106,6 +106,49 @@ pub(crate) fn paint_wrapped_line_range_selection(
     }
 }
 
+/// Paint rounded glyph-centered highlight pills (with optional 1px border) between
+/// local coordinates `start` and `end` within a `WrappedLine` (used for `Ctrl+F` search matches).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_wrapped_line_range_highlight(
+    shape: &WrappedLine,
+    origin: Point<Pixels>,
+    start: Point<Pixels>,
+    end: Point<Pixels>,
+    font_size: Pixels,
+    line_height: Pixels,
+    bg: Hsla,
+    border: Option<Hsla>,
+    window: &mut Window,
+) {
+    let metrics = SelectionPaintMetrics::for_line(font_size, line_height);
+    let mut y = start.y;
+    while y <= end.y {
+        let x = if y == start.y { start.x } else { px(0.) };
+        let right = if y == end.y {
+            end.x
+        } else {
+            shape.width().max(px(6.))
+        };
+        let bounds = Bounds::new(
+            origin + point(x - px(1.), y + metrics.vpad),
+            size((right - x).max(px(3.)) + px(2.), metrics.height),
+        );
+        let (border_widths, border_color) = match border {
+            Some(c) => (Edges::all(px(1.)), c),
+            None => (Edges::default(), transparent_black()),
+        };
+        window.paint_quad(quad(
+            bounds,
+            Corners::all(px(3.)),
+            bg,
+            border_widths,
+            border_color,
+            BorderStyle::Solid,
+        ));
+        y += line_height;
+    }
+}
+
 /// Reusable native rich-text GPUI element for preview/read-only surfaces
 /// (HTML blocks, footnotes, callouts, captions) with built-in alignment and
 /// pixel-exact per-wrapped-line selection highlighting.

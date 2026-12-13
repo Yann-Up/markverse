@@ -990,6 +990,63 @@ impl Palette {
         }
     }
 
+    /// High-legibility fill for all non-active `Ctrl+F` search matches across all 16 palettes.
+    pub fn search_match_bg(self) -> Hsla {
+        if self.dark {
+            Hsla {
+                h: 0.115,
+                s: 0.78,
+                l: 0.40,
+                a: 0.42,
+            }
+        } else {
+            Hsla {
+                h: 0.128,
+                s: 0.96,
+                l: 0.72,
+                a: 0.52,
+            }
+        }
+    }
+
+    /// High-contrast fill for the currently focused `Ctrl+F` search match.
+    pub fn search_active_match_bg(self) -> Hsla {
+        if self.dark {
+            Hsla {
+                h: 0.088,
+                s: 0.90,
+                l: 0.40,
+                a: 0.72,
+            }
+        } else {
+            Hsla {
+                h: 0.082,
+                s: 0.96,
+                l: 0.58,
+                a: 0.62,
+            }
+        }
+    }
+
+    /// Crisp 1px hairline border around the currently focused `Ctrl+F` search match.
+    pub fn search_active_match_border(self) -> Hsla {
+        if self.dark {
+            Hsla {
+                h: 0.105,
+                s: 0.96,
+                l: 0.66,
+                a: 0.95,
+            }
+        } else {
+            Hsla {
+                h: 0.072,
+                s: 0.92,
+                l: 0.44,
+                a: 0.92,
+            }
+        }
+    }
+
     // ── Harmonized semantic state colors (tuned for Light & Dark readability) ──
     pub fn danger(self) -> u32 {
         if self.dark { 0xf07575 } else { 0xc53939 }

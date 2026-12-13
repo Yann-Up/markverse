@@ -8,8 +8,45 @@ impl Workbench {
     pub(super) fn sync_writer_bubble_suppression(&self, suppress: bool, c: &mut Context<Self>) {
         for tab in &self.tabs {
             tab.writer.update(c, |writer, c| {
+                let mut changed = false;
                 if writer.suppress_bubble != suppress {
                     writer.suppress_bubble = suppress;
+                    changed = true;
+                }
+                if !suppress
+                    && (!writer.search_matches.is_empty() || writer.search_active_match.is_some())
+                {
+                    writer.search_matches.clear();
+                    writer.search_active_match = None;
+                    changed = true;
+                }
+                if changed {
+                    c.notify();
+                }
+            });
+        }
+    }
+    pub(super) fn sync_writer_search_highlights(&self, c: &mut Context<Self>) {
+        let active_id = self.active_tab().map(|t| t.id);
+        let active_idx = if self.search_open && !self.matches.is_empty() {
+            Some(self.match_index.min(self.matches.len().saturating_sub(1)))
+        } else {
+            None
+        };
+        for tab in &self.tabs {
+            let is_active = self.search_open && Some(tab.id) == active_id;
+            let next_matches = if is_active {
+                self.matches.clone()
+            } else {
+                Vec::new()
+            };
+            let next_active = if is_active { active_idx } else { None };
+            tab.writer.update(c, |writer, c| {
+                if writer.search_matches != next_matches
+                    || writer.search_active_match != next_active
+                {
+                    writer.search_matches = next_matches;
+                    writer.search_active_match = next_active;
                     c.notify();
                 }
             });
@@ -20,7 +57,7 @@ impl Workbench {
             return;
         };
         let writer = entity.read(c);
-        if writer.is_prose_mode() {
+        if writer.uses_prose_canvas() {
             let sel = writer.prose.selection();
             if !sel.empty() {
                 self.prose_search_scope = Some(sel.from()..sel.to());
@@ -58,10 +95,11 @@ impl Workbench {
         let Some(writer) = self.active_writer() else {
             self.matches.clear();
             self.match_index = 0;
+            self.sync_writer_search_highlights(c);
             return;
         };
-        let prose_mode = writer.read(c).is_prose_mode();
-        let outcome = if prose_mode {
+        let prose_canvas = writer.read(c).uses_prose_canvas();
+        let outcome = if prose_canvas {
             let scope = if self.search_options.scoped {
                 self.prose_search_scope.clone()
             } else {
@@ -88,6 +126,7 @@ impl Workbench {
             }
         }
         self.match_index = self.match_index.min(self.matches.len().saturating_sub(1));
+        self.sync_writer_search_highlights(c);
         c.notify();
     }
     pub(super) fn reveal_match(&mut self, w: &mut Window, c: &mut Context<Self>) {
@@ -95,7 +134,7 @@ impl Workbench {
             && let Some(writer) = self.active_writer()
         {
             writer.update(c, |writer, c| {
-                if writer.is_prose_mode() {
+                if writer.uses_prose_canvas() {
                     writer.prose.set_text_selection(range.start, range.end);
                     writer.caret_placed = true;
                     writer.reveal = true;
@@ -120,6 +159,7 @@ impl Workbench {
         } else {
             (self.match_index + self.matches.len() - 1) % self.matches.len()
         };
+        self.sync_writer_search_highlights(c);
         self.reveal_match(w, c);
         c.notify();
     }

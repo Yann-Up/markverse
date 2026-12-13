@@ -522,8 +522,16 @@ impl Element for TextBlockElement {
                     | crate::ai::InlineAiPhase::Reviewing
             )
         });
+        let active_search_range = writer
+            .search_active_match
+            .and_then(|idx| writer.search_matches.get(idx))
+            .cloned();
+        let selection_is_active_search = active_search_range
+            .as_ref()
+            .is_some_and(|r| r.start == sel_from && r.end == sel_to);
         if !is_cell_selection
             && !suppress_selection_for_ai
+            && !selection_is_active_search
             && sel_from < sel_to
             && sel_to > self.content_start
             && sel_from < self.content_end
@@ -567,6 +575,70 @@ impl Element for TextBlockElement {
                     p.selection_bg(),
                     window,
                 );
+            }
+        }
+
+        // 2b. Paint Ctrl+F search match highlights intersecting this textblock
+        if !writer.search_matches.is_empty() {
+            let first_idx = writer
+                .search_matches
+                .partition_point(|r| r.end <= self.content_start);
+            for (offset, m) in writer.search_matches[first_idx..].iter().enumerate() {
+                if m.start >= self.content_end {
+                    break;
+                }
+                if m.start >= m.end {
+                    continue;
+                }
+                let match_idx = first_idx + offset;
+                let is_active = writer.search_active_match == Some(match_idx);
+                let bg = if is_active {
+                    p.search_active_match_bg()
+                } else {
+                    p.search_match_bg()
+                };
+                let border = is_active.then(|| p.search_active_match_border());
+                let b_from = m.start.max(self.content_start) - self.content_start;
+                let b_to = m.end.min(self.content_end) - self.content_start;
+                for seg in segs.iter() {
+                    if b_to <= seg.u16_range.start || b_from >= seg.u16_range.end {
+                        continue;
+                    }
+                    let seg_text = &self.text[seg.byte_range.clone()];
+                    let s_u16 = b_from.max(seg.u16_range.start) - seg.u16_range.start;
+                    let e_u16 = b_to.min(seg.u16_range.end) - seg.u16_range.start;
+                    let a = if seg_text.is_empty() {
+                        point(px(0.), px(0.))
+                    } else {
+                        caret_position_for_index(
+                            &seg.shape,
+                            u16_to_byte(seg_text, s_u16),
+                            self.line_height,
+                            true,
+                        )
+                    };
+                    let b = if seg_text.is_empty() {
+                        point(px(6.), px(0.))
+                    } else {
+                        caret_position_for_index(
+                            &seg.shape,
+                            u16_to_byte(seg_text, e_u16),
+                            self.line_height,
+                            false,
+                        )
+                    };
+                    crate::desktop::ui::paint_wrapped_line_range_highlight(
+                        &seg.shape,
+                        seg.origin,
+                        a,
+                        b,
+                        self.font_size,
+                        self.line_height,
+                        bg,
+                        border,
+                        window,
+                    );
+                }
             }
         }
 

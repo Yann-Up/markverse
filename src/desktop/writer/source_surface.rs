@@ -798,14 +798,61 @@ impl Element for Surface {
                 cx,
             );
         }
-        for rect in selection_rects(rows, sel_range.clone()) {
-            window.paint_quad(fill(
-                rect,
-                Hsla {
-                    a: 0.18,
-                    ..rgb(p.accent).into()
-                },
-            ));
+        {
+            let writer = self.writer.read(cx);
+            let active_search_range = writer
+                .search_active_match
+                .and_then(|idx| writer.search_matches.get(idx));
+            let selection_is_active_search = active_search_range
+                .is_some_and(|r| r.start == sel_range.start && r.end == sel_range.end);
+            if !selection_is_active_search {
+                for rect in selection_rects(rows, sel_range.clone()) {
+                    window.paint_quad(fill(rect, p.selection_bg()));
+                }
+            }
+            if !writer.search_matches.is_empty()
+                && let (Some(first_row), Some(last_row)) = (rows.first(), rows.last())
+            {
+                let vis_start = first_row.range.start;
+                let vis_end = last_row.range.end;
+                let first_idx = writer
+                    .search_matches
+                    .partition_point(|r| r.end <= vis_start);
+                for (offset, m) in writer.search_matches[first_idx..].iter().enumerate() {
+                    if m.start >= vis_end {
+                        break;
+                    }
+                    if m.start >= m.end {
+                        continue;
+                    }
+                    let match_idx = first_idx + offset;
+                    let is_active = writer.search_active_match == Some(match_idx);
+                    let bg = if is_active {
+                        p.search_active_match_bg()
+                    } else {
+                        p.search_match_bg()
+                    };
+                    let (border_widths, border_color) = if is_active {
+                        (Edges::all(px(1.)), p.search_active_match_border())
+                    } else {
+                        (Edges::default(), transparent_black())
+                    };
+                    for rect in selection_rects(rows, m.clone()) {
+                        let padded = Bounds::new(
+                            point(rect.origin.x - px(1.), rect.origin.y),
+                            size(rect.size.width + px(2.), rect.size.height),
+                        );
+                        window.paint_quad(quad(
+                            padded,
+                            Corners::all(px(3.)),
+                            bg,
+                            border_widths,
+                            border_color,
+                            BorderStyle::Solid,
+                        ));
+                    }
+                }
+            }
         }
         for row in rows.iter() {
             if row.table_index.is_some() && row.table_index != active_table {
