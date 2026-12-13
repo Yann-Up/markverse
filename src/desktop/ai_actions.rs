@@ -174,8 +174,8 @@ impl Workbench {
         self.secrets.clone()
     }
 
-    /// Populate the expanded channel's editor inputs from `self.prefs.ai` and reload its Keyring key.
-    fn load_expanded_channel_inputs(&mut self, w: &mut Window, c: &mut Context<Self>) {
+    /// Populate the expanded channel's non-secret editor inputs from `self.prefs.ai`.
+    fn sync_expanded_channel_non_secret_inputs(&mut self, w: &mut Window, c: &mut Context<Self>) {
         let expanded = self.ai_expanded_channel.clone();
         if let Some(ch_id) = expanded
             && let Some(ch) = self.prefs.ai.channel(&ch_id).cloned()
@@ -190,11 +190,19 @@ impl Workbench {
                 i.set_value(url, w, c);
             });
             self.ai_api_key.update(c, |i, c| i.set_value("", w, c));
+        }
+    }
+
+    /// Populate the expanded channel's editor inputs from `self.prefs.ai` and reload its Keyring key.
+    fn load_expanded_channel_inputs(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        self.sync_expanded_channel_non_secret_inputs(w, c);
+        if let Some(ch_id) = self.ai_expanded_channel.clone() {
             self.load_ai_api_key_for_channel(&ch_id, w, c);
         }
     }
 
-    /// Sync AI Settings `InputState` controls from `self.prefs.ai` and reload Keyring statuses.
+    /// Sync AI Settings non-secret `InputState` controls from `self.prefs.ai` without
+    /// touching the OS Keyring (avoids macOS Keychain password prompts on app startup).
     pub(super) fn sync_ai_inputs_from_prefs(&mut self, w: &mut Window, c: &mut Context<Self>) {
         self.prefs.ai.ensure_valid_bindings();
         let expanded_valid = self
@@ -212,6 +220,12 @@ impl Workbench {
         let sys_prompt = self.prefs.ai.system_prompt.clone();
         self.ai_system_prompt
             .update(c, |i, c| i.set_value(sys_prompt, w, c));
+        self.sync_expanded_channel_non_secret_inputs(w, c);
+    }
+
+    /// Lazily load saved AI API keys and channel key statuses from the OS Keyring
+    /// when the user opens Settings (never during app startup).
+    pub(super) fn load_ai_secrets_from_keyring(&mut self, w: &mut Window, c: &mut Context<Self>) {
         self.load_expanded_channel_inputs(w, c);
         self.refresh_all_ai_channel_key_status(c);
     }

@@ -1112,7 +1112,6 @@ impl Workbench {
         s.sync_ai_inputs_from_prefs(window, cx);
         if !preview {
             s.load_preferences(window, cx);
-            s.load_s3_secret(window, cx);
             if restore_session {
                 s.load_session(window, cx);
             } else {
