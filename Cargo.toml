@@ -17,6 +17,7 @@ categories = ["text-editors", "gui"]
 
 [features]
 default = ["desktop"]
+mermaid = ["dep:mermaid-rs-renderer"]
 desktop = [
     "dep:gpui-kit",
     "dep:anyhow",
@@ -26,7 +27,7 @@ desktop = [
     "dep:ureq",
     "dep:keyring",
     "dep:image",
-    "dep:mermaid-rs-renderer",
+    "mermaid",
 ]
 render-check = ["desktop", "gpui-kit/test-support"]
 

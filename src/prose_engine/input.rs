@@ -203,13 +203,130 @@ impl ProseEngine {
         self.apply(tr)
     }
 
-    /// Outdent the current line in a paragraph or code block by removing up to
-    /// `max_spaces` leading spaces (or a single leading `\t`).
+    /// Indent all lines intersecting a non-empty selection inside a single `codeBlock`
+    /// by prepending `tab_size` spaces, keeping the indented lines selected in one
+    /// undoable transaction (instead of replacing the selected code with spaces).
+    pub fn indent_code_block_selection(&mut self, tab_size: usize) -> bool {
+        self.cancel_preedit();
+        let sel = self.state.selection();
+        if sel.empty() || tab_size == 0 {
+            return false;
+        }
+        let (sel_from, sel_to) = (sel.from(), sel.to());
+        let Ok(from_r) = self.state.doc().resolve(sel_from) else {
+            return false;
+        };
+        let Ok(to_r) = self.state.doc().resolve(sel_to) else {
+            return false;
+        };
+        if from_r.parent().ty().name() != "codeBlock"
+            || to_r.parent().ty().name() != "codeBlock"
+            || from_r.start(from_r.depth) != to_r.start(to_r.depth)
+        {
+            return false;
+        }
+        let parent = from_r.parent();
+        let block_start = from_r.start(from_r.depth);
+        let text = parent.text_content();
+        let from_byte = pm_offset_to_text_byte(parent, from_r.parent_offset).min(text.len());
+        let to_byte = pm_offset_to_text_byte(parent, to_r.parent_offset).min(text.len());
+        let line_start = text[..from_byte].rfind('\n').map_or(0, |i| i + 1);
+        let effective_to = if to_byte > from_byte && text[..to_byte].ends_with('\n') {
+            to_byte - 1
+        } else {
+            to_byte
+        };
+        let line_end = text[effective_to..]
+            .find('\n')
+            .map_or(text.len(), |i| effective_to + i);
+        let slice = &text[line_start..line_end];
+        let pad = " ".repeat(tab_size);
+        let indented: String = slice
+            .split('\n')
+            .map(|l| format!("{pad}{l}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let rep_from = block_start + text_byte_to_pm_offset(parent, line_start);
+        let rep_to = block_start + text_byte_to_pm_offset(parent, line_end);
+        let new_to = rep_from + indented.encode_utf16().count();
+        self.close_history();
+        let mut tr = self.state.tr();
+        tr.set_origin(TransactionOrigin::User);
+        tr.insert_text(&indented, Some(rep_from), Some(rep_to));
+        let next_sel = TextSelection::create(tr.doc(), rep_from, Some(new_to));
+        tr.set_selection(next_sel);
+        let ok = self.apply(tr);
+        self.close_history();
+        ok
+    }
+
+    /// Outdent the current line (or all lines intersecting a `codeBlock` selection)
+    /// by removing up to `max_spaces` leading spaces (or a single leading `\t`).
     pub fn outdent_line(&mut self, max_spaces: usize) -> bool {
         self.cancel_preedit();
         let sel = self.state.selection();
         if !sel.empty() {
-            return false;
+            let (sel_from, sel_to) = (sel.from(), sel.to());
+            let (Ok(from_r), Ok(to_r)) = (
+                self.state.doc().resolve(sel_from),
+                self.state.doc().resolve(sel_to),
+            ) else {
+                return false;
+            };
+            if from_r.parent().ty().name() != "codeBlock"
+                || to_r.parent().ty().name() != "codeBlock"
+                || from_r.start(from_r.depth) != to_r.start(to_r.depth)
+            {
+                return false;
+            }
+            let parent = from_r.parent();
+            let block_start = from_r.start(from_r.depth);
+            let text = parent.text_content();
+            let from_byte = pm_offset_to_text_byte(parent, from_r.parent_offset).min(text.len());
+            let to_byte = pm_offset_to_text_byte(parent, to_r.parent_offset).min(text.len());
+            let line_start = text[..from_byte].rfind('\n').map_or(0, |i| i + 1);
+            let effective_to = if to_byte > from_byte && text[..to_byte].ends_with('\n') {
+                to_byte - 1
+            } else {
+                to_byte
+            };
+            let line_end = text[effective_to..]
+                .find('\n')
+                .map_or(text.len(), |i| effective_to + i);
+            let slice = &text[line_start..line_end];
+            let mut changed = false;
+            let outdented: String = slice
+                .split('\n')
+                .map(|l| {
+                    let strip = if l.starts_with('\t') {
+                        1
+                    } else {
+                        l.chars().take(max_spaces).take_while(|&c| c == ' ').count()
+                    };
+                    if strip > 0 {
+                        changed = true;
+                        &l[strip..]
+                    } else {
+                        l
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !changed {
+                return false;
+            }
+            let rep_from = block_start + text_byte_to_pm_offset(parent, line_start);
+            let rep_to = block_start + text_byte_to_pm_offset(parent, line_end);
+            let new_to = rep_from + outdented.encode_utf16().count();
+            self.close_history();
+            let mut tr = self.state.tr();
+            tr.set_origin(TransactionOrigin::User);
+            tr.insert_text(&outdented, Some(rep_from), Some(rep_to));
+            let next_sel = TextSelection::create(tr.doc(), rep_from, Some(new_to));
+            tr.set_selection(next_sel);
+            let ok = self.apply(tr);
+            self.close_history();
+            return ok;
         }
         let head = sel.head();
         let Ok(rpos) = self.state.doc().resolve(head) else {

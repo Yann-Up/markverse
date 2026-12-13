@@ -146,6 +146,7 @@ impl Workbench {
     }
 
     pub(super) fn attach_active_document_to_chat(&mut self, c: &mut Context<Self>) {
+        self.flush_active_prose(c);
         let Some(tab) = self.active_tab() else {
             return;
         };
@@ -396,6 +397,7 @@ impl Workbench {
 
         // Refresh live content for any attached open tabs and snapshot all open tabs
         // so read-only workspace tools can inspect open/unsaved documents even without a folder.
+        self.flush_all_prose(c);
         self.reconcile_ai_active_document(c);
         let open_tabs: Vec<OpenTabDoc> = self
             .tabs

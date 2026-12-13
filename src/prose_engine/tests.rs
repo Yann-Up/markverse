@@ -701,3 +701,28 @@ fn line_edge_delete_active_block_delete_and_duplicate_undo_cleanly() {
     assert!(eng.undo());
     assert_eq!(eng.doc().child_count(), 2);
 }
+
+#[test]
+fn code_block_multiline_tab_indent_and_outdent_preserves_lines_and_undoes() {
+    let mut eng = ProseEngine::from_markdown("```rust\nlet a = 1;\nlet b = 2;\nlet c = 3;\n```\n");
+    // Select across lines 1 and 2 inside the codeBlock ("a = 1;\nlet b")
+    let block_start = 1usize;
+    assert!(eng.set_text_selection(block_start + 4, block_start + 16));
+    assert!(eng.indent_code_block_selection(2));
+    assert_eq!(
+        eng.doc().child(0).text_content(),
+        "  let a = 1;\n  let b = 2;\nlet c = 3;"
+    );
+    // Selection stays covering both indented lines, so Shift-Tab outdents them right back.
+    assert!(eng.outdent_line(2));
+    assert_eq!(
+        eng.doc().child(0).text_content(),
+        "let a = 1;\nlet b = 2;\nlet c = 3;"
+    );
+    // Single undo restores the indented state.
+    assert!(eng.undo());
+    assert_eq!(
+        eng.doc().child(0).text_content(),
+        "  let a = 1;\n  let b = 2;\nlet c = 3;"
+    );
+}

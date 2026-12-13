@@ -246,6 +246,7 @@ pub struct Writer {
     pub(in crate::desktop) suppress_bubble: bool,
     pub(in crate::desktop) search_matches: Vec<std::ops::Range<usize>>,
     pub(in crate::desktop) search_active_match: Option<usize>,
+    prose_sync_task: Option<Task<()>>,
     pub(in crate::desktop) reveal: bool,
     pub(in crate::desktop) jump_to_top: bool,
     pub(in crate::desktop) scroll_anim: Option<ScrollAnim>,
@@ -372,6 +373,7 @@ impl Writer {
             suppress_bubble: false,
             search_matches: Vec::new(),
             search_active_match: None,
+            prose_sync_task: None,
             reveal: false,
             jump_to_top: false,
             scroll_anim: None,
@@ -430,10 +432,14 @@ impl Writer {
         (stats, has_crlf)
     }
 
-    /// Cached TOC headings keyed by `(document revision, uses_prose_canvas)`.
+    /// Cached TOC headings keyed by `(revision, uses_prose_canvas)`.
     pub(in crate::desktop) fn cached_headings(&self) -> Vec<(usize, u8, String)> {
-        let rev = self.editor.document.revision();
         let is_prose = self.uses_prose_canvas();
+        let rev = if is_prose {
+            self.prose.revision()
+        } else {
+            self.editor.document.revision()
+        };
         if let Some((cached_rev, cached_prose, ref headings)) = *self.cached_headings.borrow()
             && cached_rev == rev
             && cached_prose == is_prose
@@ -485,6 +491,15 @@ impl Writer {
             .sync_line_endings_from_source(self.editor.document.source());
         self.synced_doc_revision = self.editor.document.revision();
     }
+    pub(in crate::desktop) fn has_unsynced_prose(&self) -> bool {
+        self.prose.load_error().is_none()
+            && self.prose.preedit().is_none()
+            && self.prose.revision() != self.synced_prose_revision
+    }
+    pub(in crate::desktop) fn flush_prose_to_editor(&mut self) {
+        self.prose_sync_task = None;
+        self.sync_prose_to_editor();
+    }
     fn sync_prose_to_editor(&mut self) {
         if self.prose.load_error().is_some()
             || self.prose.preedit().is_some()
@@ -502,7 +517,11 @@ impl Writer {
                 .editor
                 .document
                 .replace(start..old_end, &md[start..new_end]);
-            self.editor.reproject();
+            // Source-mode syntax projection is only needed when Source Mode is active;
+            // `Writer::mode` reprojects on demand when switching into Source Mode.
+            if self.editor.source_mode() {
+                self.editor.reproject();
+            }
         }
         self.synced_doc_revision = self.editor.document.revision();
     }
@@ -511,9 +530,26 @@ impl Writer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        const LARGE_DOC_SYNC_BYTES: usize = 16 * 1024;
+        const PROSE_SYNC_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(220);
+
         self.caret_placed = true;
         self.ai_settled_capsule = None;
-        self.sync_prose_to_editor();
+        if self.editor.document.source().len() < LARGE_DOC_SYNC_BYTES {
+            self.flush_prose_to_editor();
+        } else {
+            // Large document: keep keystroke path O(1) by debouncing full Markdown
+            // splicing & source-buffer diff; saves, exports, checkpoints, AI, and
+            // mode switches call `flush_prose_to_editor()` synchronously.
+            self.prose_sync_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(PROSE_SYNC_DEBOUNCE).await;
+                let _ = this.update(cx, |writer, cx| {
+                    writer.prose_sync_task = None;
+                    writer.sync_prose_to_editor();
+                    cx.notify();
+                });
+            }));
+        }
         if !self.prose.selection().empty() || self.slash.is_some() {
             self.prose_overlay_dirty = true;
         }

@@ -68,7 +68,8 @@ pub(in crate::desktop) struct TabState {
 }
 impl TabState {
     pub fn dirty(&self, cx: &App) -> bool {
-        self.writer.read(cx).editor.document.source() != self.saved.as_ref()
+        let writer = self.writer.read(cx);
+        writer.has_unsynced_prose() || writer.editor.document.source() != self.saved.as_ref()
     }
 }
 #[derive(Clone, PartialEq)]
@@ -1126,6 +1127,16 @@ impl Workbench {
     }
     pub(in crate::desktop) fn active_writer(&self) -> Option<Entity<Writer>> {
         self.tabs.get(self.active).map(|t| t.writer.clone())
+    }
+    pub(in crate::desktop) fn flush_active_prose(&self, c: &mut Context<Self>) {
+        if let Some(writer) = self.active_writer() {
+            writer.update(c, |w, _| w.flush_prose_to_editor());
+        }
+    }
+    pub(in crate::desktop) fn flush_all_prose(&self, c: &mut Context<Self>) {
+        for tab in &self.tabs {
+            tab.writer.update(c, |w, _| w.flush_prose_to_editor());
+        }
     }
     #[cfg(feature = "render-check")]
     pub fn inspection(&self, cx: &App) -> (usize, usize, String, crate::document::Selection, bool) {

@@ -34,6 +34,7 @@ pub(in crate::desktop) fn render_prose_bubble_menu(
     let sel = writer.prose.selection();
     let active = !sel.empty()
         && !writer.suppress_bubble
+        && !writer.prose.in_code_block()
         && writer.selected_image.is_none()
         && writer.inline_ai.is_none()
         && !writer.dragging

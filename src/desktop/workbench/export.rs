@@ -8,6 +8,7 @@ use std::{path::PathBuf, sync::Arc};
 impl Workbench {
     pub(in crate::desktop) fn print_document(&mut self, w: &mut Window, c: &mut Context<Self>) {
         let p = self.p();
+        self.flush_active_prose(c);
         let Some(tab) = self.active_tab() else {
             self.dismiss(w, c);
             return;
@@ -102,6 +103,7 @@ impl Workbench {
     }
     pub(in crate::desktop) fn export_html(&mut self, w: &mut Window, c: &mut Context<Self>) {
         let p = self.p();
+        self.flush_active_prose(c);
         let Some(tab) = self.active_tab() else {
             self.dismiss(w, c);
             return;
@@ -194,6 +196,7 @@ impl Workbench {
     }
     pub(in crate::desktop) fn run_export_pdf(&mut self, w: &mut Window, c: &mut Context<Self>) {
         let p = self.p();
+        self.flush_active_prose(c);
         let Some(tab) = self.active_tab() else {
             self.dismiss(w, c);
             return;

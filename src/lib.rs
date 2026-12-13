@@ -11,6 +11,8 @@ pub mod i18n;
 pub mod markdown;
 pub(crate) mod mdast_tree;
 pub mod media;
+#[cfg(feature = "mermaid")]
+pub mod mermaid_layout;
 pub mod preferences;
 pub mod projection;
 pub mod prose_engine;

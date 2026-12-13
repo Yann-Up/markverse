@@ -285,6 +285,34 @@ pub(super) fn render_inline_math_paragraph(
     let fs_f32 = f32::from(font_size);
 
     let selected = writer.prose.is_block_selected(node_pos);
+    let content_start = node_pos + 1;
+    let content_u16_len = text.encode_utf16().count();
+    let content_end = content_start + content_u16_len;
+
+    // Map any Ctrl+F search matches intersecting this paragraph into local byte ranges.
+    let mut local_matches: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+    if !writer.search_matches.is_empty() {
+        let first_idx = writer
+            .search_matches
+            .partition_point(|r| r.end <= content_start);
+        for (offset, m) in writer.search_matches[first_idx..].iter().enumerate() {
+            if m.start >= content_end {
+                break;
+            }
+            if m.start >= m.end {
+                continue;
+            }
+            let b_from_u16 = m.start.max(content_start) - content_start;
+            let b_to_u16 = m.end.min(content_end) - content_start;
+            let s_byte = super::layout::u16_to_byte(text, b_from_u16);
+            let e_byte = super::layout::u16_to_byte(text, b_to_u16);
+            if s_byte < e_byte {
+                let is_active = writer.search_active_match == Some(first_idx + offset);
+                local_matches.push((s_byte..e_byte, is_active));
+            }
+        }
+    }
+
     let mut lines: Vec<Vec<AnyElement>> = vec![Vec::new()];
     let mut off = 0usize;
     let mut i = 0usize;
@@ -301,12 +329,32 @@ pub(super) fn render_inline_math_paragraph(
                 .color_override
                 .map(|c| rgb(c).into())
                 .unwrap_or(text_color);
+            let math_match = local_matches
+                .iter()
+                .filter(|(r, _)| r.start < off && r.end > math_start)
+                .fold(None, |acc: Option<bool>, (_, active)| {
+                    Some(acc.unwrap_or(false) || *active)
+                });
             if let Some(cur) = lines.last_mut() {
                 let scroll_id = node_pos.wrapping_mul(10007).wrapping_add(math_start);
                 let math_el = crate::desktop::math_preview::render_inline_math(
                     scroll_id, raw_math, fs_f32, ink, cx,
                 );
-                cur.push(if selected {
+                cur.push(if let Some(is_active) = math_match {
+                    div()
+                        .flex_shrink_0()
+                        .rounded(px(3.))
+                        .bg(if is_active {
+                            p.search_active_match_bg()
+                        } else {
+                            p.search_match_bg()
+                        })
+                        .when(is_active, |d| {
+                            d.border_1().border_color(p.search_active_match_border())
+                        })
+                        .child(math_el)
+                        .into_any_element()
+                } else if selected {
                     div()
                         .flex_shrink_0()
                         .rounded(px(3.))
@@ -320,15 +368,19 @@ pub(super) fn render_inline_math_paragraph(
             continue;
         }
 
+        let slice_start = off;
         let end = (off + sp.len).min(text.len());
         let slice = &text[off..end];
         off = end;
         i += 1;
 
+        let mut part_start = slice_start;
         for (li, part) in slice.split('\n').enumerate() {
             if li > 0 {
                 lines.push(Vec::new());
+                part_start += 1;
             }
+            let part_end = part_start + part.len();
             if part.is_empty() {
                 continue;
             }
@@ -339,48 +391,87 @@ pub(super) fn render_inline_math_paragraph(
             } else {
                 text_color
             };
-            for tok in split_wrappable_prose(part) {
-                let mut el = div()
-                    .flex_shrink_0()
-                    .font_family(if sp.code {
-                        mono_font.clone()
-                    } else {
-                        prose_font.clone()
-                    })
-                    .text_size(if sp.code {
-                        px(fs_f32 * 0.88)
-                    } else {
-                        font_size
-                    })
-                    .line_height(line_height)
-                    .font_weight(if sp.bold {
-                        FontWeight::BOLD
-                    } else {
-                        base_weight
-                    })
-                    .text_color(fg)
-                    .when(sp.italic, |d| d.italic())
-                    .when(sp.underline || sp.link, |d| d.underline())
-                    .when(sp.strike, |d| d.line_through());
-                if selected {
-                    el = el.bg(p.selection_bg());
-                } else if sp.code {
-                    el = el.px(px(4.)).rounded(px(4.)).bg(Hsla {
-                        a: if p.dark { 0.65 } else { 0.80 },
-                        ..rgb(p.rail).into()
-                    });
-                } else if sp.highlight {
-                    el = el.px(px(2.)).rounded(px(3.)).bg(p.highlight_bg(false));
-                } else if let Some(bg) = sp.bg_override {
-                    el = el.px(px(2.)).rounded(px(3.)).bg(Hsla {
-                        a: if p.dark { 0.42 } else { 0.72 },
-                        ..rgb(bg).into()
-                    });
+
+            // Split `part` into sub-slices aligned with any intersecting search matches.
+            let mut segments: Vec<(&str, Option<bool>)> = Vec::new();
+            let mut cursor = part_start;
+            for (mr, is_active) in &local_matches {
+                if mr.end <= cursor {
+                    continue;
                 }
-                if let Some(cur) = lines.last_mut() {
-                    cur.push(el.child(tok.to_owned()).into_any_element());
+                if mr.start >= part_end {
+                    break;
+                }
+                let hit_start = mr.start.max(cursor);
+                let hit_end = mr.end.min(part_end);
+                if hit_start > cursor {
+                    segments.push((&text[cursor..hit_start], None));
+                }
+                if hit_end > hit_start {
+                    segments.push((&text[hit_start..hit_end], Some(*is_active)));
+                }
+                cursor = hit_end;
+            }
+            if cursor < part_end {
+                segments.push((&text[cursor..part_end], None));
+            }
+
+            for (seg_str, search_hit) in segments {
+                for tok in split_wrappable_prose(seg_str) {
+                    let mut el = div()
+                        .flex_shrink_0()
+                        .font_family(if sp.code {
+                            mono_font.clone()
+                        } else {
+                            prose_font.clone()
+                        })
+                        .text_size(if sp.code {
+                            px(fs_f32 * 0.88)
+                        } else {
+                            font_size
+                        })
+                        .line_height(line_height)
+                        .font_weight(if sp.bold {
+                            FontWeight::BOLD
+                        } else {
+                            base_weight
+                        })
+                        .text_color(fg)
+                        .when(sp.italic, |d| d.italic())
+                        .when(sp.underline || sp.link, |d| d.underline())
+                        .when(sp.strike, |d| d.line_through());
+                    if let Some(is_active) = search_hit {
+                        el = el
+                            .rounded(px(3.))
+                            .bg(if is_active {
+                                p.search_active_match_bg()
+                            } else {
+                                p.search_match_bg()
+                            })
+                            .when(is_active, |d| {
+                                d.border_1().border_color(p.search_active_match_border())
+                            });
+                    } else if selected {
+                        el = el.bg(p.selection_bg());
+                    } else if sp.code {
+                        el = el.px(px(4.)).rounded(px(4.)).bg(Hsla {
+                            a: if p.dark { 0.65 } else { 0.80 },
+                            ..rgb(p.rail).into()
+                        });
+                    } else if sp.highlight {
+                        el = el.px(px(2.)).rounded(px(3.)).bg(p.highlight_bg(false));
+                    } else if let Some(bg) = sp.bg_override {
+                        el = el.px(px(2.)).rounded(px(3.)).bg(Hsla {
+                            a: if p.dark { 0.42 } else { 0.72 },
+                            ..rgb(bg).into()
+                        });
+                    }
+                    if let Some(cur) = lines.last_mut() {
+                        cur.push(el.child(tok.to_owned()).into_any_element());
+                    }
                 }
             }
+            part_start = part_end;
         }
     }
 

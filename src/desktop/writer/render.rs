@@ -362,7 +362,13 @@ impl Render for Writer {
                 } else if !s.read_only {
                     if s.is_prose_mode() {
                         let spaces = if s.tab_size == 4 { "    " } else { "  " };
-                        let handled = s.prose.handle_key("Tab") || s.prose.insert_text(spaces);
+                        let handled = if s.prose.in_code_block() {
+                            s.prose.indent_code_block_selection(s.tab_size as usize)
+                                || s.prose.insert_text(spaces)
+                        } else {
+                            s.prose.handle_key("Tab")
+                                || (s.prose.selection().empty() && s.prose.insert_text(spaces))
+                        };
                         if handled {
                             s.after_prose_edit(w, c);
                         }
@@ -378,8 +384,12 @@ impl Render for Writer {
             .on_action(cx.listener(|s, _: &Outdent, w, c| {
                 if !s.read_only {
                     if s.is_prose_mode() {
-                        let handled = s.prose.handle_key("Shift-Tab")
-                            || s.prose.outdent_line(s.tab_size as usize);
+                        let handled = if s.prose.in_code_block() {
+                            s.prose.outdent_line(s.tab_size as usize)
+                        } else {
+                            s.prose.handle_key("Shift-Tab")
+                                || s.prose.outdent_line(s.tab_size as usize)
+                        };
                         if handled {
                             s.after_prose_edit(w, c);
                         }

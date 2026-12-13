@@ -406,6 +406,9 @@ impl Workbench {
             return;
         }
         self.tabs[index].saving = true;
+        self.tabs[index]
+            .writer
+            .update(c, |writer, _| writer.flush_prose_to_editor());
         c.notify();
         let snapshot = self.tabs[index].writer.read(c).editor.snapshot();
         let snapshot_rev = snapshot.revision;

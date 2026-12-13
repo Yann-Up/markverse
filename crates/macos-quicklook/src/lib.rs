@@ -8,10 +8,11 @@
 
 use markverse::{
     export::{ExportRenderHooks, ExportTheme, to_html_with_options},
+    mermaid_layout::{polish_graph_layout, preprocess_mermaid_source, refine_mermaid_svg},
     preferences::UiLanguage,
 };
 use mermaid_rs_renderer::{
-    Direction, LayoutConfig, Theme as MermaidTheme, compute_layout, parse_mermaid_strict,
+    DiagramKind, LayoutConfig, Theme as MermaidTheme, compute_layout, parse_mermaid_strict,
     render_svg,
 };
 use std::{path::Path, slice, sync::LazyLock};
@@ -87,90 +88,6 @@ fn highlight_code_html(language: &str, code: &str, dark: bool) -> Option<String>
     Some(out)
 }
 
-fn preprocess_mermaid_source(source: &str) -> String {
-    fn visual_units(s: &str) -> f32 {
-        s.chars()
-            .map(|c| if c.is_ascii() { 0.55 } else { 1.0 })
-            .sum()
-    }
-
-    fn wrap_diamond_label(inner: &str) -> String {
-        if inner.contains("<br") || inner.contains('\n') || visual_units(inner) <= 9.5 {
-            return inner.to_owned();
-        }
-        let chars: Vec<char> = inner.chars().collect();
-        let total = visual_units(inner);
-        let lines_needed = (total / 8.5).ceil().clamp(2.0, 3.0) as usize;
-        let target_per_line = total / lines_needed as f32;
-        let mut out = String::with_capacity(inner.len() + 16);
-        let mut cur_units = 0.0_f32;
-        let mut breaks = 0usize;
-        for (i, &ch) in chars.iter().enumerate() {
-            out.push(ch);
-            cur_units += if ch.is_ascii() { 0.55 } else { 1.0 };
-            let remaining = chars.len().saturating_sub(i + 1);
-            if breaks + 1 < lines_needed && cur_units >= target_per_line && remaining >= 2 {
-                out.push_str("<br/>");
-                cur_units = 0.0;
-                breaks += 1;
-            }
-        }
-        out
-    }
-
-    let mut out_lines = Vec::new();
-    for line in source.lines() {
-        // 1. Strip outer quotes on `|"..."|` pipe edge labels.
-        let mut rebuilt = String::with_capacity(line.len());
-        let mut rest = line;
-        while let Some(open) = rest.find("|\"") {
-            rebuilt.push_str(&rest[..open]);
-            let after_open = &rest[open + 2..];
-            if let Some(close) = after_open.find("\"|") {
-                let inner = &after_open[..close];
-                if !inner.contains('"') && !inner.contains('|') {
-                    rebuilt.push('|');
-                    rebuilt.push_str(inner);
-                    rebuilt.push('|');
-                    rest = &after_open[close + 2..];
-                    continue;
-                }
-            }
-            rebuilt.push_str("|\"");
-            rest = after_open;
-        }
-        rebuilt.push_str(rest);
-
-        // 2. Wrap long single-line diamond labels `{"..."}` (excluding `{{...}}` hexagons).
-        let mut wrapped = String::with_capacity(rebuilt.len());
-        let bytes = rebuilt.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if bytes[i] == b'{'
-                && bytes.get(i + 1) == Some(&b'"')
-                && (i == 0 || bytes[i - 1] != b'{')
-            {
-                let after = &rebuilt[i + 2..];
-                if let Some(close) = after.find("\"}") {
-                    let inner = &after[..close];
-                    if !inner.contains('"') {
-                        wrapped.push_str("{\"");
-                        wrapped.push_str(&wrap_diamond_label(inner));
-                        wrapped.push_str("\"}");
-                        i += 2 + close + 2;
-                        continue;
-                    }
-                }
-            }
-            let ch = rebuilt[i..].chars().next().unwrap();
-            wrapped.push(ch);
-            i += ch.len_utf8();
-        }
-        out_lines.push(wrapped);
-    }
-    out_lines.join("\n")
-}
-
 fn render_mermaid_svg_html(code: &str, dark: bool) -> Option<String> {
     let trimmed = code.trim();
     if trimmed.is_empty() || trimmed.len() > 64 * 1024 {
@@ -178,10 +95,15 @@ fn render_mermaid_svg_html(code: &str, dark: bool) -> Option<String> {
     }
     let normalized = preprocess_mermaid_source(trimmed);
     let parsed = parse_mermaid_strict(&normalized).ok()?;
-    let mut theme = MermaidTheme::modern();
+    let mut theme = if dark {
+        MermaidTheme::dark()
+    } else {
+        MermaidTheme::modern()
+    };
     theme.font_family =
         "\"PingFang SC\", \"Hiragino Sans GB\", -apple-system, \"Helvetica Neue\", sans-serif"
             .to_owned();
+    theme.font_size = 13.5;
     theme.background = "transparent".to_owned();
     if dark {
         theme.primary_color = hex_rgb(0x1b1c20);
@@ -190,6 +112,7 @@ fn render_mermaid_svg_html(code: &str, dark: bool) -> Option<String> {
         theme.line_color = hex_rgb(0x9799a3);
         theme.secondary_color = hex_rgb(0x151619);
         theme.tertiary_color = hex_rgb(0x26282e);
+        theme.edge_label_background = hex_rgb(0x151619);
     } else {
         theme.primary_color = hex_rgb(0xf7f7f8);
         theme.primary_border_color = hex_rgb(0xe4e4e7);
@@ -197,31 +120,14 @@ fn render_mermaid_svg_html(code: &str, dark: bool) -> Option<String> {
         theme.line_color = hex_rgb(0x676770);
         theme.secondary_color = hex_rgb(0xffffff);
         theme.tertiary_color = hex_rgb(0xededf0);
+        theme.edge_label_background = hex_rgb(0xffffff);
     }
-    let mut layout = compute_layout(&parsed.graph, &theme, &LayoutConfig::default());
-    // Polish LR flowchart edges so arrows attach cleanly to the vertical center
-    // of target boxes instead of grazing top/bottom corners.
-    if matches!(parsed.graph.direction, Direction::LeftRight) {
-        let nodes = layout.nodes.clone();
-        for edge in &mut layout.edges {
-            if let (Some(src), Some(dst)) = (nodes.get(&edge.from), nodes.get(&edge.to))
-                && src.x + src.width <= dst.x + 2.0
-                && edge.points.len() >= 2
-            {
-                let sx = src.x + src.width;
-                let sy = src.y + src.height * 0.5;
-                let tx = dst.x;
-                let ty = dst.y + dst.height * 0.5;
-                let mid_x = (sx + tx) * 0.5;
-                edge.points = if (sy - ty).abs() < 2.0 {
-                    vec![(sx, sy), (tx, ty)]
-                } else {
-                    vec![(sx, sy), (mid_x, sy), (mid_x, ty), (tx, ty)]
-                };
-            }
-        }
+    let config = LayoutConfig::default();
+    let mut layout = compute_layout(&parsed.graph, &theme, &config);
+    if matches!(layout.kind, DiagramKind::Flowchart | DiagramKind::State) {
+        polish_graph_layout(&mut layout, parsed.graph.direction);
     }
-    Some(render_svg(&layout, &theme, &LayoutConfig::default()))
+    Some(refine_mermaid_svg(render_svg(&layout, &theme, &config)))
 }
 
 fn export_theme_for_appearance(dark: bool, language: UiLanguage) -> ExportTheme {

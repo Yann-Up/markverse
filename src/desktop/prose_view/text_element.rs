@@ -6,7 +6,123 @@ use super::layout::{
 use crate::desktop::writer::Writer;
 use crate::rich_editor::model::utf16_len;
 use gpui_kit::*;
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    hash::{Hash, Hasher},
+    ops::Range,
+    rc::Rc,
+};
+
+struct ShapeCacheEntry {
+    text: String,
+    line: Rc<WrappedLine>,
+}
+
+const MAX_SHAPED_LINE_CACHE: usize = 4096;
+
+thread_local! {
+    static SHAPED_LINE_CACHE: RefCell<HashMap<u64, ShapeCacheEntry>> = RefCell::new(HashMap::new());
+}
+
+fn hash_hsla(h: &mut impl Hasher, c: Hsla) {
+    c.h.to_bits().hash(h);
+    c.s.to_bits().hash(h);
+    c.l.to_bits().hash(h);
+    c.a.to_bits().hash(h);
+}
+
+fn shape_line_cache_key(
+    text: &str,
+    font_size: Pixels,
+    wrap_width: Option<Pixels>,
+    scale_factor: f32,
+    runs: &[TextRun],
+) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    f32::from(font_size).to_bits().hash(&mut h);
+    wrap_width.map(|w| f32::from(w).to_bits()).hash(&mut h);
+    scale_factor.to_bits().hash(&mut h);
+    runs.len().hash(&mut h);
+    for r in runs {
+        r.len.hash(&mut h);
+        r.font.hash(&mut h);
+        hash_hsla(&mut h, r.color);
+        if let Some(u) = r.underline {
+            1u8.hash(&mut h);
+            f32::from(u.thickness).to_bits().hash(&mut h);
+            u.wavy.hash(&mut h);
+            if let Some(c) = u.color {
+                1u8.hash(&mut h);
+                hash_hsla(&mut h, c);
+            } else {
+                0u8.hash(&mut h);
+            }
+        } else {
+            0u8.hash(&mut h);
+        }
+        if let Some(s) = r.strikethrough {
+            1u8.hash(&mut h);
+            f32::from(s.thickness).to_bits().hash(&mut h);
+            if let Some(c) = s.color {
+                1u8.hash(&mut h);
+                hash_hsla(&mut h, c);
+            } else {
+                0u8.hash(&mut h);
+            }
+        } else {
+            0u8.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// Shape a single unwrapped paragraph/code line using a bounded thread-local cache
+/// so 500ms caret blinks, block-handle hovers, and scroll repaints skip redundant shaping.
+fn shape_single_line_cached(
+    text: &str,
+    font_size: Pixels,
+    runs: &[TextRun],
+    wrap_width: Option<Pixels>,
+    window: &Window,
+) -> Option<Rc<WrappedLine>> {
+    let key = shape_line_cache_key(text, font_size, wrap_width, window.scale_factor(), runs);
+    let hit = SHAPED_LINE_CACHE.with(|cell| {
+        let map = cell.borrow();
+        map.get(&key)
+            .filter(|e| e.text == text)
+            .map(|e| Rc::clone(&e.line))
+    });
+    if let Some(cached) = hit {
+        return Some(cached);
+    }
+    let shaped = window
+        .text_system()
+        .shape_text(
+            SharedString::from(text.to_owned()),
+            font_size,
+            runs,
+            wrap_width,
+            None,
+        )
+        .ok()?;
+    let line = Rc::new(shaped.into_iter().next()?);
+    SHAPED_LINE_CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if map.len() >= MAX_SHAPED_LINE_CACHE {
+            map.clear();
+        }
+        map.insert(
+            key,
+            ShapeCacheEntry {
+                text: text.to_owned(),
+                line: Rc::clone(&line),
+            },
+        );
+    });
+    Some(line)
+}
 
 /// Custom GPUI Element that shapes, lays out, and paints a single ProseMirror
 /// textblock (paragraph, heading, code block, or cell paragraph) with exact
@@ -319,7 +435,7 @@ impl Element for TextBlockElement {
                     }
 
                     // Advance past the '\n' byte in runs_spec if present
-                    let shown: SharedString = if line.is_empty() {
+                    let shown_str: &str = if line.is_empty() {
                         let mut c = text_color;
                         if dimmed {
                             c.a *= 0.26;
@@ -333,31 +449,28 @@ impl Element for TextBlockElement {
                             underline: None,
                             strikethrough: None,
                         });
-                        " ".into()
+                        " "
                     } else {
-                        line.to_owned().into()
+                        line
                     };
 
-                    if let Ok(shaped_lines) = window
-                        .text_system()
-                        .shape_text(shown, font_size, &line_runs, wrap_width, None)
-                    {
-                        for shape in shaped_lines {
-                            let sz = shape.size(line_height);
-                            let h = sz.height.max(line_height);
-                            if is_code {
-                                max_line_w = max_line_w.max(sz.width + px(16.));
-                            }
-                            segments.push(ShapedSegment {
-                                byte_range: byte_cursor..byte_cursor + line_bytes,
-                                u16_range: u16_cursor..u16_cursor + line_u16,
-                                pills: std::mem::take(&mut line_pills),
-                                shape: Rc::new(shape),
-                                origin: point(gutter_width, top),
-                                height: h,
-                            });
-                            top += h;
+                    if let Some(shape) = shape_single_line_cached(
+                        shown_str, font_size, &line_runs, wrap_width, window,
+                    ) {
+                        let sz = shape.size(line_height);
+                        let h = sz.height.max(line_height);
+                        if is_code {
+                            max_line_w = max_line_w.max(sz.width + px(16.));
                         }
+                        segments.push(ShapedSegment {
+                            byte_range: byte_cursor..byte_cursor + line_bytes,
+                            u16_range: u16_cursor..u16_cursor + line_u16,
+                            pills: std::mem::take(&mut line_pills),
+                            shape,
+                            origin: point(gutter_width, top),
+                            height: h,
+                        });
+                        top += h;
                     }
 
                     // Consume the '\n' in runs_spec

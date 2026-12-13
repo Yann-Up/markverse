@@ -10,7 +10,7 @@ description = "Static C-ABI Markdown-to-HTML renderer for the MarkVerse macOS Qu
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-markverse = { path = "../..", default-features = false }
+markverse = { path = "../..", default-features = false, features = ["mermaid"] }
 syntect = { version = "=5.3.0", default-features = false, features = [
     "default-fancy",
 ] }

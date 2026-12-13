@@ -483,7 +483,10 @@ impl Workbench {
             .detach();
             return;
         }
-        if !cfg!(target_os = "macos") && c.windows().len() <= 1 {
+        if (!cfg!(target_os = "macos")
+            || self.prefs.close_behavior == crate::preferences::CloseBehavior::Quit)
+            && c.windows().len() <= 1
+        {
             c.quit();
             return;
         }
@@ -538,6 +541,7 @@ impl Workbench {
         let Some(journal) = self.journal.clone() else {
             return;
         };
+        self.flush_all_prose(c);
         let mut state = self.session_snapshot(c);
         let generation = self.session_generation;
         if self.discard_on_exit {
@@ -694,6 +698,7 @@ impl Workbench {
     }
     pub(super) fn shutdown_checkpoint(&mut self, c: &mut Context<Self>) -> Task<()> {
         let journal = self.journal.clone();
+        self.flush_all_prose(c);
         let state = self.session_snapshot(c);
         let generation = self.session_generation;
         let skip = self.ephemeral
