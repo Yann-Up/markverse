@@ -1,4 +1,4 @@
-use super::ui::{FeedbackTone, UiTextField, UiToast};
+use super::ui::{FeedbackTone, UiLoading, UiTextField, UiToast};
 use super::workbench::{Panel, UpdateDownloadState};
 use super::*;
 use assets::icon;
@@ -2020,15 +2020,9 @@ impl Workbench {
         );
         let mut folder_body = div().w_full().flex().flex_col();
         if self.loading {
-            folder_body = folder_body.child(
-                div()
-                    .pl(px(20.))
-                    .pr(px(10.))
-                    .py(px(6.))
-                    .text_size(px(12.))
-                    .text_color(rgb(p.muted))
-                    .child(crate::i18n::t(self.prefs.language).loading_folder),
-            );
+            folder_body = folder_body.child(div().pl(px(20.)).pr(px(10.)).py(px(6.)).child(
+                UiLoading::inline(crate::i18n::t(self.prefs.language).loading_folder, p),
+            ));
         } else if self.files.is_empty() {
             folder_body = folder_body.child(
                 div()
@@ -3604,6 +3598,9 @@ impl Render for Workbench {
             }))
             .on_action(cx.listener(|s, _: &ExportPdf, w, c| {
                 s.open_export_pdf(w, c);
+            }))
+            .on_action(cx.listener(|s, _: &ExportImage, w, c| {
+                s.export_image(w, c);
             }))
             .on_action(cx.listener(|s, _: &ZoomIn, _, c| {
                 s.resize_prose(1.0, c);

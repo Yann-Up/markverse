@@ -8,6 +8,7 @@ use gpui_kit::{
         ActiveTheme, Sizable,
         alert::Alert,
         button::{Button, ButtonVariants},
+        spinner::Spinner,
     },
     prelude::*,
     *,
@@ -15,6 +16,55 @@ use gpui_kit::{
 use std::rc::Rc;
 
 type DismissCallback = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// Unified calm loading indicator (`Spinner` + label) so async operations
+/// (long-image rendering, folder search, directory scan, remote image fetch)
+/// give clear, consistent motion feedback instead of static placeholder text.
+pub(crate) struct UiLoading;
+
+impl UiLoading {
+    /// Centered block loading indicator for modal previews and empty-list panels.
+    pub fn centered(label: impl Into<SharedString>, p: Palette) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.))
+            .child(
+                Spinner::new()
+                    .with_size(px(20.))
+                    .color(rgb(p.accent).into()),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(rgb(p.muted))
+                    .child(label.into()),
+            )
+            .into_any_element()
+    }
+
+    /// Compact inline horizontal loading indicator for sidebar rows and media cards.
+    pub fn inline(label: impl Into<SharedString>, p: Palette) -> AnyElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .child(
+                Spinner::new()
+                    .with_size(px(13.))
+                    .color(rgb(p.accent).into()),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(p.muted))
+                    .child(label.into()),
+            )
+            .into_any_element()
+    }
+}
 
 /// Semantic tone for user-facing notices and toasts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

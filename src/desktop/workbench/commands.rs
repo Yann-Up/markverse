@@ -232,6 +232,7 @@ impl Workbench {
             ("file-text", t.dlg_copy_file, "", CommandAction::CopyFile),
             ("copy", t.copy_as_html, "", CommandAction::CopyAsHtml),
             ("read", t.cmd_export_pdf, "", CommandAction::ExportPdf),
+            ("image", t.cmd_export_image, "", CommandAction::ExportImage),
             (
                 "read",
                 t.cmd_print_browser,
@@ -458,6 +459,7 @@ impl Workbench {
             CommandAction::CopyFile => self.copy_active_file_to_clipboard(c),
             CommandAction::CopyAsHtml => self.copy_as_html(w, c),
             CommandAction::ExportPdf => self.open_export_pdf(w, c),
+            CommandAction::ExportImage => self.export_image(w, c),
             CommandAction::PrintDocument => self.print_document(w, c),
             CommandAction::ExportHtml => self.export_html(w, c),
             CommandAction::ToggleSidebar => {
@@ -531,6 +533,7 @@ pub(in crate::desktop) enum CommandAction {
     CopyFile,
     CopyAsHtml,
     ExportPdf,
+    ExportImage,
     PrintDocument,
     ExportHtml,
     ToggleSidebar,

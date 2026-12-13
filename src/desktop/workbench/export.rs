@@ -178,6 +178,198 @@ impl Workbench {
         })
         .detach();
     }
+    pub(in crate::desktop) fn export_image(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        self.open_export_image(w, c);
+    }
+    pub(in crate::desktop) fn open_export_image(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        self.flush_active_prose(c);
+        let Some((title, dir)) = self.active_tab().map(|tab| {
+            (
+                tab.name.clone(),
+                tab.path
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .map(PathBuf::from),
+            )
+        }) else {
+            self.dismiss(w, c);
+            return;
+        };
+        self.export_image_title = title;
+        self.export_image_dir = dir;
+        self.show_panel(Panel::ExportImage, w, c);
+        self.render_export_image_preview(w, c);
+    }
+    pub(in crate::desktop) fn render_export_image_preview(
+        &mut self,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        self.flush_active_prose(c);
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let p = if self.export_image_light_card {
+            crate::desktop::theme::THEME_FAMILIES[0].light
+        } else {
+            self.p()
+        };
+        let title = tab.name.clone();
+        let source = tab.writer.read(c).editor.document.source().to_owned();
+        let base_dir = self.export_image_dir.clone();
+        let export_theme = crate::export::ExportTheme {
+            paper: p.paper,
+            rail: p.rail,
+            edge: p.edge,
+            ink: p.ink,
+            muted: p.muted,
+            accent: p.accent,
+            dark: p.dark,
+            serif: self.serif,
+            column: self.column as u16,
+            language: self.prefs.language,
+        };
+        let lang = self.prefs.language;
+        self.export_image_gen = self.export_image_gen.wrapping_add(1);
+        let generation = self.export_image_gen;
+        self.export_image_state = Some(super::ExportImageState::Rendering);
+        c.notify();
+
+        let worker = c.background_executor().spawn(async move {
+            let html = crate::desktop::pdf_export::build_long_image_html(
+                &title,
+                &source,
+                export_theme,
+                p,
+                base_dir.as_deref(),
+            );
+            crate::desktop::pdf_export::render_image_bytes(&html, lang)
+        });
+        c.spawn_in(w, async move |this, c| {
+            let result = worker.await;
+            let _ = this.update_in(c, |s, _, c| {
+                if s.export_image_gen != generation || !matches!(s.panel, Some(Panel::ExportImage))
+                {
+                    return;
+                }
+                match result {
+                    Ok(png_bytes) => {
+                        let (width, height) = if png_bytes.len() >= 24 {
+                            let w = u32::from_be_bytes([
+                                png_bytes[16],
+                                png_bytes[17],
+                                png_bytes[18],
+                                png_bytes[19],
+                            ]);
+                            let h = u32::from_be_bytes([
+                                png_bytes[20],
+                                png_bytes[21],
+                                png_bytes[22],
+                                png_bytes[23],
+                            ]);
+                            (w.max(1), h.max(1))
+                        } else {
+                            (1720, 1200)
+                        };
+                        let image =
+                            Arc::new(Image::from_bytes(ImageFormat::Png, png_bytes.clone()));
+                        s.export_image_state = Some(super::ExportImageState::Ready {
+                            bytes: Arc::new(png_bytes),
+                            image,
+                            width,
+                            height,
+                        });
+                    }
+                    Err(error) => {
+                        s.export_image_state =
+                            Some(super::ExportImageState::Error(error.to_string()));
+                    }
+                }
+                c.notify();
+            });
+        })
+        .detach();
+    }
+    pub(in crate::desktop) fn copy_export_image_to_clipboard(
+        &mut self,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        let Some(super::ExportImageState::Ready { image, .. }) = self.export_image_state.as_ref()
+        else {
+            return;
+        };
+        c.write_to_clipboard(ClipboardItem::new_image(image));
+        self.dismiss(w, c);
+        self.notice = Some(
+            crate::i18n::t(self.prefs.language)
+                .notice_copied_long_image
+                .into(),
+        );
+        c.notify();
+    }
+    pub(in crate::desktop) fn save_export_image_to_disk(
+        &mut self,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        if self.ephemeral {
+            self.notice = Some(
+                crate::i18n::t(self.prefs.language)
+                    .notice_preview_pdf_disabled
+                    .into(),
+            );
+            self.dismiss(w, c);
+            return;
+        }
+        let Some(super::ExportImageState::Ready { bytes, .. }) = self.export_image_state.as_ref()
+        else {
+            return;
+        };
+        let bytes = bytes.clone();
+        let lang = self.prefs.language;
+        let default_name = format!(
+            "{}.png",
+            crate::export::strip_markdown_extension(&self.export_image_title)
+        );
+        let directory = self
+            .export_image_dir
+            .clone()
+            .or_else(|| self.folder.clone())
+            .unwrap_or_else(default_user_dir);
+        self.dismiss(w, c);
+        let receiver = c.prompt_for_new_path(&directory, Some(&default_name));
+        c.spawn_in(w, async move |this, c| {
+            if let Ok(Ok(Some(mut path))) = receiver.await {
+                if path.extension().is_none() {
+                    path.set_extension("png");
+                }
+                let dest = path.clone();
+                let worker = c.background_executor().spawn(async move {
+                    crate::desktop::pdf_export::write_png_bytes_to_path(&bytes, &dest, lang)
+                });
+                let result = worker.await;
+                let _ = this.update_in(c, |s, w, c| match result {
+                    Ok(()) => {
+                        let fname = path.file_name().unwrap_or_default().to_string_lossy();
+                        s.notice = Some(crate::i18n::t(s.prefs.language).exported_image(&fname));
+                        c.notify();
+                    }
+                    Err(error) => {
+                        s.show_panel(
+                            Panel::Error(
+                                crate::i18n::t(s.prefs.language)
+                                    .export_image_failed(&error.to_string()),
+                            ),
+                            w,
+                            c,
+                        );
+                    }
+                });
+            }
+        })
+        .detach();
+    }
     pub(in crate::desktop) fn open_export_pdf(&mut self, w: &mut Window, c: &mut Context<Self>) {
         if self.active_tab().is_none() {
             self.dismiss(w, c);

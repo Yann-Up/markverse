@@ -1,6 +1,6 @@
 use super::ui::{
-    ButtonScale, ButtonTone, DialogTone, UiButton, UiDialog, UiKbd, UiMenu, UiMenuLabel, UiMenuRow,
-    UiTextField,
+    ButtonScale, ButtonTone, DialogTone, UiButton, UiDialog, UiKbd, UiLoading, UiMenu, UiMenuLabel,
+    UiMenuRow, UiTextField,
 };
 use super::views::button;
 use super::workbench::Panel;
@@ -926,6 +926,16 @@ impl Workbench {
                                             .on_click(
                                                 cx.listener(|s, _, w, c| s.open_export_pdf(w, c)),
                                             ),
+                                    )
+                                    .child(
+                                        UiMenuRow::new(
+                                            "submenu-export-image",
+                                            t.menu_export_image,
+                                            p,
+                                        )
+                                        .compact()
+                                        .icon("image")
+                                        .on_click(cx.listener(|s, _, w, c| s.export_image(w, c))),
                                     )
                                     .child(
                                         UiMenuRow::new(
@@ -1922,11 +1932,15 @@ impl Workbench {
                 } else if self.folder_search_loading {
                     list = list.child(
                         div()
+                            .w_full()
                             .py(px(28.))
-                            .text_center()
-                            .text_size(px(13.))
-                            .text_color(rgb(p.muted))
-                            .child(crate::i18n::t(self.prefs.language).folder_search_loading),
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(UiLoading::centered(
+                                crate::i18n::t(self.prefs.language).folder_search_loading,
+                                p,
+                            )),
                     );
                 } else if query_empty {
                     list = list.child(
@@ -2596,6 +2610,193 @@ impl Workbench {
                         .tone(ButtonTone::Primary)
                         .scale(ButtonScale::Lg)
                         .on_click(cx.listener(|s, _, w, c| s.run_export_pdf(w, c))),
+                )
+                .into_any_element()
+            }
+
+            Panel::ExportImage => {
+                let t = crate::i18n::t(self.prefs.language);
+                let light_card = self.export_image_light_card;
+                let preview_w: f32 = 540.0;
+                let (ready, dims_label, preview_body) = match self.export_image_state.as_ref() {
+                    Some(super::workbench::ExportImageState::Ready {
+                        image,
+                        width,
+                        height,
+                        ..
+                    }) => {
+                        let aspect = (*height as f32) / (*width as f32).max(1.0);
+                        let disp_h = (preview_w * aspect).max(160.0);
+                        let body = div()
+                            .id("export-image-preview-scroll")
+                            .w_full()
+                            .h(px(430.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(rgb(p.edge))
+                            .bg(rgb(p.rail))
+                            .overflow_y_scroll()
+                            .p(px(10.))
+                            .child(
+                                gpui_kit::img(image.clone())
+                                    .w(px(preview_w))
+                                    .h(px(disp_h))
+                                    .rounded(px(8.)),
+                            )
+                            .into_any_element();
+                        (true, Some(format!("{width} × {height} px")), body)
+                    }
+                    Some(super::workbench::ExportImageState::Error(err)) => {
+                        let body = div()
+                            .w_full()
+                            .h(px(220.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(rgb(p.edge))
+                            .bg(rgb(p.rail))
+                            .px(px(20.))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(rgb(p.danger()))
+                                    .child(t.export_image_failed(err)),
+                            )
+                            .child(
+                                UiButton::new("export-img-retry", t.retry, p)
+                                    .tone(ButtonTone::Secondary)
+                                    .scale(ButtonScale::Sm)
+                                    .on_click(cx.listener(|s, _, w, c| {
+                                        s.render_export_image_preview(w, c);
+                                    })),
+                            )
+                            .into_any_element();
+                        (false, None, body)
+                    }
+                    _ => {
+                        let body = div()
+                            .w_full()
+                            .h(px(300.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(rgb(p.edge))
+                            .bg(rgb(p.rail))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(UiLoading::centered(t.notice_exporting_image, p))
+                            .into_any_element();
+                        (false, None, body)
+                    }
+                };
+
+                let pill_btn = |id: &'static str, label: &'static str, active: bool| {
+                    div()
+                        .id(id)
+                        .h(px(28.))
+                        .px(px(12.))
+                        .rounded(px(6.5))
+                        .border_1()
+                        .border_color(if active { rgb(p.accent) } else { rgb(p.edge) })
+                        .bg(if active {
+                            p.accent_soft(if p.dark { 0.22 } else { 0.12 })
+                        } else {
+                            rgb(p.paper).into()
+                        })
+                        .text_size(px(12.5))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if active { rgb(p.accent) } else { rgb(p.ink) })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .child(label)
+                };
+
+                let header_bar = div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                pill_btn("img-theme-follow", t.pdf_color_theme, !light_card)
+                                    .on_click(cx.listener(|s, _, w, c| {
+                                        if s.export_image_light_card {
+                                            s.export_image_light_card = false;
+                                            s.render_export_image_preview(w, c);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                pill_btn("img-theme-light", t.pdf_color_light, light_card)
+                                    .on_click(cx.listener(|s, _, w, c| {
+                                        if !s.export_image_light_card {
+                                            s.export_image_light_card = true;
+                                            s.render_export_image_preview(w, c);
+                                        }
+                                    })),
+                            ),
+                    )
+                    .when_some(dims_label, |d, label| {
+                        d.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb(p.muted))
+                                .child(label),
+                        )
+                    });
+
+                UiDialog::new(
+                    t.menu_export_image.trim_end_matches("..."),
+                    p,
+                    self.panel_focus.clone(),
+                    progress,
+                    interactive,
+                    make_dismiss(),
+                )
+                .width(612.0)
+                .body_child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .child(header_bar)
+                        .child(preview_body),
+                )
+                .footer_left(
+                    UiButton::new("export-img-save", t.menu_save_as, p)
+                        .tone(ButtonTone::Secondary)
+                        .scale(ButtonScale::Lg)
+                        .disabled(!ready || self.ephemeral)
+                        .on_click(cx.listener(|s, _, w, c| s.save_export_image_to_disk(w, c))),
+                )
+                .footer_right(
+                    UiButton::new("export-img-cancel", t.cancel, p)
+                        .tone(ButtonTone::Secondary)
+                        .scale(ButtonScale::Lg)
+                        .on_click(cx.listener(|s, _, w, c| s.dismiss(w, c))),
+                )
+                .footer_right(
+                    UiButton::new("export-img-copy", t.copy_as_image, p)
+                        .tone(ButtonTone::Primary)
+                        .scale(ButtonScale::Lg)
+                        .disabled(!ready)
+                        .on_click(cx.listener(|s, _, w, c| s.copy_export_image_to_clipboard(w, c))),
                 )
                 .into_any_element()
             }

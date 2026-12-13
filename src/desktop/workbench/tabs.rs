@@ -202,6 +202,7 @@ impl Workbench {
         self.toc_narrow_open = false;
         self.toc_hover = false;
         self.view_export_submenu = false;
+        self.export_image_state = None;
         self.pending_failed_image = None;
         if let Some(writer) = self.active_writer() {
             writer.update(c, |writer, c| writer.cancel_composition(w, c));
@@ -298,6 +299,7 @@ impl Workbench {
         self.toc_narrow_open = false;
         self.toc_hover = false;
         self.view_export_submenu = false;
+        self.export_image_state = None;
         self.pending_failed_image = None;
         self.save_and_exit = false;
         self.exit_after_checkpoint = false;

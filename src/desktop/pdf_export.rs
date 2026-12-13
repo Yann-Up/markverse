@@ -72,6 +72,144 @@ pub(super) fn build_export_html(
     )
 }
 
+const LONG_IMAGE_WIDTH_PX: u32 = 860;
+const LONG_IMAGE_MIN_HEIGHT_PX: u32 = 320;
+const LONG_IMAGE_MAX_HEIGHT_PX: u32 = 16_384;
+const MAX_DOM_DUMP_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Build share-card HTML for full-height Retina PNG export, reusing the exact
+/// Markdown -> HTML5 + MathML + syntect + Mermaid SVG pipeline.
+pub(super) fn build_long_image_html(
+    title: &str,
+    source: &str,
+    theme: ExportTheme,
+    palette: Palette,
+    base_dir: Option<&Path>,
+) -> String {
+    let mut html = build_export_html(title, source, theme, palette, base_dir, None);
+    let shadow = if palette.dark {
+        "0 10px 34px rgba(0, 0, 0, 0.36)"
+    } else {
+        "0 8px 30px rgba(15, 23, 42, 0.07)"
+    };
+    let card_css = format!(
+        "\n<style>\n\
+        html, body {{ margin: 0; padding: 0; background: var(--rail); overflow: hidden; }}\n\
+        .toc {{ display: none !important; }}\n\
+        .page {{\n\
+          box-sizing: border-box;\n\
+          width: 788px;\n\
+          max-width: 788px;\n\
+          margin: 28px auto;\n\
+          padding: 38px 46px 46px;\n\
+          background: var(--paper);\n\
+          border: 1px solid var(--edge);\n\
+          border-radius: 14px;\n\
+          box-shadow: {shadow};\n\
+        }}\n\
+        .mermaid-card svg {{ max-width: 100%; height: auto; }}\n\
+        .table-wrap, .code-card pre, .math-block {{ overflow: hidden; }}\n\
+        </style>\n\
+        <script>\n\
+        (function(){{\n\
+          function report(){{\n\
+            var card = document.querySelector('.page');\n\
+            var h = card ? Math.ceil(card.getBoundingClientRect().height + 56) : Math.ceil(document.documentElement.scrollHeight);\n\
+            document.title = 'MVH:' + Math.max(h, 320);\n\
+          }}\n\
+          document.addEventListener('DOMContentLoaded', report);\n\
+          window.addEventListener('load', report);\n\
+          report();\n\
+        }})();\n\
+        </script>\n"
+    );
+    if let Some(idx) = html.rfind("</head>") {
+        html.insert_str(idx, &card_css);
+    }
+    html
+}
+
+/// Render share-card HTML into full-height high-DPI PNG bytes.
+/// Runs on a background worker thread; never touches UI state.
+pub(super) fn render_image_bytes(html: &str, lang: UiLanguage) -> io::Result<Vec<u8>> {
+    let t = i18n::t(lang);
+    let seq = PDF_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+    let work_dir = std::env::temp_dir().join(format!("markverse-img-{}-{seq}", std::process::id()));
+    fs::create_dir_all(&work_dir)?;
+    let _guard = TempDirGuard(work_dir.clone());
+
+    let html_path = work_dir.join("document.html");
+    let png_path = work_dir.join("output.png");
+    let profile_dir = work_dir.join("profile");
+    fs::write(&html_path, html.as_bytes())?;
+
+    if let Some(browser) = find_chromium_binary() {
+        run_chromium_long_screenshot(&browser, &html_path, &png_path, &profile_dir, lang)?;
+    } else {
+        #[cfg(target_os = "macos")]
+        {
+            run_macos_webkit_png(&html_path, &png_path, lang)?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                t.err_pdf_no_browser,
+            ));
+        }
+    }
+
+    let bytes = fs::read(&png_path)?;
+    const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 24 || !bytes.starts_with(PNG_MAGIC) {
+        return Err(io::Error::other(t.err_image_failed));
+    }
+    Ok(bytes)
+}
+
+/// Atomically write pre-rendered PNG bytes to `dest`.
+pub(super) fn write_png_bytes_to_path(
+    bytes: &[u8],
+    dest: &Path,
+    lang: UiLanguage,
+) -> io::Result<()> {
+    let t = i18n::t(lang);
+    let seq = PDF_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_dest = dest.with_extension(format!("png.tmp-{}-{seq}", std::process::id()));
+    {
+        use std::io::Write as _;
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_dest)?;
+        out.write_all(bytes)?;
+        out.sync_all()?;
+    }
+    if let Err(err) = fs::rename(&tmp_dest, dest) {
+        let copy_res = fs::copy(&tmp_dest, dest);
+        let _ = fs::remove_file(&tmp_dest);
+        copy_res.map_err(|copy_err| {
+            if copy_err.kind() == io::ErrorKind::PermissionDenied {
+                io::Error::new(io::ErrorKind::PermissionDenied, t.err_pdf_file_in_use)
+            } else {
+                err
+            }
+        })?;
+    }
+    Ok(())
+}
+
+/// Convert rendered share-card HTML into a full-height high-DPI PNG at `dest`.
+/// Runs on a background worker thread; never touches UI state.
+#[cfg(test)]
+pub(super) fn export_image_to_path(html: &str, dest: &Path, lang: UiLanguage) -> io::Result<()> {
+    let bytes = render_image_bytes(html, lang)?;
+    write_png_bytes_to_path(&bytes, dest, lang)
+}
+
 /// Convert rendered print HTML into a vector PDF at `dest`.
 /// Runs on a background worker thread; never touches UI state.
 pub(super) fn export_pdf_to_path(html: &str, dest: &Path, lang: UiLanguage) -> io::Result<()> {
@@ -199,6 +337,7 @@ fn find_in_path(binary: &str) -> Option<PathBuf> {
 
 struct TimedOutput {
     status: ExitStatus,
+    stdout: String,
     stderr: String,
 }
 
@@ -207,10 +346,34 @@ fn run_command_with_timeout(
     timeout: Duration,
     timeout_msg: &str,
 ) -> io::Result<TimedOutput> {
+    run_command_with_timeout_inner(cmd, timeout, timeout_msg, false)
+}
+
+fn run_command_with_timeout_inner(
+    cmd: &mut Command,
+    timeout: Duration,
+    timeout_msg: &str,
+    capture_stdout: bool,
+) -> io::Result<TimedOutput> {
     cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(if capture_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
+    let stdout_handle = if capture_stdout {
+        child.stdout.take().map(|stdout| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stdout.take(MAX_DOM_DUMP_BYTES).read_to_end(&mut buf);
+                String::from_utf8_lossy(&buf).into_owned()
+            })
+        })
+    } else {
+        None
+    };
     let stderr_handle = child.stderr.take().map(|stderr| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -227,9 +390,10 @@ fn run_command_with_timeout(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    // Detach `stderr_handle` rather than joining so grandchild processes
-                    // holding an inherited stderr pipe (e.g. Chromium helpers on Windows)
+                    // Detach reader handles rather than joining so grandchild processes
+                    // holding inherited pipes (e.g. Chromium helpers on Windows)
                     // cannot block returning the timeout error.
+                    drop(stdout_handle);
                     drop(stderr_handle);
                     return Err(io::Error::new(io::ErrorKind::TimedOut, timeout_msg));
                 }
@@ -238,10 +402,144 @@ fn run_command_with_timeout(
             }
         }
     };
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
     let stderr = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
-    Ok(TimedOutput { status, stderr })
+    Ok(TimedOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn parse_measured_height(dom: &str) -> Option<u32> {
+    let idx = dom.find("MVH:")?;
+    let rest = &dom[idx + 4..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits
+        .parse::<u32>()
+        .ok()
+        .map(|h| h.clamp(LONG_IMAGE_MIN_HEIGHT_PX, LONG_IMAGE_MAX_HEIGHT_PX))
+}
+
+fn run_chromium_long_screenshot(
+    browser: &Path,
+    html_path: &Path,
+    png_path: &Path,
+    profile_dir: &Path,
+    lang: UiLanguage,
+) -> io::Result<()> {
+    let t = i18n::t(lang);
+    let html_url = path_to_file_url(html_path);
+    let png_arg = format!("--screenshot={}", crate::storage::display_path(png_path));
+    let profile_arg = format!(
+        "--user-data-dir={}",
+        crate::storage::display_path(profile_dir)
+    );
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    const SANDBOX_MODES: &[bool] = &[false, true];
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    const SANDBOX_MODES: &[bool] = &[false];
+
+    // Pass 1: measure exact rendered height via `--dump-dom`.
+    let mut measured_height: u32 = 1200;
+    let measure_win = format!("--window-size={LONG_IMAGE_WIDTH_PX},600");
+    'measure: for headless_flag in ["--headless=new", "--headless"] {
+        for &no_sandbox in SANDBOX_MODES {
+            let mut cmd = Command::new(browser);
+            cmd.arg(headless_flag);
+            if no_sandbox {
+                cmd.arg("--no-sandbox");
+            }
+            cmd.args([
+                "--disable-gpu",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-extensions",
+                "--allow-file-access-from-files",
+                "--virtual-time-budget=1500",
+                "--dump-dom",
+                &measure_win,
+                &profile_arg,
+                &html_url,
+            ]);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let out = run_command_with_timeout_inner(
+                &mut cmd,
+                PDF_BROWSER_TIMEOUT,
+                t.err_image_timeout,
+                true,
+            )?;
+            if let Some(h) = parse_measured_height(&out.stdout) {
+                measured_height = h;
+                break 'measure;
+            }
+        }
+    }
+
+    // Pass 2: render crisp full-height screenshot (2x Retina up to 8192 CSS px).
+    let scale = if measured_height <= 8192 { 2 } else { 1 };
+    let scale_arg = format!("--force-device-scale-factor={scale}");
+    let win_arg = format!("--window-size={LONG_IMAGE_WIDTH_PX},{measured_height}");
+    let mut last_stderr = String::new();
+    for headless_flag in ["--headless=new", "--headless"] {
+        for &no_sandbox in SANDBOX_MODES {
+            let _ = fs::remove_file(png_path);
+            let mut cmd = Command::new(browser);
+            cmd.arg(headless_flag);
+            if no_sandbox {
+                cmd.arg("--no-sandbox");
+            }
+            cmd.args([
+                "--disable-gpu",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-extensions",
+                "--allow-file-access-from-files",
+                "--hide-scrollbars",
+                "--virtual-time-budget=1500",
+                &scale_arg,
+                &win_arg,
+                &profile_arg,
+                &png_arg,
+                &html_url,
+            ]);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let output =
+                run_command_with_timeout(&mut cmd, PDF_BROWSER_TIMEOUT, t.err_image_timeout)?;
+            if png_path.is_file() && fs::metadata(png_path).is_ok_and(|m| m.len() >= 24) {
+                return Ok(());
+            }
+            let _ = output.status;
+            last_stderr = output.stderr;
+            if !no_sandbox
+                && !last_stderr.contains("No usable sandbox")
+                && !last_stderr.contains("SUID sandbox")
+                && !last_stderr.contains("user namespaces")
+            {
+                break;
+            }
+        }
+    }
+    Err(io::Error::other(if last_stderr.is_empty() {
+        t.err_image_failed.to_owned()
+    } else {
+        last_stderr
+    }))
 }
 
 fn run_chromium_print_to_pdf(
@@ -409,6 +707,96 @@ exit(1)
     }))
 }
 
+#[cfg(target_os = "macos")]
+fn run_macos_webkit_png(html_path: &Path, png_path: &Path, lang: UiLanguage) -> io::Result<()> {
+    let t = i18n::t(lang);
+    if !has_macos_swift_toolchain() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            t.err_pdf_no_browser,
+        ));
+    }
+    let swift_src = r#"
+import Foundation
+import AppKit
+import WebKit
+
+let args = CommandLine.arguments
+guard args.count >= 3 else { exit(2) }
+let htmlURL = URL(fileURLWithPath: args[1])
+let pngURL = URL(fileURLWithPath: args[2])
+
+final class Exporter: NSObject, WKNavigationDelegate {
+    let webView: WKWebView
+    let pngURL: URL
+    init(pngURL: URL) {
+        let config = WKWebViewConfiguration()
+        self.webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 860, height: 600), configuration: config)
+        self.pngURL = pngURL
+        super.init()
+        self.webView.navigationDelegate = self
+    }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        let js = "(function(){var c=document.querySelector('.page');return c?Math.ceil(c.getBoundingClientRect().height+56):Math.ceil(document.documentElement.scrollHeight);})()"
+        webView.evaluateJavaScript(js) { val, _ in
+            let rawH = (val as? NSNumber)?.doubleValue ?? 1200.0
+            let h = min(max(rawH, 320.0), 16384.0)
+            webView.frame = NSRect(x: 0, y: 0, width: 860, height: h)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                let cfg = WKSnapshotConfiguration()
+                cfg.rect = CGRect(x: 0, y: 0, width: 860, height: h)
+                cfg.snapshotWidth = NSNumber(value: h <= 8192.0 ? 1720 : 860)
+                webView.takeSnapshot(with: cfg) { image, error in
+                    guard let image = image,
+                          let tiff = image.tiffRepresentation,
+                          let rep = NSBitmapImageRep(data: tiff),
+                          let png = rep.representation(using: .png, properties: [:]) else {
+                        fputs("takeSnapshot failed: \(String(describing: error))\n", stderr)
+                        exit(1)
+                    }
+                    do {
+                        try png.write(to: self.pngURL)
+                        exit(0)
+                    } catch {
+                        fputs("write failed: \(error)\n", stderr)
+                        exit(1)
+                    }
+                }
+            }
+        }
+    }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        fputs("navigation failed: \(error)\n", stderr)
+        exit(1)
+    }
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.prohibited)
+let exporter = Exporter(pngURL: pngURL)
+exporter.webView.loadFileURL(htmlURL, allowingReadAccessTo: URL(fileURLWithPath: "/"))
+RunLoop.main.run(until: Date(timeIntervalSinceNow: 20))
+fputs("timed out\n", stderr)
+exit(1)
+"#;
+    let script_path = html_path
+        .parent()
+        .unwrap_or_else(|| Path::new("/tmp"))
+        .join("export_png.swift");
+    fs::write(&script_path, swift_src)?;
+    let mut cmd = Command::new("swift");
+    cmd.arg(&script_path).arg(html_path).arg(png_path);
+    let output = run_command_with_timeout(&mut cmd, PDF_BROWSER_TIMEOUT, t.err_image_timeout)?;
+    if output.status.success() && png_path.is_file() {
+        return Ok(());
+    }
+    Err(io::Error::other(if output.stderr.is_empty() {
+        t.err_image_failed.to_owned()
+    } else {
+        output.stderr
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,6 +844,33 @@ mod tests {
         assert!(
             bytes.len() > 2_048,
             "PDF unexpectedly small: {} bytes",
+            bytes.len()
+        );
+    }
+
+    #[test]
+    fn headless_long_image_export_generates_valid_png_when_browser_available() {
+        if find_chromium_binary().is_none() {
+            return;
+        }
+        let md = "# MarkVerse 长图导出测试\n\n支持 **加粗**、$E=mc^2$ 与流程图：\n\n```mermaid\ngraph LR\nA[编写] --> B[导出长图]\n```\n";
+        let palette = super::super::theme::THEME_FAMILIES[0].light;
+        let html = build_long_image_html("demo.md", md, ExportTheme::default(), palette, None);
+        let dir = std::env::temp_dir().join(format!("markverse-img-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let png = dir.join("out.png");
+        let _ = fs::remove_file(&png);
+        let res = export_image_to_path(&html, &png, UiLanguage::ZhCn);
+        let bytes = fs::read(&png).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(res.is_ok(), "long image export failed: {res:?}");
+        assert!(
+            bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "missing PNG magic header"
+        );
+        assert!(
+            bytes.len() > 4_096,
+            "PNG unexpectedly small: {} bytes",
             bytes.len()
         );
     }

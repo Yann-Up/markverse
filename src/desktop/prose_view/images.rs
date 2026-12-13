@@ -631,12 +631,10 @@ pub(in crate::desktop) fn render_image_card(
                     .text_color(rgb(p.ink))
                     .child(caption),
             )
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(rgb(p.muted))
-                    .child(crate::i18n::current().img_loading_remote),
-            )
+            .child(crate::desktop::ui::UiLoading::inline(
+                crate::i18n::current().img_loading_remote,
+                p,
+            ))
             .into_any_element()
     } else if remote_disabled {
         let fetch_url = src.clone();

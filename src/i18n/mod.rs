@@ -113,6 +113,7 @@ define_strings!(
     menu_export,
     menu_export_html,
     menu_export_pdf,
+    menu_export_image,
     pdf_export_title,
     pdf_export_subtitle,
     pdf_page_size,
@@ -302,6 +303,7 @@ define_strings!(
     cmd_enable_typewriter,
     cmd_insert_image,
     cmd_export_pdf,
+    cmd_export_image,
     cmd_print_browser,
     cmd_close_ai_drawer,
     cmd_open_ai_drawer,
@@ -960,6 +962,10 @@ define_strings!(
     err_pdf_temp_url,
     err_pdf_timeout,
     err_pdf_failed,
+    err_image_timeout,
+    err_image_failed,
+    notice_exporting_image,
+    notice_copied_long_image,
     err_pdf_file_in_use,
     err_recovery_no_dir,
     err_recovery_closing,
@@ -1699,6 +1705,26 @@ impl I18n {
             UiLanguage::En => format!("Failed to export HTML: {err}"),
             UiLanguage::Ja => format!("HTML の書き出しに失敗しました：{err}"),
             UiLanguage::Ko => format!("HTML 내보내기 실패: {err}"),
+        }
+    }
+
+    pub fn exported_image(self, name: &str) -> String {
+        match self.0 {
+            UiLanguage::ZhCn => format!("已导出长图：{name}"),
+            UiLanguage::ZhTw => format!("已匯出長圖：{name}"),
+            UiLanguage::En => format!("Exported image: {name}"),
+            UiLanguage::Ja => format!("画像を書き出しました：{name}"),
+            UiLanguage::Ko => format!("이미지 내보내기 완료: {name}"),
+        }
+    }
+
+    pub fn export_image_failed(self, err: &str) -> String {
+        match self.0 {
+            UiLanguage::ZhCn => format!("导出长图失败：{err}"),
+            UiLanguage::ZhTw => format!("匯出長圖失敗：{err}"),
+            UiLanguage::En => format!("Failed to export image: {err}"),
+            UiLanguage::Ja => format!("画像の書き出しに失敗しました：{err}"),
+            UiLanguage::Ko => format!("이미지 내보내기 실패: {err}"),
         }
     }
 

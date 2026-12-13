@@ -116,6 +116,7 @@ pub(in crate::desktop) enum Panel {
     Lightbox(crate::desktop::writer::LightboxContent),
     UpdateCenter,
     ExportPdf,
+    ExportImage,
     ImageUploadFailed {
         error: String,
         tab_id: usize,
@@ -186,6 +187,17 @@ pub(in crate::desktop) struct UpdateUiState {
     pub error: Option<String>,
     pub download: UpdateDownloadState,
     pub download_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+pub(in crate::desktop) enum ExportImageState {
+    Rendering,
+    Ready {
+        bytes: Arc<Vec<u8>>,
+        image: Arc<gpui_kit::Image>,
+        width: u32,
+        height: u32,
+    },
+    Error(String),
 }
 
 pub struct Workbench {
@@ -360,6 +372,11 @@ pub struct Workbench {
     pub(in crate::desktop) quit_after_close: bool,
     pub(in crate::desktop) pending_update_install: Option<(String, PathBuf)>,
     pub(in crate::desktop) pdf_export_config: crate::export::PdfExportConfig,
+    pub(in crate::desktop) export_image_state: Option<ExportImageState>,
+    pub(in crate::desktop) export_image_light_card: bool,
+    pub(in crate::desktop) export_image_gen: u64,
+    pub(in crate::desktop) export_image_title: String,
+    pub(in crate::desktop) export_image_dir: Option<PathBuf>,
     pub(in crate::desktop) view_export_submenu: bool,
     pub(in crate::desktop) pending_failed_image: Option<crate::media::ImagePayload>,
     _checkpoint: Task<()>,
@@ -1030,6 +1047,11 @@ impl Workbench {
             quit_after_close: false,
             pending_update_install: None,
             pdf_export_config: crate::export::PdfExportConfig::default(),
+            export_image_state: None,
+            export_image_light_card: false,
+            export_image_gen: 0,
+            export_image_title: String::new(),
+            export_image_dir: None,
             view_export_submenu: false,
             pending_failed_image: None,
             _checkpoint: cx.spawn_in(window, async move |this, c| {
