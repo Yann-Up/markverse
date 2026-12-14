@@ -251,10 +251,14 @@ impl Workbench {
         self.panel_highlight = None;
         self.view_export_submenu = false;
         let is_settings = matches!(panel, Panel::Appearance);
+        let is_recent_folders = matches!(panel, Panel::RecentFolders);
         let should_probe = matches!(panel, Panel::ShortcutsHelp | Panel::Appearance);
         self.panel = Some(panel);
         if should_probe {
             self.refresh_occupied_shortcuts();
+        }
+        if is_recent_folders {
+            self.prune_missing_recent_folders(c);
         }
         if is_settings && !self.ephemeral {
             self.load_s3_secret(w, c);

@@ -36,6 +36,95 @@ fn recent_key_matches_path(entry_key: &str, target_key: &str) -> bool {
         && entry_key.as_bytes().get(trimmed.len()) == Some(&(sep as u8))
 }
 
+fn record_recent_folder(folders: &mut Vec<String>, raw_path: &str, move_to_front: bool) -> bool {
+    let clean = super::normalize_recent_path(raw_path);
+    if clean.is_empty() {
+        return false;
+    }
+    let target_key = super::recent_path_key(&clean);
+    let existing_idx = folders
+        .iter()
+        .position(|p| super::recent_path_key(p) == target_key);
+    if existing_idx.is_some() && !move_to_front {
+        return false;
+    }
+    if existing_idx == Some(0) && folders.first().is_some_and(|p| p == &clean) {
+        return false;
+    }
+    folders.retain(|p| super::recent_path_key(p) != target_key);
+    folders.insert(0, clean);
+    *folders = super::dedup_recent_paths(std::mem::take(folders), 20);
+    true
+}
+
+fn remove_recent_folder_entries(
+    folders: &mut Vec<String>,
+    raw_path: &str,
+    include_descendants: bool,
+) -> bool {
+    let clean = super::normalize_recent_path(raw_path);
+    if clean.is_empty() {
+        return false;
+    }
+    let target_key = super::recent_path_key(&clean);
+    let before = folders.len();
+    folders.retain(|p| {
+        let key = super::recent_path_key(p);
+        if include_descendants {
+            !recent_key_matches_path(&key, &target_key)
+        } else {
+            key != target_key
+        }
+    });
+    folders.len() != before
+}
+
+fn update_recent_folders_on_rename(
+    folders: &mut Vec<String>,
+    old_raw: &str,
+    new_raw: &str,
+) -> bool {
+    let clean_old = super::normalize_recent_path(old_raw);
+    let clean_new = super::normalize_recent_path(new_raw);
+    if clean_old.is_empty() || clean_new.is_empty() {
+        return false;
+    }
+    let old_key = super::recent_path_key(&clean_old);
+    let sep = if cfg!(target_os = "windows") {
+        '\\'
+    } else {
+        '/'
+    };
+    let old_trimmed = old_key.trim_end_matches(sep);
+    let new_trimmed = clean_new.trim_end_matches(sep);
+    let mut changed = false;
+    let mut updated = Vec::with_capacity(folders.len());
+    for entry in std::mem::take(folders) {
+        let clean_entry = super::normalize_recent_path(&entry);
+        let entry_key = super::recent_path_key(&clean_entry);
+        if entry_key == old_key {
+            updated.push(clean_new.clone());
+            changed = true;
+        } else if recent_key_matches_path(&entry_key, &old_key) {
+            let norm_entry = if cfg!(target_os = "windows") {
+                clean_entry.replace('/', "\\")
+            } else {
+                clean_entry
+            };
+            if let Some(suffix) = norm_entry.get(old_trimmed.len()..) {
+                updated.push(format!("{new_trimmed}{suffix}"));
+                changed = true;
+            } else {
+                updated.push(entry);
+            }
+        } else {
+            updated.push(entry);
+        }
+    }
+    *folders = super::dedup_recent_paths(updated, 20);
+    changed
+}
+
 impl Workbench {
     pub(super) fn session_changed(&mut self) {
         if self.ephemeral || self.restoring {
@@ -83,6 +172,99 @@ impl Workbench {
             c.add_recent_document(Path::new(&clean));
             super::sync_os_jump_list(&self.recent, self.prefs.language, c);
         }
+    }
+    pub(super) fn remember_folder(&mut self, path: &Path, move_to_front: bool) {
+        if record_recent_folder(
+            &mut self.recent_folders,
+            &path.to_string_lossy(),
+            move_to_front,
+        ) {
+            self.session_changed();
+        }
+    }
+    pub(super) fn forget_recent_folder(&mut self, path: &Path, c: &mut Context<Self>) {
+        self.forget_recent_folder_inner(path, false, c);
+    }
+    pub(super) fn forget_recent_folder_tree(&mut self, path: &Path, c: &mut Context<Self>) {
+        self.forget_recent_folder_inner(path, true, c);
+    }
+    fn forget_recent_folder_inner(
+        &mut self,
+        path: &Path,
+        include_descendants: bool,
+        c: &mut Context<Self>,
+    ) {
+        let changed = remove_recent_folder_entries(
+            &mut self.recent_folders,
+            &path.to_string_lossy(),
+            include_descendants,
+        );
+        if changed {
+            if matches!(self.panel, Some(Panel::RecentFolders)) {
+                self.panel_highlight = self.panel_highlight.and_then(|idx| {
+                    (!self.recent_folders.is_empty())
+                        .then(|| idx.min(self.recent_folders.len() - 1))
+                });
+            }
+            self.session_changed();
+            c.notify();
+        }
+    }
+    pub(super) fn clear_recent_folders(&mut self, c: &mut Context<Self>) {
+        if self.recent_folders.is_empty() {
+            return;
+        }
+        self.recent_folders.clear();
+        if matches!(self.panel, Some(Panel::RecentFolders)) {
+            self.panel_highlight = None;
+        }
+        self.session_changed();
+        c.notify();
+    }
+    pub(super) fn rename_recent_folder(
+        &mut self,
+        old_path: &Path,
+        new_path: &Path,
+        c: &mut Context<Self>,
+    ) {
+        let changed = update_recent_folders_on_rename(
+            &mut self.recent_folders,
+            &old_path.to_string_lossy(),
+            &new_path.to_string_lossy(),
+        );
+        if changed {
+            self.session_changed();
+            c.notify();
+        }
+    }
+    pub(super) fn prune_missing_recent_folders(&mut self, c: &mut Context<Self>) {
+        if self.ephemeral || self.recent_folders.is_empty() {
+            return;
+        }
+        let snapshot = self.recent_folders.clone();
+        let worker = c.background_executor().spawn(async move {
+            snapshot
+                .into_iter()
+                .filter(|raw| !Path::new(raw).is_dir())
+                .map(|raw| super::recent_path_key(&raw))
+                .collect::<HashSet<String>>()
+        });
+        c.spawn(async move |this, c| {
+            let missing = worker.await;
+            if missing.is_empty() {
+                return;
+            }
+            let _ = this.update(c, |s, c| {
+                let before = s.recent_folders.len();
+                s.recent_folders
+                    .retain(|p| !missing.contains(&super::recent_path_key(p)));
+                if s.recent_folders.len() != before {
+                    s.session_changed();
+                    c.notify();
+                }
+            });
+        })
+        .detach();
     }
     pub(super) fn forget_recent(&mut self, path: &Path, c: &mut Context<Self>) {
         let clean = super::normalize_recent_path(&path.to_string_lossy());
@@ -213,6 +395,7 @@ impl Workbench {
             });
             session::Journal::load_with_fallback(path, previous).map(|(journal, mut state)| {
                 state.recent.retain(|p| Path::new(p).is_file());
+                state.recent_folders.retain(|p| Path::new(p).is_dir());
                 let mut restored = Vec::new();
                 let mut skipped_missing = 0usize;
                 for doc in state.documents.iter().cloned() {
@@ -251,6 +434,7 @@ impl Workbench {
                             s.tabs.clear();
                         }
                         s.recent = super::dedup_recent_paths(state.recent, 20);
+                        s.recent_folders = super::dedup_recent_paths(state.recent_folders, 20);
                         let live_keys: HashSet<String> =
                             s.recent.iter().map(|p| super::recent_path_key(p)).collect();
                         s.recent_viewed_at = state
@@ -465,6 +649,7 @@ impl Workbench {
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            recent_folders: self.recent_folders.clone(),
             sidebar: self.sidebar,
             outline: self.outline,
             ..Session::default()
@@ -759,7 +944,10 @@ fn checkpoint_draft_sources(
 
 #[cfg(test)]
 mod tests {
-    use super::checkpoint_draft_sources;
+    use super::{
+        checkpoint_draft_sources, record_recent_folder, remove_recent_folder_entries,
+        update_recent_folders_on_rename,
+    };
 
     #[test]
     fn clean_file_backed_tabs_omit_full_text_from_recovery_checkpoint() {
@@ -778,5 +966,82 @@ mod tests {
             checkpoint_draft_sources(false, false, "scratch", ""),
             ("scratch".into(), String::new())
         );
+    }
+
+    #[test]
+    fn record_recent_folder_deduplicates_moves_to_front_and_caps_at_20() {
+        let mut folders = Vec::new();
+        assert!(record_recent_folder(&mut folders, "/work/a", true));
+        assert!(record_recent_folder(&mut folders, "/work/b", true));
+        assert_eq!(folders, vec!["/work/b", "/work/a"]);
+
+        // Quiet refresh preserves existing ordering
+        assert!(!record_recent_folder(&mut folders, "/work/a", false));
+        assert_eq!(folders, vec!["/work/b", "/work/a"]);
+
+        // Explicit open promotes to front
+        assert!(record_recent_folder(&mut folders, "/work/a", true));
+        assert_eq!(folders, vec!["/work/a", "/work/b"]);
+
+        // Already at front is a no-op
+        assert!(!record_recent_folder(&mut folders, "/work/a", true));
+
+        // Capped at 20 entries
+        for i in 0..25 {
+            record_recent_folder(&mut folders, &format!("/work/dir-{i}"), true);
+        }
+        assert_eq!(folders.len(), 20);
+        assert_eq!(folders[0], "/work/dir-24");
+    }
+
+    #[test]
+    fn remove_recent_folder_keeps_subfolders_unless_tree_delete() {
+        let (parent, child, sibling) = if cfg!(target_os = "windows") {
+            (r"D:\Work", r"D:\Work\notes", r"D:\Work2")
+        } else {
+            ("/work", "/work/notes", "/work2")
+        };
+        let mut folders = vec![parent.to_owned(), child.to_owned(), sibling.to_owned()];
+
+        // Single-entry removal from menu must NOT wipe child folder entries
+        assert!(remove_recent_folder_entries(&mut folders, parent, false));
+        assert_eq!(folders, vec![child, sibling]);
+
+        // Tree removal (when parent deleted on disk) removes parent and child, keeps sibling
+        let mut folders_tree = vec![parent.to_owned(), child.to_owned(), sibling.to_owned()];
+        assert!(remove_recent_folder_entries(
+            &mut folders_tree,
+            parent,
+            true
+        ));
+        assert_eq!(folders_tree, vec![sibling]);
+    }
+
+    #[test]
+    fn rename_recent_folder_updates_exact_and_descendants_without_touching_prefix_siblings() {
+        let (old_dir, old_sub, sibling, new_dir, new_sub) = if cfg!(target_os = "windows") {
+            (
+                r"D:\Work\docs",
+                r"D:\Work\docs\nested",
+                r"D:\Work\docs2",
+                r"D:\Work\handbook",
+                r"D:\Work\handbook\nested",
+            )
+        } else {
+            (
+                "/work/docs",
+                "/work/docs/nested",
+                "/work/docs2",
+                "/work/handbook",
+                "/work/handbook/nested",
+            )
+        };
+        let mut folders = vec![old_dir.to_owned(), old_sub.to_owned(), sibling.to_owned()];
+        assert!(update_recent_folders_on_rename(
+            &mut folders,
+            old_dir,
+            new_dir
+        ));
+        assert_eq!(folders, vec![new_dir, new_sub, sibling]);
     }
 }

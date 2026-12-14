@@ -2355,7 +2355,10 @@ impl Workbench {
                     .child(entries)
                     .vertical_scrollbar(&self.sidebar_scroll),
             )
-            .child(
+            .child({
+                let t = crate::i18n::t(self.prefs.language);
+                let history_open = matches!(self.panel, Some(Panel::RecentFolders));
+                let history_tip = t.recent_folders_tooltip;
                 div()
                     .px(px(8.))
                     .py(px(6.))
@@ -2364,11 +2367,15 @@ impl Workbench {
                         a: 0.72,
                         ..rgb(p.edge).into()
                     })
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
                     .child(
                         Button::new("open-folder")
                             .ghost()
                             .h(px(30.))
-                            .w_full()
+                            .flex_1()
+                            .min_w_0()
                             .px(px(8.))
                             .rounded(px(6.))
                             .justify_start()
@@ -2377,14 +2384,36 @@ impl Workbench {
                             .row(
                                 "folder",
                                 if self.folder.is_some() {
-                                    crate::i18n::t(self.prefs.language).change_folder
+                                    t.change_folder
                                 } else {
-                                    crate::i18n::t(self.prefs.language).open_folder_ellipsis
+                                    t.open_folder_ellipsis
                                 },
                             )
                             .on_click(cx.listener(|s, _, w, c| s.prompt_open(true, w, c))),
-                    ),
-            )
+                    )
+                    .child(
+                        Button::new("open-folder-history")
+                            .ghost()
+                            .size(px(30.))
+                            .flex_shrink_0()
+                            .rounded(px(6.))
+                            .selected(history_open)
+                            .text_color(rgb(if history_open { p.accent } else { p.muted }))
+                            .when(history_open, |b| {
+                                b.bg(p.accent_soft(if p.dark { 0.18 } else { 0.10 }))
+                            })
+                            .accessibility_label(history_tip)
+                            .tooltip(history_tip)
+                            .child(icon("history").with_size(px(14.5)))
+                            .on_click(cx.listener(|s, _, w, c| {
+                                if matches!(s.panel, Some(Panel::RecentFolders)) {
+                                    s.dismiss(w, c);
+                                } else {
+                                    s.show_panel(Panel::RecentFolders, w, c);
+                                }
+                            })),
+                    )
+            })
     }
 
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {

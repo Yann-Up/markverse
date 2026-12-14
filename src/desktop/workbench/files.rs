@@ -228,6 +228,7 @@ impl Workbench {
         let generation = self.folder_generation;
         self.loading = reveal;
         self.prune_missing_recent(c);
+        self.prune_missing_recent_folders(c);
         c.notify();
         let copy = path.clone();
         let prune_empty = self.prefs.prune_empty_dirs;
@@ -258,6 +259,7 @@ impl Workbench {
                             }
                         }
                         s.files = files;
+                        s.remember_folder(&path, reveal);
                         s.folder = Some(path);
                         if reveal {
                             s.sidebar = true;
@@ -266,6 +268,30 @@ impl Workbench {
                         s.session_changed();
                     }
                     Err(error) => {
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) {
+                            let req_key = crate::desktop::recent_path_key(&path.to_string_lossy());
+                            let was_recent = s
+                                .recent_folders
+                                .iter()
+                                .any(|p| crate::desktop::recent_path_key(p) == req_key);
+                            if was_recent {
+                                s.forget_recent_folder_tree(&path, c);
+                                let name = path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .filter(|n| !n.is_empty())
+                                    .unwrap_or_else(|| crate::storage::display_path(&path));
+                                s.notice = Some(
+                                    crate::i18n::t(s.prefs.language)
+                                        .notice_recent_folder_missing(&name),
+                                );
+                                c.notify();
+                                return;
+                            }
+                        }
                         if reveal {
                             s.show_panel(
                                 Panel::Error(
@@ -913,6 +939,7 @@ impl Workbench {
                         }
                     }
                     s.rename_recent(&old_path, &new_path, c);
+                    s.rename_recent_folder(&old_path, &new_path, c);
                     s.sync_ai_session_bound_doc_on_save(
                         renamed_tab_id.unwrap_or(usize::MAX),
                         Some(&old_path),
@@ -1107,6 +1134,7 @@ accent = "#88c0d0"
                         s.discard_close(idx, false, w, c);
                     }
                     s.forget_recent(&path, c);
+                    s.forget_recent_folder_tree(&path, c);
                     s.panel = None;
                     let fname = path.file_name().unwrap_or_default().to_string_lossy();
                     let t = crate::i18n::t(s.prefs.language);

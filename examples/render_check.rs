@@ -1386,6 +1386,47 @@ fn interactions(output: &str) {
             w.render_frame(c);
         }
         w.click(("file", 2usize), c);
+        // Verify bottom folder bar companion history button layout and upward popover
+        let open_folder_btn = w.find("open-folder").bounds();
+        let history_btn = w.find("open-folder-history").bounds();
+        assert!(
+            open_folder_btn.right() < history_btn.left(),
+            "open-folder ({:?}) and open-folder-history ({:?}) must not overlap",
+            open_folder_btn,
+            history_btn
+        );
+        assert!(
+            (f32::from(open_folder_btn.origin.y) - f32::from(history_btn.origin.y)).abs() < 1.5,
+            "open-folder and open-folder-history must sit on the same row"
+        );
+        w.click("open-folder-history", c);
+        w.render_frame(c);
+        let popover = w.find("panel-body").bounds();
+        assert!(
+            popover.bottom() <= history_btn.origin.y + px(2.),
+            "recent folders popover ({:?}) should open cleanly above folder bar ({:?})",
+            popover,
+            history_btn
+        );
+        assert!(
+            popover.origin.y >= px(40.),
+            "recent folders popover ({:?}) must not cover titlebar",
+            popover
+        );
+        assert!(
+            w.try_find("browse-other-folder").is_some(),
+            "recent folders popover should expose browse-other-folder action"
+        );
+        assert!(
+            w.try_find("clear-recent-folders").is_some(),
+            "recent folders popover should expose clear-recent-folders action"
+        );
+        w.press("escape", c);
+        w.render_frame(c);
+        assert!(
+            w.try_find("browse-other-folder").is_none(),
+            "escape should dismiss recent folders popover"
+        );
     })
     .unwrap();
     save_screenshot(&mut cx, handle, format!("{output}/sidebar-outline.png"));

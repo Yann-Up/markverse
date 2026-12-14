@@ -184,6 +184,12 @@ define_strings!(
     sidebar_recent,
     change_folder,
     open_folder_ellipsis,
+    recent_folders,
+    recent_folders_tooltip,
+    recent_folders_empty,
+    browse_other_folder,
+    clear_recent_folders,
+    remove_recent_folder,
     collapse_toc,
     expand_toc,
     collapse_section,
@@ -1477,6 +1483,20 @@ impl I18n {
             UiLanguage::En => format!("\"{name}\" no longer exists and was removed from Recents"),
             UiLanguage::Ja => format!("「{name}」は見つからないため、最近の項目から削除しました"),
             UiLanguage::Ko => format!("'{name}' 파일이 없어 최근 목록에서 제거했습니다"),
+        }
+    }
+
+    pub fn notice_recent_folder_missing(self, name: &str) -> String {
+        match self.0 {
+            UiLanguage::ZhCn => format!("文件夹「{name}」已不存在，已从历史记录中移除"),
+            UiLanguage::ZhTw => format!("資料夾「{name}」已不存在，已從歷史記錄中移除"),
+            UiLanguage::En => {
+                format!("Folder \"{name}\" no longer exists and was removed from history")
+            }
+            UiLanguage::Ja => {
+                format!("フォルダ「{name}」は見つからないため、履歴から削除しました")
+            }
+            UiLanguage::Ko => format!("폴더 '{name}'이(가) 없어 기록에서 제거했습니다"),
         }
     }
 

@@ -53,6 +53,12 @@ pub struct Session {
     pub recent_viewed_at: BTreeMap<String, i64>,
     #[serde(default)]
     pub folder: String,
+    #[serde(
+        default,
+        deserialize_with = "null_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub recent_folders: Vec<String>,
     #[serde(default = "yes")]
     pub sidebar: bool,
     #[serde(default)]
@@ -89,6 +95,7 @@ impl Default for Session {
             recent: vec![],
             recent_viewed_at: BTreeMap::new(),
             folder: String::new(),
+            recent_folders: vec![],
             sidebar: true,
             outline: false,
             reading: false,
@@ -116,12 +123,19 @@ impl Session {
         if self.schema != 2 {
             return Err(io::Error::other("不支持的恢复版本，已保留原文件"));
         }
-        if self.documents.len() > 100 || self.recent.len() > 20 || self.recent_viewed_at.len() > 20
+        if self.documents.len() > 100
+            || self.recent.len() > 20
+            || self.recent_viewed_at.len() > 20
+            || self.recent_folders.len() > 20
         {
             return Err(io::Error::other("恢复最多支持 100 篇文档和 20 个最近路径"));
         }
         if self.folder.contains('\0')
             || self.recent.iter().any(|p| p.is_empty() || p.contains('\0'))
+            || self
+                .recent_folders
+                .iter()
+                .any(|p| p.is_empty() || p.contains('\0'))
             || self
                 .recent_viewed_at
                 .iter()
@@ -434,5 +448,29 @@ mod tests {
         assert_eq!(restored_dirty.draft.source, "# Unsaved work\n");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_folders_round_trip_and_validate_bounds() {
+        let legacy = r#"{"schema":2,"documents":[],"active":"","recent":[],"folder":"/notes","sidebar":true,"outline":false}"#;
+        let mut parsed = Session::parse(legacy).unwrap();
+        assert!(parsed.recent_folders.is_empty());
+
+        parsed.recent_folders = vec!["/notes".into(), "/docs/work".into()];
+        let encoded = parsed.encode().unwrap();
+        let decoded = Session::parse(&encoded).unwrap();
+        assert_eq!(decoded.recent_folders, vec!["/notes", "/docs/work"]);
+
+        let mut too_many = decoded.clone();
+        too_many.recent_folders = (0..21).map(|i| format!("/dir/{i}")).collect();
+        assert!(too_many.validate().is_err());
+
+        let mut empty_entry = decoded.clone();
+        empty_entry.recent_folders = vec![String::new()];
+        assert!(empty_entry.validate().is_err());
+
+        let mut nul_entry = decoded;
+        nul_entry.recent_folders = vec!["/bad\0path".into()];
+        assert!(nul_entry.validate().is_err());
     }
 }

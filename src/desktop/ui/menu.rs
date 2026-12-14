@@ -62,6 +62,11 @@ impl UiMenu {
         self
     }
 
+    pub fn above(mut self) -> Self {
+        self.popover = self.popover.above();
+        self
+    }
+
     pub fn on_key_down(
         mut self,
         handler: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,

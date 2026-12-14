@@ -93,6 +93,7 @@ impl Workbench {
                     .map(|(idx, _)| idx)
                     .collect()
             }
+            Panel::RecentFolders => (0..self.recent_folders.len()).collect(),
             Panel::CommandPalette => (0..self.command_items(cx).len().min(40)).collect(),
             Panel::FolderSearch => (0..self.folder_search_results.len().min(80)).collect(),
             _ => Vec::new(),
@@ -373,6 +374,28 @@ impl Workbench {
                     let path = std::path::PathBuf::from(&self.recent[idx]);
                     self.panel = None;
                     self.open_path(path, w, c);
+                }
+            }
+            Panel::RecentFolders => {
+                let enabled = self.panel_enabled_indices(c);
+                let target = self
+                    .panel_highlight
+                    .filter(|idx| enabled.contains(idx))
+                    .or_else(|| enabled.first().copied());
+                if let Some(idx) = target.filter(|&i| i < self.recent_folders.len()) {
+                    let raw = self.recent_folders[idx].clone();
+                    let is_current = self.folder.as_ref().is_some_and(|cur| {
+                        super::recent_path_key(&cur.to_string_lossy())
+                            == super::recent_path_key(&raw)
+                    });
+                    if is_current {
+                        self.dismiss(w, c);
+                    } else {
+                        self.panel = None;
+                        self.panel_highlight = None;
+                        self.load_folder(std::path::PathBuf::from(raw), w, c);
+                        self.focus_writer(w, c);
+                    }
                 }
             }
             _ => {}
@@ -1600,6 +1623,208 @@ impl Workbench {
                         }
                         c.notify();
                     })),
+                )
+                .into_any_element()
+            }
+
+            Panel::RecentFolders => {
+                let t = crate::i18n::t(self.prefs.language);
+                let width = self.sidebar_width.clamp(288.0, 380.0);
+                let bottom_offset = if self.focus_mode { 50. } else { 74. };
+                let anchor = point(px(8.), viewport.height - px(bottom_offset));
+                let active_folder_key = self
+                    .folder
+                    .as_ref()
+                    .map(|f| super::recent_path_key(&f.to_string_lossy()));
+                let rm_tip = t.remove_recent_folder;
+                let mut rows = div()
+                    .id("recent-folders-list")
+                    .max_h(px(320.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.));
+
+                for (index, raw_path) in self.recent_folders.iter().enumerate() {
+                    let path = std::path::PathBuf::from(raw_path);
+                    let open_path = path.clone();
+                    let rm_path = path.clone();
+                    let full_display = crate::storage::display_path(&path);
+                    let folder_name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| full_display.clone());
+                    let parent_hint = path
+                        .parent()
+                        .map(crate::storage::display_path)
+                        .filter(|s| !s.is_empty());
+                    let is_active = active_folder_key.as_deref()
+                        == Some(super::recent_path_key(raw_path).as_str());
+                    let is_hl = highlighted == Some(index);
+                    let row_bg: Hsla = if is_active {
+                        p.accent_soft(if p.dark { 0.14 } else { 0.08 })
+                    } else if is_hl {
+                        rgb(p.hover).into()
+                    } else {
+                        transparent_black()
+                    };
+                    let hover_bg: Hsla = if is_active {
+                        p.accent_soft(if p.dark { 0.20 } else { 0.12 })
+                    } else {
+                        rgb(p.hover).into()
+                    };
+                    let hover_cb = hover_sync(index);
+                    let tip_full = full_display.clone();
+                    rows = rows.child(
+                        div()
+                            .id(("recent-folder-row", index))
+                            .test_support()
+                            .w_full()
+                            .min_h(px(if parent_hint.is_some() { 42. } else { 34. }))
+                            .px(px(8.))
+                            .py(px(5.))
+                            .rounded(px(7.))
+                            .bg(row_bg)
+                            .hover(move |s| s.bg(hover_bg))
+                            .active(move |s| s.bg(rgb(p.pressed)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .on_hover(move |h, w, c| hover_cb(h, w, c))
+                            .on_click(cx.listener(move |s, _, w, c| {
+                                if is_active {
+                                    s.dismiss(w, c);
+                                } else {
+                                    s.panel = None;
+                                    s.panel_highlight = None;
+                                    s.load_folder(open_path.clone(), w, c);
+                                    s.focus_writer(w, c);
+                                }
+                            }))
+                            .tooltip(move |w, c| {
+                                gpui_kit::component::tooltip::Tooltip::new(tip_full.clone())
+                                    .build(w, c)
+                            })
+                            .child(
+                                div()
+                                    .size(px(15.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(rgb(if is_active || is_hl {
+                                        p.accent
+                                    } else {
+                                        p.muted
+                                    }))
+                                    .child(
+                                        icon(if is_active { "check" } else { "folder" })
+                                            .with_size(px(14.5)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.5))
+                                            .font_weight(if is_active {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(rgb(p.ink))
+                                            .child(folder_name),
+                                    )
+                                    .when_some(parent_hint, |d, parent| {
+                                        d.child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(p.muted))
+                                                .child(parent),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id(("forget-recent-folder", index))
+                                    .size(px(22.))
+                                    .flex_shrink_0()
+                                    .rounded(px(5.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(rgb(if is_hl { p.ink } else { p.muted }))
+                                    .hover(move |s| s.bg(rgb(p.pressed)).text_color(rgb(p.ink)))
+                                    .tooltip(move |w, c| {
+                                        gpui_kit::component::tooltip::Tooltip::new(rm_tip)
+                                            .build(w, c)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, c| {
+                                        c.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |s, _, _, c| {
+                                        c.stop_propagation();
+                                        s.forget_recent_folder(&rm_path, c);
+                                    }))
+                                    .child(icon("close").with_size(px(11.5))),
+                            ),
+                    );
+                }
+
+                if self.recent_folders.is_empty() {
+                    rows = rows.child(
+                        div()
+                            .py(px(18.))
+                            .px(px(10.))
+                            .text_size(px(12.5))
+                            .text_color(rgb(p.muted))
+                            .child(t.recent_folders_empty),
+                    );
+                }
+
+                UiMenu::new(
+                    t.recent_folders,
+                    p,
+                    anchor,
+                    width,
+                    self.panel_focus.clone(),
+                    progress,
+                    interactive,
+                    make_dismiss(),
+                )
+                .above()
+                .on_key_down(make_menu_keys(true))
+                .child(rows)
+                .separator(p)
+                .child(
+                    UiMenuRow::new("browse-other-folder", t.browse_other_folder, p)
+                        .compact()
+                        .icon("folder")
+                        .on_click(cx.listener(|s, _, w, c| {
+                            s.panel = None;
+                            s.prompt_open(true, w, c);
+                        })),
+                )
+                .child(
+                    UiMenuRow::new("clear-recent-folders", t.clear_recent_folders, p)
+                        .compact()
+                        .icon("recovery")
+                        .danger(!self.recent_folders.is_empty())
+                        .disabled(self.recent_folders.is_empty())
+                        .on_click(cx.listener(|s, _, _, c| {
+                            s.clear_recent_folders(c);
+                        })),
                 )
                 .into_any_element()
             }

@@ -99,6 +99,7 @@ pub(in crate::desktop) enum Panel {
     Error(String),
     Exit,
     Recent,
+    RecentFolders,
     Tabs,
     Document(usize),
     Reload {
@@ -378,6 +379,7 @@ pub struct Workbench {
     pub(in crate::desktop) session_first_change: Option<std::time::Instant>,
     pub(in crate::desktop) session_last_change: std::time::Instant,
     pub(in crate::desktop) recent: Vec<String>,
+    pub(in crate::desktop) recent_folders: Vec<String>,
     /// Map from canonicalized `recent_path_key` to Unix epoch seconds when the document was last viewed.
     pub(in crate::desktop) recent_viewed_at: std::collections::BTreeMap<String, i64>,
     pub(in crate::desktop) last_window_title: String,
@@ -1096,6 +1098,7 @@ impl Workbench {
             session_first_change: None,
             session_last_change: std::time::Instant::now(),
             recent: vec![],
+            recent_folders: vec![],
             recent_viewed_at: std::collections::BTreeMap::new(),
             last_window_title: String::new(),
             last_window_edited: None,
@@ -1156,6 +1159,7 @@ impl Workbench {
             if w.is_window_active() {
                 super::register_workbench_window(w.window_handle(), c.weak_entity());
                 s.prune_missing_recent(c);
+                s.prune_missing_recent_folders(c);
             } else if s.prefs.autosave_on_blur && !s.ephemeral {
                 s.autosave_dirty_tabs(w, c);
             }

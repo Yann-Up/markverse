@@ -26,6 +26,24 @@ pub(crate) fn clamp_popover_origin(
     )
 }
 
+/// Computes `(left, bottom_inset, max_height)` for a popover anchored above `anchor.y`.
+pub(crate) fn clamp_popover_above(
+    anchor: Point<Pixels>,
+    width: f32,
+    viewport: Size<Pixels>,
+) -> (Pixels, Pixels, Pixels) {
+    let vw = f32::from(viewport.width);
+    let vh = f32::from(viewport.height);
+    let max_x = (vw - width - 8.0).max(8.0);
+    let left = f32::from(anchor.x).clamp(8.0, max_x);
+    let min_bottom_y = (48.0 + 80.0_f32).min(vh);
+    let max_bottom_y = (vh - 12.0).max(min_bottom_y);
+    let bottom_y = f32::from(anchor.y).clamp(min_bottom_y, max_bottom_y);
+    let bottom_inset = (vh - bottom_y).max(12.0);
+    let max_height = (bottom_y - 48.0).max(80.0);
+    (px(left), px(bottom_inset), px(max_height))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DialogTone {
     Neutral,
@@ -377,6 +395,7 @@ pub(crate) struct UiPopover {
     show_header: bool,
     palette: Palette,
     anchor: Point<Pixels>,
+    anchor_above: bool,
     width: f32,
     min_bottom_margin: f32,
     compact: bool,
@@ -406,6 +425,7 @@ impl UiPopover {
             show_header: true,
             palette,
             anchor,
+            anchor_above: false,
             width,
             min_bottom_margin: 248.0,
             compact: false,
@@ -426,6 +446,12 @@ impl UiPopover {
 
     pub fn compact(mut self) -> Self {
         self.compact = true;
+        self
+    }
+
+    /// Anchor the popover's bottom edge at `anchor.y` so it opens upward cleanly.
+    pub fn above(mut self) -> Self {
+        self.anchor_above = true;
         self
     }
 
@@ -455,13 +481,25 @@ impl RenderOnce for UiPopover {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = self.palette;
         let viewport = window.viewport_size();
-        let clamped =
-            clamp_popover_origin(self.anchor, self.width, self.min_bottom_margin, viewport);
-        let max_height = (viewport.height - clamped.y - px(32.)).max(px(160.));
-        let shift = if cx.reduce_motion() {
-            0.0_f32
+        let (left, top_or_bottom, max_height, shift) = if self.anchor_above {
+            let (left, bottom_inset, max_height) =
+                clamp_popover_above(self.anchor, self.width, viewport);
+            let shift = if cx.reduce_motion() {
+                0.0_f32
+            } else {
+                (1.0 - self.progress) * if self.interactive { 4.0 } else { 2.0 }
+            };
+            (left, bottom_inset, max_height, shift)
         } else {
-            (1.0 - self.progress) * if self.interactive { -4.0 } else { -2.0 }
+            let clamped =
+                clamp_popover_origin(self.anchor, self.width, self.min_bottom_margin, viewport);
+            let max_height = (viewport.height - clamped.y - px(32.)).max(px(160.));
+            let shift = if cx.reduce_motion() {
+                0.0_f32
+            } else {
+                (1.0 - self.progress) * if self.interactive { -4.0 } else { -2.0 }
+            };
+            (clamped.x, clamped.y, max_height, shift)
         };
 
         let close_cb = self.on_dismiss.clone();
@@ -492,8 +530,9 @@ impl RenderOnce for UiPopover {
         let card = div()
             .id("panel-body")
             .absolute()
-            .left(clamped.x)
-            .top(clamped.y + px(shift))
+            .left(left)
+            .when(self.anchor_above, |d| d.bottom(top_or_bottom - px(shift)))
+            .when(!self.anchor_above, |d| d.top(top_or_bottom + px(shift)))
             .w(px(self.width))
             .max_h(max_height)
             .overflow_y_scroll()
@@ -570,7 +609,7 @@ impl RenderOnce for UiPopover {
 
 #[cfg(test)]
 mod tests {
-    use super::clamp_popover_origin;
+    use super::{clamp_popover_above, clamp_popover_origin};
     use gpui_kit::{point, px, size};
 
     #[::core::prelude::v1::test]
@@ -585,5 +624,31 @@ mod tests {
         let top_left = clamp_popover_origin(point(px(-20.), px(10.)), 208.0, 248.0, viewport);
         assert_eq!(top_left.x, px(8.0));
         assert_eq!(top_left.y, px(48.0));
+    }
+
+    #[::core::prelude::v1::test]
+    fn popover_above_anchors_bottom_and_respects_titlebar_clearance() {
+        let viewport = size(px(960.), px(640.));
+        let (left, bottom_inset, max_height) =
+            clamp_popover_above(point(px(8.), px(566.)), 320.0, viewport);
+        assert_eq!(left, px(8.0));
+        assert_eq!(bottom_inset, px(74.0));
+        assert_eq!(max_height, px(518.0));
+
+        // Horizontal clamping on far right and minimum bottom margin near window floor
+        let (clamped_left, clamped_bottom, _) =
+            clamp_popover_above(point(px(900.), px(639.)), 320.0, viewport);
+        assert_eq!(clamped_left, px(632.0));
+        assert_eq!(clamped_bottom, px(12.0));
+
+        // Short viewport still keeps popover top edge clear of the 48px titlebar band
+        let short_vp = size(px(640.), px(220.));
+        let (_, short_bottom, short_max_h) =
+            clamp_popover_above(point(px(8.), px(150.)), 320.0, short_vp);
+        assert_eq!(short_bottom, px(70.0));
+        assert_eq!(short_max_h, px(102.0));
+        assert!(
+            f32::from(short_vp.height) - f32::from(short_bottom) - f32::from(short_max_h) >= 48.0
+        );
     }
 }
