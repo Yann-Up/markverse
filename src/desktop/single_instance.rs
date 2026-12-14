@@ -8,9 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::hash_map::RandomState,
     fs,
-    hash::{BuildHasher, Hasher},
     io::{BufRead, BufReader, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
@@ -19,7 +17,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime},
 };
 
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
@@ -88,18 +86,9 @@ fn state_dir_path() -> Option<PathBuf> {
 }
 
 fn generate_token() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    let mut h1 = RandomState::new().build_hasher();
-    h1.write_u128(nanos);
-    h1.write_u32(pid);
-    let mut h2 = RandomState::new().build_hasher();
-    h2.write_u32(pid);
-    h2.write_u128(nanos.rotate_left(37));
-    format!("{:016x}{:016x}", h1.finish(), h2.finish())
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("OS CSPRNG unavailable for single-instance token");
+    hex::encode(bytes)
 }
 
 fn is_lock_stale(lock_file: &Path, stale_after: Duration) -> bool {
@@ -298,7 +287,7 @@ mod tests {
 
     fn unique_test_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+            .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(

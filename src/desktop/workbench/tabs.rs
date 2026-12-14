@@ -177,6 +177,8 @@ impl Workbench {
             saving: false,
             recovered: false,
             conflict: false,
+            external_disk_change: None,
+            external_last_meta: None,
             autosave_failed_rev: None,
             _subscription: sub,
         });

@@ -144,6 +144,27 @@ impl ImagePayload {
 }
 
 /// Document & runtime context needed to resolve relative asset paths safely.
+static MEDIA_LANG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_media_language(lang: crate::preferences::UiLanguage) {
+    let code = match lang {
+        crate::preferences::UiLanguage::ZhCn => 0,
+        crate::preferences::UiLanguage::ZhTw => 1,
+        crate::preferences::UiLanguage::En => 2,
+        crate::preferences::UiLanguage::Ja => 3,
+        crate::preferences::UiLanguage::Ko => 4,
+    };
+    MEDIA_LANG.store(code, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn media_is_zh() -> bool {
+    matches!(MEDIA_LANG.load(std::sync::atomic::Ordering::Relaxed), 0 | 1)
+}
+
+pub(crate) fn msg_zh_en<'a>(zh: &'a str, en: &'a str) -> &'a str {
+    if media_is_zh() { zh } else { en }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StoreContext {
     pub doc_path: Option<PathBuf>,
@@ -450,7 +471,7 @@ impl MediaManager {
         ctx: &StoreContext,
     ) -> Result<StoredImage, String> {
         if payload.bytes.is_empty() {
-            return Err("图片数据为空".into());
+            return Err(msg_zh_en("图片数据为空", "Image payload is empty").into());
         }
         if payload.bytes.len() > MAX_IMAGE_BYTES {
             return Err("图片体积超过 20 MB 上限，请压缩后再插入".into());

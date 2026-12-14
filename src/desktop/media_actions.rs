@@ -223,6 +223,7 @@ impl Workbench {
         if self.s3_probe_busy {
             return;
         }
+        crate::media::set_media_language(self.prefs.language);
         self.persist_s3_secret(c);
         self.s3_probe_busy = true;
         self.s3_probe_status = None;
@@ -253,6 +254,7 @@ impl Workbench {
         if self.picgo_probe_busy {
             return;
         }
+        crate::media::set_media_language(self.prefs.language);
         self.picgo_probe_busy = true;
         self.picgo_probe_status = None;
         self.font_picker = None;

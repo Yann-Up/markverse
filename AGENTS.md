@@ -7,7 +7,7 @@ MarkVerse is a local-first Markdown editor written entirely in Rust with GPUI Ki
 - `document` owns canonical UTF-8 Markdown, source selection, undo/redo and composition staging. Snapshots exclude preedit.
 - `markdown`, `projection`, `editing` discover parser-confirmed ranges and turn source-mode editing into source transactions; `prose_engine` / `rich_editor` drive visual editing with block-level source splicing so untouched blocks stay byte-identical and edited blocks preserve marker spelling, info suffixes and line endings.
 - `desktop/` owns GPUI views, native input, workbench, navigation and recovery coordination. Confirm APIs against pinned dependency source.
-- `storage` owns bounded reads and guarded file writes. Run I/O on workers; reject stale reloads. Save-as never overwrites an existing destination.
+- `storage` owns bounded reads and guarded file writes. Run I/O on workers; reject stale reloads. Programmatic creates never overwrite; explicit OS Save-As uses atomic temp-file → fsync → rename after OS overwrite confirmation.
 - `session` owns bounded, versioned, ordered checkpoints. Recovery never writes user documents; unknown journals and changed originals must remain intact. Clean file-backed tabs omit full text from the journal and reload from disk.
 - `preferences` owns bounded settings; retain persisted theme IDs and serialize writes.
 - `ai` owns optional BYOK writing assistance (disabled by default), local conversation history, and read-only workspace tools (allowlisted text extensions only; hidden/dotfile paths blocked except `.markverse/`; disk tools active only when a folder is explicitly opened; HTTP redirects disabled).

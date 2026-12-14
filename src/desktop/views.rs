@@ -1492,25 +1492,21 @@ impl Workbench {
                                 FontWeight::NORMAL
                             })
                             .text_color(rgb(fg_hex))
-                            .when(has_subfolders, |d| {
-                                if directory {
-                                    d.child(
-                                        div()
-                                            .size(px(14.))
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_color(rgb(p.muted))
-                                            .child(SpringChevron::new(
-                                                ("folder-chev", index),
-                                                is_open,
-                                                px(12.),
-                                            )),
-                                    )
-                                } else {
-                                    d.child(div().w(px(4.)).flex_shrink_0())
-                                }
+                            .when(has_subfolders && directory, |d| {
+                                d.child(
+                                    div()
+                                        .size(px(14.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_color(rgb(p.muted))
+                                        .child(SpringChevron::new(
+                                            ("folder-chev", index),
+                                            is_open,
+                                            px(12.),
+                                        )),
+                                )
                             })
                             .child(
                                 div()
@@ -3177,6 +3173,100 @@ impl Workbench {
             .into_any_element()
     }
 
+    fn external_change_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use super::ui::{ButtonScale, ButtonTone, UiButton};
+        let tab = self.active_tab()?;
+        if tab.file.is_none() || tab.external_disk_change.is_none() {
+            return None;
+        }
+        let tab_id = tab.id;
+        let name = display_note_name(&tab.name, self.prefs.hide_md_ext);
+        let dirty = tab.dirty(cx);
+        let p = self.p();
+        let ui = f32::from(self.prefs.ui_scale);
+        let t = crate::i18n::t(self.prefs.language);
+        let msg = t.external_banner_message(&name, dirty);
+
+        Some(
+            div()
+                .id("external-change-banner")
+                .w_full()
+                .flex_shrink_0()
+                .px(px(16.))
+                .py(px(7.))
+                .bg(p.accent_soft(if p.dark { 0.14 } else { 0.08 }))
+                .border_b_1()
+                .border_color(p.accent_soft(if p.dark { 0.32 } else { 0.22 }))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(rgb(p.accent))
+                                .child(icon("refresh").with_size(px(14.))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(ui - 0.5))
+                                .text_color(rgb(p.ink))
+                                .text_ellipsis()
+                                .child(msg),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            UiButton::new("ext-banner-reload", t.external_banner_reload(), p)
+                                .tone(ButtonTone::Primary)
+                                .scale(ButtonScale::Sm)
+                                .on_click(cx.listener(move |s, _, w, c| {
+                                    s.request_reload(tab_id, w, c);
+                                })),
+                        )
+                        .when(dirty, |d| {
+                            d.child(
+                                UiButton::new(
+                                    "ext-banner-save-copy",
+                                    t.external_banner_save_copy(),
+                                    p,
+                                )
+                                .tone(ButtonTone::Secondary)
+                                .scale(ButtonScale::Sm)
+                                .on_click(cx.listener(
+                                    |s, _, w, c| {
+                                        s.save(true, None, w, c);
+                                    },
+                                )),
+                            )
+                        })
+                        .child(
+                            UiButton::new("ext-banner-keep", t.external_banner_keep_current(), p)
+                                .tone(ButtonTone::Ghost)
+                                .scale(ButtonScale::Sm)
+                                .on_click(cx.listener(move |s, _, _, c| {
+                                    s.keep_current_over_external(tab_id, c);
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn sync_window_title(&mut self, window: &mut Window, cx: &App) {
         let Some(tab) = self.active_tab() else {
             let title = "MarkVerse".to_owned();
@@ -3692,6 +3782,7 @@ impl Render for Workbench {
                             .when(self.show_toolbar && !self.focus_mode, |d| {
                                 d.child(self.toolbar(cx))
                             })
+                            .when_some(self.external_change_banner(cx), |d, banner| d.child(banner))
                             .child(
                                 div()
                                     .relative()

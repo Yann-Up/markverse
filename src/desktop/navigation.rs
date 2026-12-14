@@ -98,6 +98,8 @@ impl Workbench {
                         s.tabs[index].saved = file.source.clone();
                         s.tabs[index].file = Some(file);
                         s.tabs[index].conflict = false;
+                        s.tabs[index].external_disk_change = None;
+                        s.tabs[index].external_last_meta = None;
                         s.tabs[index].recovered = false;
                         s.panel = None;
                         s.session_changed();

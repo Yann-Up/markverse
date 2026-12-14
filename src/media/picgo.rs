@@ -6,7 +6,9 @@
 
 #[cfg(feature = "desktop")]
 use super::generate_filename;
-use super::{ImagePayload, MediaStore, ProbeResult, StoreContext, StoredImage};
+use super::{
+    ImagePayload, MediaStore, ProbeResult, StoreContext, StoredImage, media_is_zh, msg_zh_en,
+};
 use crate::preferences::{DEFAULT_PICGO_SERVER_URL, ImageNamingRule};
 use std::{
     net::{TcpStream, ToSocketAddrs},
@@ -44,19 +46,32 @@ pub fn normalize_picgo_url(raw: &str) -> Result<String, String> {
         .chars()
         .any(|c| c.is_control() || c.is_whitespace())
     {
-        return Err("PicGo 上传地址包含非法空格或控制字符".into());
+        return Err(msg_zh_en(
+            "PicGo 上传地址包含非法空格或控制字符",
+            "PicGo server URL contains invalid whitespace or control characters",
+        )
+        .into());
     }
     if !effective.starts_with("http://") && !effective.starts_with("https://") {
-        return Err("PicGo 上传地址必须以 http:// 或 https:// 开头".into());
+        return Err(msg_zh_en(
+            "PicGo 上传地址必须以 http:// 或 https:// 开头",
+            "PicGo server URL must start with http:// or https://",
+        )
+        .into());
     }
     let Some((host, _port)) = extract_host_port(effective) else {
-        return Err("无法解析 PicGo 服务主机与端口".into());
+        return Err(msg_zh_en(
+            "无法解析 PicGo 服务主机与端口",
+            "Failed to parse PicGo server host and port",
+        )
+        .into());
     };
     if !is_loopback_host(&host) {
-        return Err(
-            "PicGo Server 协议需读取本机临时文件，仅支持本地回环地址（127.0.0.1 / localhost / [::1]）"
-                .into(),
-        );
+        return Err(msg_zh_en(
+            "PicGo Server 协议需读取本机临时文件，仅支持本地回环地址（127.0.0.1 / localhost / [::1]）",
+            "PicGo Server reads local temporary files and only supports loopback addresses (127.0.0.1 / localhost / [::1])",
+        )
+        .into());
     }
     Ok(effective.to_owned())
 }
@@ -100,8 +115,13 @@ pub fn is_loopback_host(host: &str) -> bool {
 }
 
 pub fn parse_picgo_response(body: &str) -> Result<String, String> {
-    let json: serde_json::Value =
-        serde_json::from_str(body).map_err(|e| format!("PicGo 返回格式异常：{e}"))?;
+    let json: serde_json::Value = serde_json::from_str(body).map_err(|e| {
+        if media_is_zh() {
+            format!("PicGo 返回格式异常：{e}")
+        } else {
+            format!("Invalid PicGo response JSON: {e}")
+        }
+    })?;
     let success = json
         .get("success")
         .and_then(|v| v.as_bool())
@@ -111,7 +131,12 @@ pub fn parse_picgo_response(body: &str) -> Result<String, String> {
             .get("message")
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or("PicGo 上传返回失败（success=false），请检查 PicGo 图床配置");
+            .unwrap_or_else(|| {
+                msg_zh_en(
+                    "PicGo 上传返回失败（success=false），请检查 PicGo 图床配置",
+                    "PicGo upload failed (success=false); check your PicGo uploader settings",
+                )
+            });
         return Err(msg.to_owned());
     }
     let url = json
@@ -121,7 +146,13 @@ pub fn parse_picgo_response(body: &str) -> Result<String, String> {
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "PicGo 未返回有效的图片链接".to_owned())?;
+        .ok_or_else(|| {
+            msg_zh_en(
+                "PicGo 未返回有效的图片链接",
+                "PicGo did not return a valid image URL",
+            )
+            .to_owned()
+        })?;
     Ok(url.to_owned())
 }
 
@@ -144,13 +175,22 @@ impl MediaStore for PicGoMediaStore {
         #[cfg(not(feature = "desktop"))]
         {
             let _ = (payload, ctx);
-            Err("当前无桌面网络客户端构建，无法调用 PicGo 上传".into())
+            Err(msg_zh_en(
+                "当前无桌面网络客户端构建，无法调用 PicGo 上传",
+                "PicGo upload requires the desktop build with HTTP support",
+            )
+            .into())
         }
         #[cfg(feature = "desktop")]
         {
             let url = normalize_picgo_url(&self.server_url)?;
-            let (host, _port) =
-                extract_host_port(&url).ok_or_else(|| "无法解析 PicGo 服务地址".to_owned())?;
+            let (host, _port) = extract_host_port(&url).ok_or_else(|| {
+                msg_zh_en(
+                    "无法解析 PicGo 服务地址",
+                    "Failed to parse PicGo server URL",
+                )
+                .to_owned()
+            })?;
 
             let doc_stem = ctx
                 .doc_path
@@ -161,12 +201,22 @@ impl MediaStore for PicGoMediaStore {
             let seq = PICGO_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let temp_dir =
                 std::env::temp_dir().join(format!("markverse-picgo-{}-{seq}", std::process::id()));
-            std::fs::create_dir_all(&temp_dir)
-                .map_err(|e| format!("无法创建 PicGo 临时目录：{e}"))?;
+            std::fs::create_dir_all(&temp_dir).map_err(|e| {
+                if media_is_zh() {
+                    format!("无法创建 PicGo 临时目录：{e}")
+                } else {
+                    format!("Failed to create PicGo temp directory: {e}")
+                }
+            })?;
             let _dir_guard = TempDirGuard(temp_dir.clone());
             let temp_path = temp_dir.join(&filename);
-            std::fs::write(&temp_path, &payload.bytes)
-                .map_err(|e| format!("无法写入 PicGo 临时图片：{e}"))?;
+            std::fs::write(&temp_path, &payload.bytes).map_err(|e| {
+                if media_is_zh() {
+                    format!("无法写入 PicGo 临时图片：{e}")
+                } else {
+                    format!("Failed to write PicGo temp image: {e}")
+                }
+            })?;
 
             let path_str = temp_path.to_string_lossy().into_owned();
             let req_body = serde_json::json!({ "list": [path_str] }).to_string();
@@ -183,9 +233,15 @@ impl MediaStore for PicGoMediaStore {
                 .header("Content-Type", "application/json")
                 .send(req_body)
                 .map_err(|e| {
-                    format!(
-                        "无法连接到 PicGo 服务（{url}）：{e}。请确认 PicGo / PicList 已启动并开启 Server"
-                    )
+                    if media_is_zh() {
+                        format!(
+                            "无法连接到 PicGo 服务（{url}）：{e}。请确认 PicGo / PicList 已启动并开启 Server"
+                        )
+                    } else {
+                        format!(
+                            "Cannot connect to PicGo server ({url}): {e}. Ensure PicGo / PicList is running with Server enabled"
+                        )
+                    }
                 })?;
 
             let status = resp.status().as_u16();
@@ -196,9 +252,17 @@ impl MediaStore for PicGoMediaStore {
                     && let Some(msg) = json.get("message").and_then(|v| v.as_str())
                     && !msg.trim().is_empty()
                 {
-                    return Err(format!("PicGo 上传失败 (HTTP {status})：{msg}"));
+                    return Err(if media_is_zh() {
+                        format!("PicGo 上传失败 (HTTP {status})：{msg}")
+                    } else {
+                        format!("PicGo upload failed (HTTP {status}): {msg}")
+                    });
                 }
-                return Err(format!("PicGo 上传失败 (HTTP {status})"));
+                return Err(if media_is_zh() {
+                    format!("PicGo 上传失败 (HTTP {status})")
+                } else {
+                    format!("PicGo upload failed (HTTP {status})")
+                });
             }
 
             let uploaded_url = parse_picgo_response(&body)?;
@@ -215,16 +279,31 @@ impl MediaStore for PicGoMediaStore {
 
     fn probe(&self) -> Result<ProbeResult, String> {
         let url = normalize_picgo_url(&self.server_url)?;
-        let (host, port) =
-            extract_host_port(&url).ok_or_else(|| "无法解析 PicGo 服务主机与端口".to_owned())?;
+        let (host, port) = extract_host_port(&url).ok_or_else(|| {
+            msg_zh_en(
+                "无法解析 PicGo 服务主机与端口",
+                "Failed to parse PicGo server host and port",
+            )
+            .to_owned()
+        })?;
         let started = Instant::now();
         let addr_str = format!("{host}:{port}");
         let addrs: Vec<_> = addr_str
             .to_socket_addrs()
-            .map_err(|e| format!("无法解析地址 {addr_str}：{e}"))?
+            .map_err(|e| {
+                if media_is_zh() {
+                    format!("无法解析地址 {addr_str}：{e}")
+                } else {
+                    format!("Failed to resolve {addr_str}: {e}")
+                }
+            })?
             .collect();
         if addrs.is_empty() {
-            return Err(format!("无法解析地址 {addr_str}"));
+            return Err(if media_is_zh() {
+                format!("无法解析地址 {addr_str}")
+            } else {
+                format!("Failed to resolve {addr_str}")
+            });
         }
         let mut last_err = None;
         for addr in addrs {
@@ -234,16 +313,26 @@ impl MediaStore for PicGoMediaStore {
                     return Ok(ProbeResult {
                         ok: true,
                         latency_ms,
-                        message: format!("已检测到 PicGo 服务运行中（{addr_str}）"),
+                        message: if media_is_zh() {
+                            format!("已检测到 PicGo 服务运行中（{addr_str}）")
+                        } else {
+                            format!("PicGo server is reachable ({addr_str})")
+                        },
                     });
                 }
                 Err(e) => last_err = Some(e),
             }
         }
         let reason = last_err.map(|e| e.to_string()).unwrap_or_default();
-        Err(format!(
-            "未连接到 PicGo 服务（{addr_str}）：{reason}。请确认 PicGo / PicList 已启动并在设置中开启了 Server"
-        ))
+        Err(if media_is_zh() {
+            format!(
+                "未连接到 PicGo 服务（{addr_str}）：{reason}。请确认 PicGo / PicList 已启动并在设置中开启了 Server"
+            )
+        } else {
+            format!(
+                "Cannot connect to PicGo server ({addr_str}): {reason}. Ensure PicGo / PicList is running with Server enabled"
+            )
+        })
     }
 }
 

@@ -155,8 +155,16 @@ impl MediaStore for LocalMediaStore {
 
     fn put(&self, payload: &ImagePayload, ctx: &StoreContext) -> Result<StoredImage, String> {
         let (target_dir, relative_prefix) = self.resolve_target_dir(ctx)?;
-        std::fs::create_dir_all(&target_dir)
-            .map_err(|e| format!("无法创建本地图片目录（{}）：{e}", target_dir.display()))?;
+        std::fs::create_dir_all(&target_dir).map_err(|e| {
+            if super::media_is_zh() {
+                format!("无法创建本地图片目录（{}）：{e}", target_dir.display())
+            } else {
+                format!(
+                    "Failed to create local image directory ({}): {e}",
+                    target_dir.display()
+                )
+            }
+        })?;
 
         let doc_stem = ctx
             .doc_path
@@ -184,8 +192,13 @@ impl MediaStore for LocalMediaStore {
         }
 
         if !full_path.is_file() {
-            std::fs::write(&full_path, &payload.bytes)
-                .map_err(|e| format!("保存本地图片失败：{e}"))?;
+            std::fs::write(&full_path, &payload.bytes).map_err(|e| {
+                if super::media_is_zh() {
+                    format!("保存本地图片失败：{e}")
+                } else {
+                    format!("Failed to save local image: {e}")
+                }
+            })?;
         }
 
         let markdown_url = if let Some(rel) = relative_prefix {

@@ -31,11 +31,20 @@ use std::{
 /// Sentinel recording ID for capturing the OS-level global summon/hide hotkey.
 pub(in crate::desktop) const GLOBAL_HOTKEY_RECORD_ID: &str = "__global_hotkey__";
 
-/// Process-wide preferences store shared across all open windows so saving
-/// settings from a second window never conflicts with the first window's snapshot.
-fn shared_preferences_store() -> &'static Arc<Mutex<Option<preferences::Store>>> {
-    static STORE: OnceLock<Arc<Mutex<Option<preferences::Store>>>> = OnceLock::new();
-    STORE.get_or_init(|| Arc::new(Mutex::new(None)))
+type SharedPreferencesStore = Arc<Mutex<(Option<preferences::Store>, u64)>>;
+
+/// Process-wide preferences store shared across all open windows, paired with
+/// the highest committed write sequence so an older worker can never overwrite
+/// a newer write (including the final window-bounds flush on close).
+fn shared_preferences_store() -> &'static SharedPreferencesStore {
+    static STORE: OnceLock<SharedPreferencesStore> = OnceLock::new();
+    STORE.get_or_init(|| Arc::new(Mutex::new((None, 0))))
+}
+
+fn next_preferences_write_seq() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    SEQ.fetch_add(1, Ordering::AcqRel) + 1
 }
 
 /// Best-effort user Documents directory (falls back to home, then current dir)
@@ -64,6 +73,10 @@ pub(in crate::desktop) struct TabState {
     pub path: Option<PathBuf>,
     pub recovered: bool,
     pub conflict: bool,
+    /// Latest disk snapshot seen externally while awaiting user Reload / Keep Current.
+    pub external_disk_change: Option<FileSnapshot>,
+    /// Cached `(mtime, len)` from the watcher so unchanged files skip full disk reads.
+    pub external_last_meta: Option<(Option<std::time::SystemTime>, u64)>,
     pub autosave_failed_rev: Option<u64>,
     _subscription: Subscription,
 }
@@ -406,7 +419,7 @@ impl Workbench {
             let _ = this.update_in(c, |s, w, c| match result {
                 Ok((store, prefs)) => {
                     if let Ok(mut guard) = shared_preferences_store().lock() {
-                        *guard = Some(store);
+                        guard.0 = Some(store);
                     }
                     if s.preferences_generation == 0 {
                         s.apply_loaded_preferences(prefs, w, c);
@@ -435,12 +448,13 @@ impl Workbench {
             return;
         }
         let shared = Arc::clone(shared_preferences_store());
-        let has_store = shared.lock().ok().is_some_and(|g| g.is_some());
+        let has_store = shared.lock().ok().is_some_and(|g| g.0.is_some());
         if !has_store {
             return;
         }
         self.preferences_writing = true;
         let generation = self.preferences_generation;
+        let write_seq = next_preferences_write_seq();
         let mut prefs = self.prefs.clone();
         let families = all_theme_families();
         let known_theme =
@@ -468,10 +482,15 @@ impl Workbench {
         let err_not_loaded = crate::i18n::t(self.prefs.language).err_prefs_not_loaded;
         let job = c.background_executor().spawn(async move {
             let mut guard = shared.lock().map_err(|_| std::io::Error::other(err_lock))?;
-            let Some(store) = guard.as_mut() else {
+            if write_seq < guard.1 {
+                return Ok(());
+            }
+            let Some(store) = guard.0.as_mut() else {
                 return Err(std::io::Error::other(err_not_loaded));
             };
-            store.write_in_place(prefs)
+            store.write_in_place(prefs)?;
+            guard.1 = write_seq;
+            Ok(())
         });
         c.spawn(async move |this, c| {
             let result = job.await;
@@ -504,7 +523,7 @@ impl Workbench {
         let has_store = shared_preferences_store()
             .lock()
             .ok()
-            .is_some_and(|g| g.is_some());
+            .is_some_and(|g| g.0.is_some());
         if !has_store {
             return;
         }
@@ -566,10 +585,22 @@ impl Workbench {
         prefs.focus_mode = self.focus_mode;
         prefs.typewriter = self.typewriter;
         self.prefs = prefs.clone();
-        if let Ok(mut guard) = shared_preferences_store().lock()
-            && let Some(store) = guard.as_mut()
-            && store.write_in_place(prefs).is_ok()
-        {
+        let write_seq = next_preferences_write_seq();
+        let shared = Arc::clone(shared_preferences_store());
+        // Run the final close write on a short-lived worker thread (never directly
+        // on the UI thread) while advancing `write_seq` so no older worker can clobber it.
+        let handle = std::thread::spawn(move || {
+            if let Ok(mut guard) = shared.lock()
+                && write_seq >= guard.1
+                && let Some(store) = guard.0.as_mut()
+                && store.write_in_place(prefs).is_ok()
+            {
+                guard.1 = write_seq;
+                return true;
+            }
+            false
+        });
+        if handle.join().unwrap_or(false) {
             self.window_bounds_dirty = false;
         }
     }

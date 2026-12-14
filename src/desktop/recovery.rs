@@ -213,19 +213,21 @@ impl Workbench {
             });
             session::Journal::load_with_fallback(path, previous).map(|(journal, mut state)| {
                 state.recent.retain(|p| Path::new(p).is_file());
-                let restored = state
-                    .documents
-                    .iter()
-                    .cloned()
-                    .map(session::restore)
-                    .filter(|r| {
-                        !(r.file.is_none()
-                            && !r.draft.dirty
-                            && !r.draft.path.is_empty()
-                            && r.draft.source.is_empty())
-                    })
-                    .collect::<Vec<_>>();
-                (journal, state, restored)
+                let mut restored = Vec::new();
+                let mut skipped_missing = 0usize;
+                for doc in state.documents.iter().cloned() {
+                    let r = session::restore(doc);
+                    if r.file.is_none()
+                        && !r.draft.dirty
+                        && !r.draft.path.is_empty()
+                        && r.draft.source.is_empty()
+                    {
+                        skipped_missing += 1;
+                    } else {
+                        restored.push(r);
+                    }
+                }
+                (journal, state, restored, skipped_missing)
             })
         });
         c.spawn_in(w, async move |this, c| {
@@ -233,7 +235,13 @@ impl Workbench {
             let _ = this.update_in(c, |s, w, c| {
                 s.session_loading = false;
                 match result {
-                    Ok((journal, state, restored)) => {
+                    Ok((journal, state, restored, skipped_missing)) => {
+                        if skipped_missing > 0 && s.notice.is_none() {
+                            s.notice = Some(
+                                crate::i18n::t(s.prefs.language)
+                                    .recovery_skipped_missing_files(skipped_missing),
+                            );
+                        }
                         s.journal = Some(Arc::new(std::sync::Mutex::new(
                             session::OrderedJournal::new(journal),
                         )));

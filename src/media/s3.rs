@@ -101,20 +101,40 @@ impl S3MediaStore {
 
     pub fn validate(&self) -> Result<(), String> {
         if self.config.endpoint.trim().is_empty() {
-            return Err("请先在设置中填写 S3 Endpoint 地址".into());
+            return Err(super::msg_zh_en(
+                "请先在设置中填写 S3 Endpoint 地址",
+                "Please enter the S3 Endpoint URL in Settings",
+            )
+            .into());
         }
         if self.config.bucket.trim().is_empty() {
-            return Err("请先在设置中填写 S3 Bucket 名称".into());
+            return Err(super::msg_zh_en(
+                "请先在设置中填写 S3 Bucket 名称",
+                "Please enter the S3 Bucket name in Settings",
+            )
+            .into());
         }
         if self.config.access_key_id.trim().is_empty() {
-            return Err("请先在设置中填写 Access Key ID".into());
+            return Err(super::msg_zh_en(
+                "请先在设置中填写 Access Key ID",
+                "Please enter the Access Key ID in Settings",
+            )
+            .into());
         }
         if self.secret_access_key.trim().is_empty() {
-            return Err("请先在设置中填写 Secret Access Key".into());
+            return Err(super::msg_zh_en(
+                "请先在设置中填写 Secret Access Key",
+                "Please enter the Secret Access Key in Settings",
+            )
+            .into());
         }
         let ep = self.config.endpoint.trim();
         if !ep.starts_with("https://") && !ep.starts_with("http://") {
-            return Err("S3 Endpoint 必须以 https:// 或 http:// 开头".into());
+            return Err(super::msg_zh_en(
+                "S3 Endpoint 必须以 https:// 或 http:// 开头",
+                "S3 Endpoint must start with https:// or http://",
+            )
+            .into());
         }
         Ok(())
     }
@@ -384,7 +404,11 @@ impl MediaStore for S3MediaStore {
             if (200..300).contains(&status) {
                 Ok(ProbeResult {
                     ok: true,
-                    message: format!("连接成功（{} · {latency_ms} ms）", self.kind()),
+                    message: if super::media_is_zh() {
+                        format!("连接成功（{} · {latency_ms} ms）", self.kind())
+                    } else {
+                        format!("Connected ({} · {latency_ms} ms)", self.kind())
+                    },
                     latency_ms,
                 })
             } else {
@@ -394,7 +418,11 @@ impl MediaStore for S3MediaStore {
 
         #[cfg(not(feature = "desktop"))]
         {
-            Err("当前构建未启用网络测试能力（需 desktop 特性）".into())
+            Err(super::msg_zh_en(
+                "当前构建未启用网络测试能力（需 desktop 特性）",
+                "Network probe requires the desktop feature",
+            )
+            .into())
         }
     }
 }
@@ -403,27 +431,54 @@ impl MediaStore for S3MediaStore {
 fn format_ureq_error(err: ureq::Error) -> String {
     let msg = crate::ai::provider::redact_secrets(&err.to_string());
     if msg.contains("dns") || msg.contains("lookup") {
-        format!("无法解析 S3 Endpoint 域名，请检查网络或地址：{msg}")
+        if super::media_is_zh() {
+            format!("无法解析 S3 Endpoint 域名，请检查网络或地址：{msg}")
+        } else {
+            format!("Failed to resolve S3 Endpoint host: {msg}")
+        }
     } else if msg.contains("timeout") || msg.contains("timed out") {
-        "连接 S3 超时，请检查 Endpoint 与代理设置".into()
-    } else {
+        super::msg_zh_en(
+            "连接 S3 超时，请检查 Endpoint 与代理设置",
+            "Timed out connecting to S3; check Endpoint and proxy settings",
+        )
+        .into()
+    } else if super::media_is_zh() {
         format!("S3 网络请求失败：{msg}")
+    } else {
+        format!("S3 network request failed: {msg}")
     }
 }
 
 #[cfg(feature = "desktop")]
 fn format_s3_status_error(status: u16) -> String {
-    match status {
-        401 | 403 => {
-            format!("S3 鉴权失败（HTTP {status}），请检查 Access Key、Secret Key、Region 或桶权限")
+    if super::media_is_zh() {
+        match status {
+            401 | 403 => {
+                format!(
+                    "S3 鉴权失败（HTTP {status}），请检查 Access Key、Secret Key、Region 或桶权限"
+                )
+            }
+            404 => "找不到目标 Bucket（HTTP 404），请检查 Bucket 名称、Endpoint 或 Path-Style 开关"
+                .into(),
+            301 | 307 => {
+                format!("Endpoint 区域不匹配（HTTP {status}），请确认 Region 与 Endpoint 对应")
+            }
+            _ => format!("S3 服务返回异常状态（HTTP {status}）"),
         }
-        404 => {
-            "找不到目标 Bucket（HTTP 404），请检查 Bucket 名称、Endpoint 或 Path-Style 开关".into()
+    } else {
+        match status {
+            401 | 403 => format!(
+                "S3 authentication failed (HTTP {status}); check Access Key, Secret Key, Region, and bucket permissions"
+            ),
+            404 => {
+                "Bucket not found (HTTP 404); check Bucket name, Endpoint, or Path-Style setting"
+                    .into()
+            }
+            301 | 307 => {
+                format!("Endpoint region mismatch (HTTP {status}); verify Region matches Endpoint")
+            }
+            _ => format!("S3 service returned unexpected status (HTTP {status})"),
         }
-        301 | 307 => {
-            format!("Endpoint 区域不匹配（HTTP {status}），请确认 Region 与 Endpoint 对应")
-        }
-        _ => format!("S3 服务返回异常状态（HTTP {status}）"),
     }
 }
 

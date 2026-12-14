@@ -28,10 +28,21 @@ pub fn display_path(path: &Path) -> String {
     value.into_owned()
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileEncoding {
+    #[default]
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+    Gb18030,
+}
+
 #[derive(Clone, Debug)]
 pub struct FileSnapshot {
     pub path: PathBuf,
     pub source: Arc<str>,
+    pub encoding: FileEncoding,
     /// Unix epoch seconds (niche-optimized `NonZeroI64` keeps `FileSnapshot` compact).
     pub created: Option<std::num::NonZeroI64>,
     pub modified: Option<std::num::NonZeroI64>,
@@ -80,10 +91,11 @@ pub(crate) fn open_bounded(path: &Path, limit: u64) -> io::Result<FileSnapshot> 
     if bytes.len() as u64 > limit {
         return Err(io::Error::other("文件读取时超过 32 MB"));
     }
-    let source = decode_text_bytes(&bytes)?;
+    let (source, encoding) = decode_text_bytes(&bytes)?;
     Ok(FileSnapshot {
         path: fs::canonicalize(path)?,
         source: source.into(),
+        encoding,
         created: metadata.created().ok().and_then(system_time_to_unix),
         modified: metadata.modified().ok().and_then(system_time_to_unix),
         permissions: metadata.permissions(),
@@ -91,7 +103,7 @@ pub(crate) fn open_bounded(path: &Path, limit: u64) -> io::Result<FileSnapshot> 
     })
 }
 
-/// Decode a Markdown file's raw bytes into UTF-8 text.
+/// Decode a Markdown file's raw bytes into UTF-8 text and its detected encoding.
 ///
 /// Supports:
 /// - UTF-8 (with or without leading BOM)
@@ -99,20 +111,20 @@ pub(crate) fn open_bounded(path: &Path, limit: u64) -> io::Result<FileSnapshot> 
 /// - GB18030 / GBK / GB2312 (common Chinese Windows ANSI encoding)
 ///
 /// Rejects binary files (NUL bytes without UTF-16 BOM) and undecodable byte streams.
-fn decode_text_bytes(bytes: &[u8]) -> io::Result<String> {
+fn decode_text_bytes(bytes: &[u8]) -> io::Result<(String, FileEncoding)> {
     // 1. UTF-16 LE / UTF-16 BE with BOM (must precede NUL-byte binary check
     //    because UTF-16 naturally contains 0x00 bytes for ASCII characters).
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         if let Some(decoded) =
             encoding_rs::UTF_16LE.decode_without_bom_handling_and_without_replacement(rest)
         {
-            return Ok(decoded.into_owned());
+            return Ok((decoded.into_owned(), FileEncoding::Utf16Le));
         }
     } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF])
         && let Some(decoded) =
             encoding_rs::UTF_16BE.decode_without_bom_handling_and_without_replacement(rest)
     {
-        return Ok(decoded.into_owned());
+        return Ok((decoded.into_owned(), FileEncoding::Utf16Be));
     }
 
     // 2. Reject binary files (NUL bytes in the leading 8 KiB).
@@ -126,20 +138,61 @@ fn decode_text_bytes(bytes: &[u8]) -> io::Result<String> {
 
     // 3. Fast path: valid UTF-8 (preserved byte-for-byte, including any leading BOM).
     if let Ok(text) = std::str::from_utf8(bytes) {
-        return Ok(text.to_owned());
+        let enc = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            FileEncoding::Utf8Bom
+        } else {
+            FileEncoding::Utf8
+        };
+        return Ok((text.to_owned(), enc));
     }
 
     // 4. Strict GB18030 (superset of GBK / GB2312).
     if let Some(decoded) =
         encoding_rs::GB18030.decode_without_bom_handling_and_without_replacement(bytes)
     {
-        return Ok(decoded.into_owned());
+        return Ok((decoded.into_owned(), FileEncoding::Gb18030));
     }
 
     Err(io::Error::new(
         io::ErrorKind::InvalidData,
         "文件编码不受支持或包含无法解析的二进制数据（支持 UTF-8 / UTF-16 / GBK / GB18030）",
     ))
+}
+
+fn encode_text_bytes(source: &str, encoding: FileEncoding) -> Vec<u8> {
+    match encoding {
+        FileEncoding::Utf8 => source.as_bytes().to_vec(),
+        FileEncoding::Utf8Bom => {
+            if source.starts_with('\u{FEFF}') {
+                source.as_bytes().to_vec()
+            } else {
+                let mut out = Vec::with_capacity(3 + source.len());
+                out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+                out.extend_from_slice(source.as_bytes());
+                out
+            }
+        }
+        FileEncoding::Utf16Le => {
+            let mut out = Vec::with_capacity(2 + source.len() * 2);
+            out.extend_from_slice(&[0xFF, 0xFE]);
+            for u in source.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out
+        }
+        FileEncoding::Utf16Be => {
+            let mut out = Vec::with_capacity(2 + source.len() * 2);
+            out.extend_from_slice(&[0xFE, 0xFF]);
+            for u in source.encode_utf16() {
+                out.extend_from_slice(&u.to_be_bytes());
+            }
+            out
+        }
+        FileEncoding::Gb18030 => {
+            let (encoded, _, _) = encoding_rs::GB18030.encode(source);
+            encoded.into_owned()
+        }
+    }
 }
 
 fn check(snapshot: &FileSnapshot) -> io::Result<()> {
@@ -159,7 +212,7 @@ impl Drop for Temp {
     }
 }
 
-fn write_temp(path: &Path, source: &str, permissions: Option<Permissions>) -> io::Result<Temp> {
+fn write_temp(path: &Path, bytes: &[u8], permissions: Option<Permissions>) -> io::Result<Temp> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("文件路径没有目录"))?;
@@ -185,7 +238,7 @@ fn write_temp(path: &Path, source: &str, permissions: Option<Permissions>) -> io
         if let Some(permissions) = permissions {
             file.set_permissions(permissions)?;
         }
-        file.write_all(source.as_bytes())?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         return Ok(temp);
     }
@@ -200,13 +253,15 @@ pub fn save(snapshot: &FileSnapshot, source: Arc<str>) -> io::Result<FileSnapsho
         ));
     }
     check(snapshot)?;
-    let temp = write_temp(&snapshot.path, &source, Some(snapshot.permissions.clone()))?;
+    let encoded = encode_text_bytes(&source, snapshot.encoding);
+    let temp = write_temp(&snapshot.path, &encoded, Some(snapshot.permissions.clone()))?;
     check(snapshot)?;
     fs::rename(&temp.0, &snapshot.path)?;
     let fresh_meta = fs::metadata(&snapshot.path).ok();
     Ok(FileSnapshot {
         path: snapshot.path.clone(),
         source,
+        encoding: snapshot.encoding,
         created: snapshot.created.or_else(|| {
             fresh_meta
                 .as_ref()
@@ -229,7 +284,7 @@ pub fn create(path: &Path, source: Arc<str>) -> io::Result<FileSnapshot> {
         .file_name()
         .ok_or_else(|| io::Error::other("请输入文件名"))?;
     let path = fs::canonicalize(path.parent().unwrap_or(Path::new(".")))?.join(name);
-    let temp = write_temp(&path, &source, None)?;
+    let temp = write_temp(&path, source.as_bytes(), None)?;
     if let Err(error) = fs::hard_link(&temp.0, &path) {
         if error.kind() == io::ErrorKind::AlreadyExists {
             return Err(io::Error::new(error.kind(), "此位置已有文件，请选择新名称"));
@@ -252,6 +307,47 @@ pub fn create(path: &Path, source: Arc<str>) -> io::Result<FileSnapshot> {
     Ok(FileSnapshot {
         path,
         source,
+        encoding: FileEncoding::Utf8,
+        created: meta.created().ok().and_then(system_time_to_unix),
+        modified: meta.modified().ok().and_then(system_time_to_unix),
+        permissions: meta.permissions(),
+        read_limit: MAX_FILE_BYTES,
+    })
+}
+
+/// Atomic Save-As write used after the OS file dialog has explicitly confirmed
+/// replacing any existing destination file. Refuses directories, symlinks, and
+/// read-only destinations.
+pub fn save_as(path: &Path, source: Arc<str>) -> io::Result<FileSnapshot> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("请输入文件名"))?;
+    let path = fs::canonicalize(path.parent().unwrap_or(Path::new(".")))?.join(name);
+    let existing_perms = match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(io::Error::other(
+                    "请选择普通 Markdown 文件；不覆盖目录或符号链接",
+                ));
+            }
+            if meta.permissions().readonly() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "目标文件为只读，无法替换",
+                ));
+            }
+            Some(meta.permissions())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let temp = write_temp(&path, source.as_bytes(), existing_perms)?;
+    fs::rename(&temp.0, &path)?;
+    let meta = fs::metadata(&path)?;
+    Ok(FileSnapshot {
+        path,
+        source,
+        encoding: FileEncoding::Utf8,
         created: meta.created().ok().and_then(system_time_to_unix),
         modified: meta.modified().ok().and_then(system_time_to_unix),
         permissions: meta.permissions(),
@@ -496,7 +592,7 @@ mod tests {
         utf8_bom.extend_from_slice("# 标题\n正文".as_bytes());
         assert_eq!(
             decode_text_bytes(&utf8_bom).unwrap(),
-            "\u{FEFF}# 标题\n正文"
+            ("\u{FEFF}# 标题\n正文".into(), FileEncoding::Utf8Bom)
         );
 
         // UTF-16 LE with BOM (common Windows Notepad / PowerShell output).
@@ -504,25 +600,107 @@ mod tests {
         for u in "# 你好\r\n世界".encode_utf16() {
             utf16_le.extend_from_slice(&u.to_le_bytes());
         }
-        assert_eq!(decode_text_bytes(&utf16_le).unwrap(), "# 你好\r\n世界");
+        assert_eq!(
+            decode_text_bytes(&utf16_le).unwrap(),
+            ("# 你好\r\n世界".into(), FileEncoding::Utf16Le)
+        );
 
         // UTF-16 BE with BOM.
         let mut utf16_be = vec![0xFE, 0xFF];
         for u in "# Hello".encode_utf16() {
             utf16_be.extend_from_slice(&u.to_be_bytes());
         }
-        assert_eq!(decode_text_bytes(&utf16_be).unwrap(), "# Hello");
+        assert_eq!(
+            decode_text_bytes(&utf16_be).unwrap(),
+            ("# Hello".into(), FileEncoding::Utf16Be)
+        );
 
         // GBK / GB18030 Chinese Markdown.
         let (gbk_bytes, _, had_err) = encoding_rs::GB18030.encode("# 中文文档\r\n这是 GBK 编码。");
         assert!(!had_err);
         assert_eq!(
             decode_text_bytes(&gbk_bytes).unwrap(),
-            "# 中文文档\r\n这是 GBK 编码。"
+            (
+                "# 中文文档\r\n这是 GBK 编码。".into(),
+                FileEncoding::Gb18030
+            )
         );
 
         // Binary / invalid bytes are cleanly rejected.
         assert!(decode_text_bytes(&[0xFF]).is_err());
         assert!(decode_text_bytes(b"PNG\x00\x01\x02binary").is_err());
+    }
+
+    #[test]
+    fn save_preserves_utf8_bom_utf16_and_gb18030_encodings() {
+        let dir = std::env::temp_dir().join(format!("markverse-enc-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+
+        // UTF-8 BOM round-trip even if edited text omits leading \u{FEFF}
+        let p_bom = dir.join("bom.md");
+        let mut raw_bom = vec![0xEF, 0xBB, 0xBF];
+        raw_bom.extend_from_slice("old".as_bytes());
+        fs::write(&p_bom, &raw_bom).unwrap();
+        let snap = open(&p_bom).unwrap();
+        assert_eq!(snap.encoding, FileEncoding::Utf8Bom);
+        save(&snap, Arc::from("updated")).unwrap();
+        let after = fs::read(&p_bom).unwrap();
+        assert!(after.starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert_eq!(&after[3..], b"updated");
+
+        // UTF-16 LE round-trip
+        let p_u16 = dir.join("u16.md");
+        let raw_u16 = encode_text_bytes("你好", FileEncoding::Utf16Le);
+        fs::write(&p_u16, &raw_u16).unwrap();
+        let snap = open(&p_u16).unwrap();
+        assert_eq!(snap.encoding, FileEncoding::Utf16Le);
+        save(&snap, Arc::from("世界")).unwrap();
+        let after = fs::read(&p_u16).unwrap();
+        assert!(after.starts_with(&[0xFF, 0xFE]));
+        assert_eq!(
+            decode_text_bytes(&after).unwrap(),
+            ("世界".into(), FileEncoding::Utf16Le)
+        );
+
+        // GB18030 round-trip
+        let p_gbk = dir.join("gbk.md");
+        let raw_gbk = encode_text_bytes("中文初稿", FileEncoding::Gb18030);
+        fs::write(&p_gbk, &raw_gbk).unwrap();
+        let snap = open(&p_gbk).unwrap();
+        assert_eq!(snap.encoding, FileEncoding::Gb18030);
+        save(&snap, Arc::from("中文修改")).unwrap();
+        let after = fs::read(&p_gbk).unwrap();
+        assert!(
+            std::str::from_utf8(&after).is_err(),
+            "must stay GB18030, not UTF-8"
+        );
+        assert_eq!(
+            decode_text_bytes(&after).unwrap(),
+            ("中文修改".into(), FileEncoding::Gb18030)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_as_creates_new_and_atomically_replaces_existing_file() {
+        let dir =
+            std::env::temp_dir().join(format!("markverse-save-as-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let target = dir.join("doc.md");
+        let _ = fs::remove_file(&target);
+
+        let first = save_as(&target, Arc::from("# v1\n")).unwrap();
+        assert_eq!(first.source.as_ref(), "# v1\n");
+
+        // Programmatic `create` still refuses to overwrite existing files.
+        assert!(create(&target, Arc::from("# blocked\n")).is_err());
+
+        // Explicit `save_as` atomically replaces the existing file.
+        let replaced = save_as(&target, Arc::from("# v2\n")).unwrap();
+        assert_eq!(replaced.source.as_ref(), "# v2\n");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "# v2\n");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

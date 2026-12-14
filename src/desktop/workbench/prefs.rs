@@ -16,6 +16,7 @@ impl Workbench {
         c: &mut Context<Self>,
     ) {
         self.palette = family_index(&prefs.theme);
+        crate::media::set_media_language(prefs.language);
         self.prose = f32::from(prefs.prose);
         self.column = f32::from(prefs.column);
         self.sidebar_width = f32::from(prefs.sidebar_width.clamp(
@@ -385,6 +386,7 @@ impl Workbench {
     ) {
         self.language_before_preview = None;
         self.prefs.language = lang;
+        crate::media::set_media_language(lang);
         crate::desktop::apply_menus(lang, c);
         if !self.ephemeral {
             crate::desktop::sync_os_jump_list(&self.recent, lang, c);

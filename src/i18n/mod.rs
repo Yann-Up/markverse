@@ -1764,17 +1764,101 @@ impl I18n {
 
     pub fn external_modified_notice(self, name: &str) -> String {
         match self.0 {
-            UiLanguage::ZhCn => format!("「{name}」已在外部修改，右键标签可重新载入或另存为"),
-            UiLanguage::ZhTw => format!("「{name}」已在外部修改，右鍵分頁可重新載入或另存新檔"),
+            UiLanguage::ZhCn => format!("「{name}」已在外部修改，可点击顶部横幅重新载入"),
+            UiLanguage::ZhTw => format!("「{name}」已在外部修改，可點擊頂部橫幅重新載入"),
             UiLanguage::En => {
-                format!("\"{name}\" changed on disk. Right-click its tab to reload or Save As.")
+                format!("\"{name}\" changed on disk. Click Reload in the banner to update.")
             }
-            UiLanguage::Ja => format!(
-                "「{name}」が外部で変更されました。タブを右クリックして再読み込みまたは別名保存できます。"
-            ),
+            UiLanguage::Ja => {
+                format!("「{name}」が外部で変更されました。上部のバナーから再読み込みできます。")
+            }
             UiLanguage::Ko => format!(
-                "\"{name}\"이(가) 외부에서 변경되었습니다. 탭을 우클릭하여 다시 불러오거나 다른 이름으로 저장하세요."
+                "\"{name}\"이(가) 외부에서 변경되었습니다. 상단 배너에서 다시 불러올 수 있습니다."
             ),
+        }
+    }
+
+    pub fn external_banner_message(self, name: &str, dirty: bool) -> String {
+        if dirty {
+            match self.0 {
+                UiLanguage::ZhCn => {
+                    format!("「{name}」已在外部修改，当前标签有未保存改动")
+                }
+                UiLanguage::ZhTw => {
+                    format!("「{name}」已在外部修改，目前分頁有未儲存變更")
+                }
+                UiLanguage::En => {
+                    format!("\"{name}\" changed on disk while this tab has unsaved edits")
+                }
+                UiLanguage::Ja => {
+                    format!("「{name}」が外部で変更されました（このタブに未保存の変更があります）")
+                }
+                UiLanguage::Ko => {
+                    format!(
+                        "\"{name}\"이(가) 외부에서 변경되었으며 이 탭에 저장되지 않은 수정이 있습니다"
+                    )
+                }
+            }
+        } else {
+            match self.0 {
+                UiLanguage::ZhCn => format!("「{name}」已在外部修改"),
+                UiLanguage::ZhTw => format!("「{name}」已在外部修改"),
+                UiLanguage::En => format!("\"{name}\" was modified outside MarkVerse"),
+                UiLanguage::Ja => format!("「{name}」が外部で変更されました"),
+                UiLanguage::Ko => format!("\"{name}\"이(가) 외부에서 변경되었습니다"),
+            }
+        }
+    }
+
+    pub fn external_banner_reload(self) -> &'static str {
+        match self.0 {
+            UiLanguage::ZhCn => "重新载入",
+            UiLanguage::ZhTw => "重新載入",
+            UiLanguage::En => "Reload",
+            UiLanguage::Ja => "再読み込み",
+            UiLanguage::Ko => "다시 불러오기",
+        }
+    }
+
+    pub fn external_banner_save_copy(self) -> &'static str {
+        match self.0 {
+            UiLanguage::ZhCn => "另存副本",
+            UiLanguage::ZhTw => "另存副本",
+            UiLanguage::En => "Save Copy",
+            UiLanguage::Ja => "コピーを保存",
+            UiLanguage::Ko => "사본 저장",
+        }
+    }
+
+    pub fn external_banner_keep_current(self) -> &'static str {
+        match self.0 {
+            UiLanguage::ZhCn => "保留当前",
+            UiLanguage::ZhTw => "保留目前",
+            UiLanguage::En => "Keep Current",
+            UiLanguage::Ja => "現在の内容を保持",
+            UiLanguage::Ko => "현재 내용 유지",
+        }
+    }
+
+    pub fn recovery_skipped_missing_files(self, count: usize) -> String {
+        match self.0 {
+            UiLanguage::ZhCn => format!("上次打开的 {count} 个文件已不存在，已跳过恢复"),
+            UiLanguage::ZhTw => format!("上次開啟的 {count} 個檔案已不存在，已略過復原"),
+            UiLanguage::En => {
+                if count == 1 {
+                    "Skipped 1 previously open file that no longer exists on disk".into()
+                } else {
+                    format!("Skipped {count} previously open files that no longer exist on disk")
+                }
+            }
+            UiLanguage::Ja => {
+                format!(
+                    "前回開いていた {count} 件のファイルが見つからないため復元をスキップしました"
+                )
+            }
+            UiLanguage::Ko => {
+                format!("이전에 열려 있던 {count}개 파일이 없어 복원을 건너뛰었습니다")
+            }
         }
     }
 

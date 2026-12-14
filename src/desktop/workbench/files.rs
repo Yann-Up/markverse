@@ -432,7 +432,7 @@ impl Workbench {
         let err_no_path = crate::i18n::t(self.prefs.language).err_no_save_path;
         let worker = c.background_executor().spawn(async move {
             if let Some(path) = path {
-                storage::create(&path, payload)
+                storage::save_as(&path, payload)
             } else if let Some(existing) = file {
                 storage::save(&existing, payload)
             } else {
@@ -485,6 +485,8 @@ impl Workbench {
                             .update(c, |writer, _| writer.base_dir = base);
                         s.tabs[index].recovered = false;
                         s.tabs[index].conflict = false;
+                        s.tabs[index].external_disk_change = None;
+                        s.tabs[index].external_last_meta = None;
                         s.tabs[index].autosave_failed_rev = None;
                         if let Some(path) = s.tabs[index].path.clone() {
                             s.remember(&path, c);
@@ -1302,6 +1304,22 @@ accent = "#88c0d0"
             c.notify();
         }
     }
+    pub(in crate::desktop) fn keep_current_over_external(
+        &mut self,
+        id: usize,
+        c: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
+            && let Some(fresh) = tab.external_disk_change.take()
+        {
+            tab.saved = fresh.source.clone();
+            tab.file = Some(fresh);
+            tab.conflict = false;
+            tab.autosave_failed_rev = None;
+            self.session_changed();
+            c.notify();
+        }
+    }
     pub(super) fn start_external_file_watcher(&self, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
             let mut last_notice_seen: Option<(String, std::time::Instant)> = None;
@@ -1339,29 +1357,35 @@ accent = "#88c0d0"
                     }
                     // Idle autosave runs in the 250ms `_checkpoint` loop for crisp ~1.2s responsiveness.
                 });
-                let targets: Vec<(usize, PathBuf, Arc<str>, u64, bool)> =
-                    match this.read_with(cx, |s, c| {
-                        s.tabs
-                            .iter()
-                            .filter_map(|t| {
-                                if t.saving {
-                                    return None;
-                                }
-                                let file = t.file.as_ref()?;
-                                let rev = t.writer.read(c).editor.document.revision();
-                                Some((
-                                    t.id,
-                                    file.path.clone(),
-                                    file.source.clone(),
-                                    rev,
-                                    t.dirty(c),
-                                ))
-                            })
-                            .collect()
-                    }) {
-                        Ok(v) => v,
-                        Err(_) => break,
-                    };
+                type WatchTarget = (
+                    usize,
+                    PathBuf,
+                    Arc<str>,
+                    u64,
+                    Option<(Option<std::time::SystemTime>, u64)>,
+                );
+                let targets: Vec<WatchTarget> = match this.read_with(cx, |s, c| {
+                    s.tabs
+                        .iter()
+                        .filter_map(|t| {
+                            if t.saving {
+                                return None;
+                            }
+                            let file = t.file.as_ref()?;
+                            let rev = t.writer.read(c).editor.document.revision();
+                            Some((
+                                t.id,
+                                file.path.clone(),
+                                file.source.clone(),
+                                rev,
+                                t.external_last_meta,
+                            ))
+                        })
+                        .collect()
+                }) {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
                 if targets.is_empty() {
                     continue;
                 }
@@ -1369,11 +1393,23 @@ accent = "#88c0d0"
                     .background_executor()
                     .spawn(async move {
                         let mut updates = Vec::new();
-                        for (id, path, last_disk, rev, was_dirty) in targets {
-                            if let Ok(fresh) = storage::open(&path)
-                                && fresh.source != last_disk
-                            {
-                                updates.push((id, fresh, last_disk, rev, was_dirty));
+                        for (id, path, last_disk, rev, last_meta) in targets {
+                            let Ok(meta) = std::fs::metadata(&path) else {
+                                continue;
+                            };
+                            let cur_meta = (meta.modified().ok(), meta.len());
+                            if last_meta == Some(cur_meta) {
+                                continue;
+                            }
+                            if let Ok(fresh) = storage::open(&path) {
+                                let disk_changed = fresh.source != last_disk;
+                                updates.push((
+                                    id,
+                                    cur_meta,
+                                    if disk_changed { Some(fresh) } else { None },
+                                    last_disk,
+                                    rev,
+                                ));
                             }
                         }
                         updates
@@ -1383,7 +1419,8 @@ accent = "#88c0d0"
                     continue;
                 }
                 let ok = this.update_in(cx, |s, w, c| {
-                    for (id, fresh, last_disk, rev, _was_dirty) in changed {
+                    let mut should_notify = false;
+                    for (id, cur_meta, fresh_opt, last_disk, rev) in changed {
                         let Some(idx) = s.tabs.iter().position(|t| t.id == id) else {
                             continue;
                         };
@@ -1399,6 +1436,10 @@ accent = "#88c0d0"
                         {
                             continue;
                         }
+                        s.tabs[idx].external_last_meta = Some(cur_meta);
+                        let Some(fresh) = fresh_opt else {
+                            continue;
+                        };
                         let cur_rev = s.tabs[idx].writer.read(c).editor.document.revision();
                         if s.prefs.external_change_policy
                             == preferences::ExternalChangePolicy::AutoReload
@@ -1423,17 +1464,30 @@ accent = "#88c0d0"
                             s.tabs[idx].saved = fresh.source.clone();
                             s.tabs[idx].file = Some(fresh);
                             s.tabs[idx].conflict = false;
+                            s.tabs[idx].external_disk_change = None;
                             s.notice =
                                 Some(crate::i18n::t(s.prefs.language).external_synced(&name));
-                        } else if !s.tabs[idx].conflict {
-                            let name = s.tabs[idx].name.clone();
+                            should_notify = true;
+                        } else {
                             s.tabs[idx].conflict = true;
-                            s.notice = Some(
-                                crate::i18n::t(s.prefs.language).external_modified_notice(&name),
-                            );
+                            let already_prompting = s.tabs[idx]
+                                .external_disk_change
+                                .as_ref()
+                                .is_some_and(|d| d.source == fresh.source);
+                            if !already_prompting {
+                                let name = s.tabs[idx].name.clone();
+                                s.tabs[idx].external_disk_change = Some(fresh);
+                                s.notice = Some(
+                                    crate::i18n::t(s.prefs.language)
+                                        .external_modified_notice(&name),
+                                );
+                                should_notify = true;
+                            }
                         }
                     }
-                    c.notify();
+                    if should_notify {
+                        c.notify();
+                    }
                 });
                 if ok.is_err() {
                     break;
