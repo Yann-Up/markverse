@@ -597,6 +597,21 @@ fn execute_read_file(
         };
     };
 
+    if !is_readable_text_file(&full) {
+        return ToolExecution {
+            trace: AgentToolTrace {
+                tool: "read_file".into(),
+                target: rel_path.to_owned(),
+                summary: "blocked".into(),
+                ok: false,
+            },
+            xml_result: format!(
+                "<mv_tool_result name=\"read_file\" path=\"{}\" status=\"error\">File type is not allowed for AI workspace reading.</mv_tool_result>",
+                escape_attr(rel_path)
+            ),
+        };
+    }
+
     let Ok(meta) = fs::metadata(&full) else {
         return ToolExecution {
             trace: AgentToolTrace {
@@ -651,11 +666,19 @@ fn resolve_contained_path(canon_root: &Path, rel: &str) -> Result<PathBuf, ()> {
     }
     let joined = canon_root.join(cleaned);
     let canon = fs::canonicalize(&joined).map_err(|_| ())?;
-    if canon.starts_with(canon_root) {
-        Ok(canon)
-    } else {
-        Err(())
+    if !canon.starts_with(canon_root) {
+        return Err(());
     }
+    let rel_canon = canon.strip_prefix(canon_root).map_err(|_| ())?;
+    for comp in rel_canon.components() {
+        if let std::path::Component::Normal(os) = comp {
+            let name = os.to_string_lossy();
+            if should_skip_dir(&name) {
+                return Err(());
+            }
+        }
+    }
+    Ok(canon)
 }
 
 fn collect_markdown_files(root: &Path, dir: &Path, out: &mut Vec<String>, limit: usize) {
@@ -857,5 +880,54 @@ mod tests {
         );
         assert!(read.trace.ok);
         assert!(read.xml_result.contains("Pure Rust & GPUI."));
+    }
+
+    #[test]
+    fn read_file_blocks_dotfiles_hidden_dirs_and_disallowed_extensions() {
+        let dir = std::env::temp_dir().join(format!("markverse-ai-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::create_dir_all(dir.join(".markverse")).unwrap();
+        fs::write(dir.join(".env"), "API_KEY=secret").unwrap();
+        fs::write(dir.join(".git/config"), "[core]\n").unwrap();
+        fs::write(dir.join("id_rsa.pem"), "PRIVATE KEY").unwrap();
+        fs::write(dir.join(".markverse/style.md"), "# Style\n").unwrap();
+        fs::write(dir.join("note.md"), "# Note\n").unwrap();
+
+        let ctx = ToolContext {
+            workspace_root: Some(dir.clone()),
+            open_tabs: vec![],
+        };
+        for blocked in [".env", ".git/config", "id_rsa.pem"] {
+            let res = execute_tool_call_in_context(
+                &ctx,
+                &ToolCall::ReadFile {
+                    path: blocked.into(),
+                    start_line: None,
+                    end_line: None,
+                },
+            );
+            assert!(!res.trace.ok, "{blocked} must be blocked");
+        }
+        let ok_note = execute_tool_call_in_context(
+            &ctx,
+            &ToolCall::ReadFile {
+                path: "note.md".into(),
+                start_line: None,
+                end_line: None,
+            },
+        );
+        assert!(ok_note.trace.ok);
+        let ok_style = execute_tool_call_in_context(
+            &ctx,
+            &ToolCall::ReadFile {
+                path: ".markverse/style.md".into(),
+                start_line: None,
+                end_line: None,
+            },
+        );
+        assert!(ok_style.trace.ok);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

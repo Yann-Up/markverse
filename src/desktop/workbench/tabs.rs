@@ -177,6 +177,7 @@ impl Workbench {
             saving: false,
             recovered: false,
             conflict: false,
+            autosave_failed_rev: None,
             _subscription: sub,
         });
         self.active = self.tabs.len() - 1;
@@ -522,11 +523,17 @@ impl Workbench {
         let to_save: Vec<usize> = self
             .tabs
             .iter()
-            .filter(|t| t.file.is_some() && !t.saving && !t.conflict && !t.recovered && t.dirty(c))
+            .filter(|t| {
+                if t.file.is_none() || t.saving || t.conflict || t.recovered || !t.dirty(c) {
+                    return false;
+                }
+                let rev = t.writer.read(c).editor.document.revision();
+                t.autosave_failed_rev != Some(rev)
+            })
             .map(|t| t.id)
             .collect();
         for tab_id in to_save {
-            self.write_document(tab_id, None, None, w, c);
+            self.write_document_inner(tab_id, None, None, true, w, c);
         }
     }
     pub(in crate::desktop) fn toggle_paragraph_focus(&mut self, c: &mut Context<Self>) {

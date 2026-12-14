@@ -64,7 +64,7 @@ pub(super) fn build_export_html(
         theme,
         ExportRenderHooks {
             base_dir,
-            inline_local_images: false,
+            inline_local_images: true,
             highlight_code: Some(&hl),
             render_mermaid: Some(&mermaid),
             pdf,
@@ -87,6 +87,12 @@ pub(super) fn build_long_image_html(
     base_dir: Option<&Path>,
 ) -> String {
     let mut html = build_export_html(title, source, theme, palette, base_dir, None);
+    // Allow only our internal height-measurement script on this ephemeral temp file.
+    html = html.replacen(
+        "default-src 'none';",
+        "default-src 'none'; script-src 'unsafe-inline';",
+        1,
+    );
     let shadow = if palette.dark {
         "0 10px 34px rgba(0, 0, 0, 0.36)"
     } else {
@@ -460,7 +466,6 @@ fn run_chromium_long_screenshot(
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-extensions",
-                "--allow-file-access-from-files",
                 "--virtual-time-budget=1500",
                 "--dump-dom",
                 &measure_win,
@@ -504,7 +509,6 @@ fn run_chromium_long_screenshot(
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-extensions",
-                "--allow-file-access-from-files",
                 "--hide-scrollbars",
                 "--virtual-time-budget=1500",
                 &scale_arg,
@@ -576,7 +580,6 @@ fn run_chromium_print_to_pdf(
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-extensions",
-                "--allow-file-access-from-files",
                 "--no-pdf-header-footer",
                 "--generate-pdf-document-outline",
                 &profile_arg,

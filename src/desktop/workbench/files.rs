@@ -396,6 +396,17 @@ impl Workbench {
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
+        self.write_document_inner(id, path, close, false, w, c);
+    }
+    pub(super) fn write_document_inner(
+        &mut self,
+        id: usize,
+        path: Option<PathBuf>,
+        close: Option<bool>,
+        is_autosave: bool,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
         let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
             return;
         };
@@ -474,6 +485,7 @@ impl Workbench {
                             .update(c, |writer, _| writer.base_dir = base);
                         s.tabs[index].recovered = false;
                         s.tabs[index].conflict = false;
+                        s.tabs[index].autosave_failed_rev = None;
                         if let Some(path) = s.tabs[index].path.clone() {
                             s.remember(&path, c);
                             s.sync_ai_session_bound_doc_on_save(
@@ -500,14 +512,15 @@ impl Workbench {
                     Err(error) => {
                         s.save_and_exit = false;
                         s.quit_after_close = false;
-                        s.show_panel(
-                            Panel::Error(
-                                crate::i18n::t(s.prefs.language)
-                                    .save_failed_error(&error.to_string()),
-                            ),
-                            w,
-                            c,
-                        )
+                        let msg =
+                            crate::i18n::t(s.prefs.language).save_failed_error(&error.to_string());
+                        if is_autosave {
+                            s.tabs[index].autosave_failed_rev = Some(snapshot_rev);
+                            s.notice = Some(msg);
+                        } else {
+                            s.tabs[index].autosave_failed_rev = None;
+                            s.show_panel(Panel::Error(msg), w, c);
+                        }
                     }
                 }
                 c.notify();
@@ -1009,6 +1022,25 @@ accent = "#88c0d0"
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
+        let del_key = crate::desktop::recent_path_key(&path.to_string_lossy());
+        let del_prefix = format!("{}/", del_key.trim_end_matches('/'));
+        let matches_target = |tab_path: &PathBuf| {
+            let k = crate::desktop::recent_path_key(&tab_path.to_string_lossy());
+            k == del_key || k.starts_with(&del_prefix)
+        };
+        if self
+            .tabs
+            .iter()
+            .any(|t| t.saving && t.path.as_ref().is_some_and(&matches_target))
+        {
+            self.notice = Some(
+                crate::i18n::t(self.prefs.language)
+                    .notice_saving_wait_close
+                    .into(),
+            );
+            c.notify();
+            return;
+        }
         let target = path.clone();
         let worker = c
             .background_executor()
@@ -1018,11 +1050,27 @@ accent = "#88c0d0"
             let _ = this.update_in(c, |s, w, c| match result {
                 Ok(()) => {
                     let del_key = crate::desktop::recent_path_key(&path.to_string_lossy());
-                    if let Some(idx) = s.tabs.iter().position(|t| {
-                        t.path.as_ref().is_some_and(|p| {
-                            crate::desktop::recent_path_key(&p.to_string_lossy()) == del_key
-                        })
-                    }) {
+                    let del_prefix = format!("{}/", del_key.trim_end_matches('/'));
+                    let mut clean_to_close = Vec::new();
+                    for (idx, tab) in s.tabs.iter_mut().enumerate() {
+                        let affected = tab.path.as_ref().is_some_and(|p| {
+                            let k = crate::desktop::recent_path_key(&p.to_string_lossy());
+                            k == del_key || k.starts_with(&del_prefix)
+                        });
+                        if !affected {
+                            continue;
+                        }
+                        if tab.dirty(c) {
+                            // Never discard unsaved user edits when trashing the backing file/folder:
+                            // detach the tab as a conflict draft so the user can still Save As.
+                            tab.file = None;
+                            tab.path = None;
+                            tab.conflict = true;
+                        } else {
+                            clean_to_close.push(idx);
+                        }
+                    }
+                    for idx in clean_to_close.into_iter().rev() {
                         s.discard_close(idx, false, w, c);
                     }
                     s.forget_recent(&path, c);

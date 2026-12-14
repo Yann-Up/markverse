@@ -494,9 +494,7 @@ impl Writer {
         self.synced_doc_revision = self.editor.document.revision();
     }
     pub(in crate::desktop) fn has_unsynced_prose(&self) -> bool {
-        self.prose.load_error().is_none()
-            && self.prose.preedit().is_none()
-            && self.prose.revision() != self.synced_prose_revision
+        self.prose.load_error().is_none() && self.prose.revision() != self.synced_prose_revision
     }
     pub(in crate::desktop) fn flush_prose_to_editor(&mut self) {
         self.prose_sync_task = None;

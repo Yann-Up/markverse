@@ -64,6 +64,7 @@ pub(in crate::desktop) struct TabState {
     pub path: Option<PathBuf>,
     pub recovered: bool,
     pub conflict: bool,
+    pub autosave_failed_rev: Option<u64>,
     _subscription: Subscription,
 }
 impl TabState {

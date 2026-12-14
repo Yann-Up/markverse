@@ -420,12 +420,9 @@ impl Workbench {
             }
         }
 
-        let workspace_root: Option<PathBuf> = self.folder.clone().or_else(|| {
-            self.tabs
-                .get(self.active)
-                .and_then(|t| t.path.as_deref())
-                .and_then(|p| p.parent().map(PathBuf::from))
-        });
+        // Only expose disk tools when the user explicitly opened a workspace folder
+        // (never implicitly expose a single file's parent directory such as `$HOME`).
+        let workspace_root: Option<PathBuf> = self.folder.clone();
         let has_tools = workspace_root.is_some() || !open_tabs.is_empty();
         let tool_ctx = ToolContext {
             workspace_root,

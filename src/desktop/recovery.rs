@@ -413,13 +413,22 @@ impl Workbench {
                     } else {
                         0.
                     };
+                    let dirty = tab.dirty(c);
+                    let (draft_source, draft_original) = if !dirty && !path.is_empty() {
+                        // Clean file-backed tabs reload directly from disk in `session::restore`;
+                        // omitting their full text prevents large open files from exhausting the
+                        // 64 MiB recovery journal budget.
+                        (String::new(), String::new())
+                    } else {
+                        (source, tab.saved.to_string())
+                    };
                     Draft {
                         id: tab.id.to_string(),
                         name,
                         path,
-                        dirty: tab.dirty(c),
-                        source,
-                        original: tab.saved.to_string(),
+                        dirty,
+                        source: draft_source,
+                        original: draft_original,
                         revision: snapshot.revision,
                         anchor,
                         head,

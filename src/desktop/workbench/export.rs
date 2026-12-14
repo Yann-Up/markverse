@@ -56,6 +56,11 @@ impl Workbench {
             let tag = format!("<head>\n<base href=\"{base_url}\">");
             html.replace_range(pos..pos + 6, &tag);
         }
+        html = html.replacen(
+            "default-src 'none';",
+            "default-src 'none'; script-src 'unsafe-inline';",
+            1,
+        );
         let print_script = "<script>window.addEventListener('load',function(){setTimeout(function(){window.print();},120);});</script></body>";
         if let Some(pos) = html.rfind("</body>") {
             html.replace_range(pos..pos + 7, print_script);

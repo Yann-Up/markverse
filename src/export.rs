@@ -301,7 +301,7 @@ pub fn to_html_with_options(
                         && let Some(svg) = render_svg(&code_buf)
                     {
                         body.push_str("<div class=\"mermaid-card\">");
-                        body.push_str(&svg);
+                        body.push_str(&sanitize_mermaid_svg(&svg));
                         body.push_str("</div>\n");
                     } else {
                         let lang_label = if lang_token.is_empty() {
@@ -737,6 +737,7 @@ pub fn to_html_with_options(
 <html lang="{html_lang}">
 <head>
 <meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: file: https:; style-src 'unsafe-inline'; font-src data: file:;" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>{title_clean}</title>
 <style>
@@ -1210,6 +1211,49 @@ pub fn path_to_file_url(path: &Path) -> String {
         }
     }
     out
+}
+
+/// Sanitize an inline Mermaid SVG before embedding into exported/preview HTML:
+/// strips `<script>` and `<foreignObject>` elements, inline `on*` event handlers,
+/// and non-allowlisted `href` / `xlink:href` URLs (such as `javascript:`).
+pub fn sanitize_mermaid_svg(svg: &str) -> String {
+    use regex::Regex;
+    use std::sync::LazyLock;
+
+    static RE_SCRIPT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)<script\b[^>]*>.*?</script>|<script\b[^>]*/>").unwrap());
+    static RE_FOREIGN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?is)<foreignObject\b[^>]*>.*?</foreignObject>|<foreignObject\b[^>]*/>")
+            .unwrap()
+    });
+    static RE_EVENT_ATTR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#).unwrap()
+    });
+    static RE_HREF_ATTR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\s+(?:xlink:)?href\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap()
+    });
+
+    let no_scripts = RE_SCRIPT.replace_all(svg, "");
+    let no_foreign = RE_FOREIGN.replace_all(&no_scripts, "");
+    let no_events = RE_EVENT_ATTR.replace_all(&no_foreign, "");
+    RE_HREF_ATTR
+        .replace_all(&no_events, |caps: &regex::Captures<'_>| {
+            let val = caps
+                .get(1)
+                .or_else(|| caps.get(2))
+                .map(|m| m.as_str().trim())
+                .unwrap_or("");
+            let lower = val.to_ascii_lowercase();
+            if lower.starts_with("https://")
+                || lower.starts_with("http://")
+                || lower.starts_with('#')
+            {
+                caps[0].to_owned()
+            } else {
+                String::new()
+            }
+        })
+        .into_owned()
 }
 
 /// Lightweight, zero-JS LaTeX-to-MathML converter for offline HTML/PDF vector math rendering.
@@ -1699,5 +1743,29 @@ mod tests {
         assert!(html.contains("font-size: 15px;"));
         assert!(html.contains("font-variant-ligatures: none;"));
         assert!(html.contains("font-variant-numeric: tabular-nums;"));
+    }
+
+    #[test]
+    fn sanitizes_mermaid_svg_scripts_handlers_and_javascript_hrefs() {
+        let dirty = concat!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"alert(1)\">",
+            "<script>alert(2)</script>",
+            "<foreignObject><body><img src=x onerror=alert(3)></body></foreignObject>",
+            "<a href=\"javascript:alert(4)\" xlink:href='JaVaScRiPt:alert(5)'><text>bad</text></a>",
+            "<a href=\"https://markverse.cc\"><text>ok</text></a>",
+            "<use href=\"#arrow\"/>",
+            "</svg>"
+        );
+        let clean = sanitize_mermaid_svg(dirty);
+        assert!(!clean.to_ascii_lowercase().contains("<script"));
+        assert!(!clean.to_ascii_lowercase().contains("<foreignobject"));
+        assert!(!clean.to_ascii_lowercase().contains("onload="));
+        assert!(!clean.to_ascii_lowercase().contains("javascript:"));
+        assert!(clean.contains("href=\"https://markverse.cc\""));
+        assert!(clean.contains("href=\"#arrow\""));
+
+        let html = to_html("xss.md", "# Test\n", ExportTheme::default());
+        assert!(html.contains("Content-Security-Policy"));
+        assert!(html.contains("default-src 'none'"));
     }
 }
