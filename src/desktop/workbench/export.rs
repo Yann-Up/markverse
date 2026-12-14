@@ -6,6 +6,27 @@ use gpui_kit::*;
 use std::{path::PathBuf, sync::Arc};
 
 impl Workbench {
+    fn build_export_theme(&self, p: crate::desktop::theme::Palette) -> crate::export::ExportTheme {
+        crate::export::ExportTheme {
+            paper: p.paper,
+            rail: p.rail,
+            edge: p.edge,
+            ink: p.ink,
+            muted: p.muted,
+            accent: p.accent,
+            dark: p.dark,
+            serif: self.serif,
+            prose_font: self.prefs.prose_font,
+            prose_font_family: self.prefs.prose_font_family.clone(),
+            code_font_family: self.prefs.code_font_family.clone(),
+            prose_size: self.prose.round() as u8,
+            line_height_x100: self.prefs.line_height_x100,
+            code_size: self.prefs.code_size,
+            code_ligatures: self.prefs.code_ligatures,
+            column: self.column.round() as u16,
+            language: self.prefs.language,
+        }
+    }
     pub(in crate::desktop) fn print_document(&mut self, w: &mut Window, c: &mut Context<Self>) {
         let p = self.p();
         self.flush_active_prose(c);
@@ -23,18 +44,7 @@ impl Workbench {
         let mut html = crate::desktop::pdf_export::build_export_html(
             &title,
             &source,
-            crate::export::ExportTheme {
-                paper: p.paper,
-                ink: p.ink,
-                muted: p.muted,
-                accent: p.accent,
-                rail: p.rail,
-                edge: p.edge,
-                dark: p.dark,
-                serif: self.serif,
-                column: self.column.round() as u16,
-                language: self.prefs.language,
-            },
+            self.build_export_theme(p),
             p,
             base_dir.as_deref(),
             None,
@@ -118,18 +128,7 @@ impl Workbench {
         let html = crate::desktop::pdf_export::build_export_html(
             &title,
             &source,
-            crate::export::ExportTheme {
-                paper: p.paper,
-                rail: p.rail,
-                edge: p.edge,
-                ink: p.ink,
-                muted: p.muted,
-                accent: p.accent,
-                dark: p.dark,
-                serif: self.serif,
-                column: self.column as u16,
-                language: self.prefs.language,
-            },
+            self.build_export_theme(p),
             p,
             base_dir.as_deref(),
             None,
@@ -217,18 +216,7 @@ impl Workbench {
         let title = tab.name.clone();
         let source = tab.writer.read(c).editor.document.source().to_owned();
         let base_dir = self.export_image_dir.clone();
-        let export_theme = crate::export::ExportTheme {
-            paper: p.paper,
-            rail: p.rail,
-            edge: p.edge,
-            ink: p.ink,
-            muted: p.muted,
-            accent: p.accent,
-            dark: p.dark,
-            serif: self.serif,
-            column: self.column as u16,
-            language: self.prefs.language,
-        };
+        let export_theme = self.build_export_theme(p);
         let lang = self.prefs.language;
         self.export_image_gen = self.export_image_gen.wrapping_add(1);
         let generation = self.export_image_gen;
@@ -409,18 +397,7 @@ impl Workbench {
             .as_ref()
             .and_then(|p| p.parent())
             .map(PathBuf::from);
-        let export_theme = crate::export::ExportTheme {
-            paper: p.paper,
-            rail: p.rail,
-            edge: p.edge,
-            ink: p.ink,
-            muted: p.muted,
-            accent: p.accent,
-            dark: p.dark,
-            serif: self.serif,
-            column: self.column as u16,
-            language: self.prefs.language,
-        };
+        let export_theme = self.build_export_theme(p);
         let pdf_config = self.pdf_export_config;
         let stem = crate::export::strip_markdown_extension(&title);
         let default_name = format!("{stem}.pdf");
@@ -444,6 +421,7 @@ impl Workbench {
                 });
                 let dest = path.clone();
                 let worker = c.background_executor().spawn(async move {
+                    let export_lang = export_theme.language;
                     let html = crate::desktop::pdf_export::build_export_html(
                         &title,
                         &source,
@@ -452,12 +430,8 @@ impl Workbench {
                         base_dir.as_deref(),
                         Some(pdf_config),
                     );
-                    crate::desktop::pdf_export::export_pdf_to_path(
-                        &html,
-                        &dest,
-                        export_theme.language,
-                    )
-                    .map(|()| dest)
+                    crate::desktop::pdf_export::export_pdf_to_path(&html, &dest, export_lang)
+                        .map(|()| dest)
                 });
                 let result = worker.await;
                 let _ = this.update_in(c, |s, w, c| match result {

@@ -96,6 +96,7 @@ impl Workbench {
         let p = self.p();
         let lh = f32::from(self.prefs.line_height_x100) / 100.;
         let code_size = f32::from(self.prefs.code_size);
+        let code_ligatures = self.prefs.code_ligatures;
         let prose_font = self.prefs.prose_font;
         let prose_font_family = self.prefs.prose_font_family.clone();
         let code_font_family = self.prefs.code_font_family.clone();
@@ -110,6 +111,7 @@ impl Workbench {
                 writer.prose_size = self.prose;
                 writer.line_height_ratio = lh;
                 writer.code_size = code_size;
+                writer.code_ligatures = code_ligatures;
                 writer.ai_enabled = ai_enabled;
                 writer.language = language;
                 writer.column = self.column;
@@ -155,7 +157,10 @@ impl Workbench {
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
-        self.prefs.ui_scale = scale.clamp(12, 14);
+        self.prefs.ui_scale = scale.clamp(
+            crate::typography::UI_SCALE_MIN,
+            crate::typography::UI_SCALE_MAX,
+        );
         self.p().apply_with_typography(
             Some(w),
             f32::from(self.prefs.ui_scale),
@@ -163,6 +168,12 @@ impl Workbench {
             &self.prefs.code_font_family,
             c,
         );
+        c.notify();
+        self.persist_preferences(c);
+    }
+    pub(in crate::desktop) fn toggle_code_ligatures(&mut self, c: &mut Context<Self>) {
+        self.prefs.code_ligatures = !self.prefs.code_ligatures;
+        self.sync_writers_preferences(c);
         c.notify();
         self.persist_preferences(c);
     }

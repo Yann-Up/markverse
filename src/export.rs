@@ -1,5 +1,8 @@
 //! Self-contained, theme-matched standalone HTML & print-ready PDF export for Markdown documents.
-use crate::{i18n, markdown, preferences::UiLanguage};
+use crate::{
+    i18n, markdown,
+    preferences::{ProseFont, UiLanguage},
+};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::{
     collections::{HashMap, HashSet},
@@ -66,7 +69,7 @@ pub struct ExportRenderHooks<'a> {
     pub pdf: Option<PdfExportConfig>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ExportTheme {
     pub paper: u32,
     pub rail: u32,
@@ -76,6 +79,13 @@ pub struct ExportTheme {
     pub accent: u32,
     pub dark: bool,
     pub serif: bool,
+    pub prose_font: ProseFont,
+    pub prose_font_family: String,
+    pub code_font_family: String,
+    pub prose_size: u8,
+    pub line_height_x100: u16,
+    pub code_size: u8,
+    pub code_ligatures: bool,
     pub column: u16,
     pub language: UiLanguage,
 }
@@ -91,9 +101,38 @@ impl Default for ExportTheme {
             accent: 0x2d4f7c,
             dark: false,
             serif: false,
+            prose_font: ProseFont::System,
+            prose_font_family: String::new(),
+            code_font_family: String::new(),
+            prose_size: crate::typography::PROSE_SIZE_DEFAULT,
+            line_height_x100: crate::typography::LINE_HEIGHT_DEFAULT_X100,
+            code_size: crate::typography::CODE_SIZE_DEFAULT,
+            code_ligatures: true,
             column: 720,
             language: UiLanguage::ZhCn,
         }
+    }
+}
+
+fn css_quote_font_family(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let sanitized: String = trimmed
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '"' | '\'' | ';' | '{' | '}' | '\\' | '<' | '>' | '\r' | '\n'
+            )
+        })
+        .collect();
+    let sanitized = sanitized.trim();
+    if sanitized.is_empty() {
+        None
+    } else {
+        Some(format!("\"{sanitized}\""))
     }
 }
 
@@ -627,10 +666,55 @@ pub fn to_html_with_options(
         "#ffffff"
     };
 
-    let font_stack = if theme.serif {
-        "\"Songti SC\", \"Noto Serif CJK SC\", \"SimSun\", Georgia, serif"
+    let effective_preset = if theme.serif && theme.prose_font == ProseFont::System {
+        ProseFont::Serif
     } else {
-        "-apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Microsoft YaHei UI\", \"Segoe UI\", sans-serif"
+        theme.prose_font
+    };
+    let effective_style =
+        crate::typography::infer_font_style(&theme.prose_font_family, effective_preset);
+    let default_code_stack = "\"JetBrains Mono\", ui-monospace, \"Cascadia Code\", \"SFMono-Regular\", Consolas, \"PingFang SC\", \"Microsoft YaHei\", monospace";
+    let code_font_stack = match css_quote_font_family(&theme.code_font_family) {
+        Some(custom) => format!("{custom}, {default_code_stack}"),
+        None => default_code_stack.to_owned(),
+    };
+    let base_prose_stack = match effective_style {
+        ProseFont::Serif => {
+            "\"Source Serif 4\", \"Songti SC\", \"Source Han Serif SC\", \"Noto Serif CJK SC\", \"STSong\", Georgia, serif"
+        }
+        ProseFont::Mono => code_font_stack.as_str(),
+        ProseFont::System => {
+            "\"Inter\", -apple-system, BlinkMacSystemFont, \"PingFang SC\", \"HarmonyOS Sans SC\", \"Source Han Sans SC\", \"Noto Sans CJK SC\", \"Microsoft YaHei\", \"Segoe UI\", sans-serif"
+        }
+    };
+    let font_stack = match css_quote_font_family(&theme.prose_font_family) {
+        Some(custom) => format!("{custom}, {base_prose_stack}"),
+        None => base_prose_stack.to_owned(),
+    };
+    let prose_px = theme.prose_size.clamp(
+        crate::typography::PROSE_SIZE_MIN,
+        crate::typography::PROSE_SIZE_MAX,
+    );
+    let line_height_ratio = f32::from(theme.line_height_x100.clamp(120, 220)) / 100.0;
+    let code_px = theme.code_size.clamp(
+        crate::typography::CODE_SIZE_MIN,
+        crate::typography::CODE_SIZE_MAX,
+    );
+    let code_lh = crate::typography::CODE_BLOCK_LINE_HEIGHT;
+    let inline_code_em = crate::typography::INLINE_CODE_SCALE;
+    let table_em = crate::typography::TABLE_CELL_SCALE;
+    let h1 = crate::typography::heading_metrics(1);
+    let h2 = crate::typography::heading_metrics(2);
+    let h3 = crate::typography::heading_metrics(3);
+    let h4 = crate::typography::heading_metrics(4);
+    let (h1_scale, h1_lh) = (h1.scale, h1.line_height);
+    let (h2_scale, h2_lh) = (h2.scale, h2.line_height);
+    let (h3_scale, h3_lh) = (h3.scale, h3.line_height);
+    let (h4_scale, h4_lh) = (h4.scale, h4.line_height);
+    let code_ligatures_css = if theme.code_ligatures {
+        "normal"
+    } else {
+        "none"
     };
     let title_clean = escape_html(strip_markdown_extension(title));
     let mark_bg = if theme.dark {
@@ -670,8 +754,8 @@ body {{
   background: var(--paper);
   color: var(--ink);
   font-family: {font_stack};
-  font-size: 17px;
-  line-height: 1.78;
+  font-size: {prose_px}px;
+  line-height: {line_height_ratio:.2};
   text-autospace: normal;
   hanging-punctuation: allow-end;
   line-break: strict;
@@ -714,10 +798,11 @@ aside.toc a {{
   text-decoration: none;
 }}
 aside.toc a:hover {{ color: var(--accent); }}
-h1, h2, h3 {{ font-weight: 600; line-height: 1.35; color: var(--ink); }}
-h1 {{ font-size: 2em; margin: 0 0 0.7em; }}
-h2 {{ font-size: 1.48em; margin: 1.8em 0 0.55em; }}
-h3 {{ font-size: 1.24em; margin: 1.5em 0 0.45em; }}
+h1, h2, h3, h4 {{ color: var(--ink); }}
+h1 {{ font-size: {h1_scale:.2}em; font-weight: 700; line-height: {h1_lh:.2}; margin: 0 0 0.65em; }}
+h2 {{ font-size: {h2_scale:.2}em; font-weight: 700; line-height: {h2_lh:.2}; margin: 1.75em 0 0.5em; }}
+h3 {{ font-size: {h3_scale:.2}em; font-weight: 600; line-height: {h3_lh:.2}; margin: 1.45em 0 0.42em; }}
+h4 {{ font-size: {h4_scale:.2}em; font-weight: 600; line-height: {h4_lh:.2}; margin: 1.25em 0 0.35em; }}
 p {{ margin: 0 0 1.05em; }}
 a {{ color: var(--accent); text-underline-offset: 3px; overflow-wrap: anywhere; }}
 mark {{ background: {mark_bg}; color: inherit; padding: 0.05em 0.28em; border-radius: 3px; }}
@@ -763,12 +848,15 @@ li:has(> .task-box), li:has(> p > .task-box) {{
   border-color: var(--accent);
 }}
 code {{
-  font-family: ui-monospace, "Cascadia Code", "SFMono-Regular", Consolas, monospace;
-  font-size: 0.88em;
+  font-family: {code_font_stack};
+  font-size: {inline_code_em:.2}em;
+  font-variant-ligatures: {code_ligatures_css};
+  font-variant-numeric: tabular-nums;
   background: var(--rail);
+  border: 1px solid var(--edge);
   color: var(--accent);
-  padding: 2px 6px;
-  border-radius: 5px;
+  padding: 1px 5px;
+  border-radius: 4px;
   overflow-wrap: anywhere;
 }}
 .code-card {{
@@ -779,7 +867,7 @@ code {{
   overflow: hidden;
 }}
 .code-lang {{
-  font-family: ui-monospace, Consolas, monospace;
+  font-family: {code_font_stack};
   font-size: 12px;
   color: var(--muted);
   padding: 8px 14px;
@@ -790,11 +878,14 @@ code {{
   padding: 12px 16px;
   overflow-x: auto;
   white-space: pre;
-  line-height: 1.6;
+  font-size: {code_px}px;
+  line-height: {code_lh:.2};
   -webkit-overflow-scrolling: touch;
 }}
 .code-card code {{
   background: none;
+  border: 0;
+  font-size: inherit;
   color: var(--ink);
   padding: 0;
   white-space: pre;
@@ -811,7 +902,8 @@ table {{
   width: 100%;
   min-width: max-content;
   border-collapse: collapse;
-  font-size: 0.92em;
+  font-size: {table_em:.2}em;
+  font-variant-numeric: tabular-nums;
 }}
 th, td {{
   padding: 10px 14px;
@@ -1583,5 +1675,29 @@ mod tests {
         assert_eq!(strip_markdown_extension("page.mdx"), "page");
         assert_eq!(strip_markdown_extension("plain.txt"), "plain.txt");
         assert_eq!(strip_markdown_extension(".md"), ".md");
+    }
+
+    #[test]
+    fn html_export_syncs_custom_typography_and_ligatures() {
+        let html = to_html(
+            "demo.md",
+            "# Heading\n\nBody with `code`.\n",
+            ExportTheme {
+                prose_font_family: "LXGW WenKai".into(),
+                code_font_family: "Fira Code".into(),
+                prose_size: 18,
+                line_height_x100: 185,
+                code_size: 15,
+                code_ligatures: false,
+                ..ExportTheme::default()
+            },
+        );
+        assert!(html.contains("\"LXGW WenKai\", \"Source Serif 4\""));
+        assert!(html.contains("\"Fira Code\", \"JetBrains Mono\""));
+        assert!(html.contains("font-size: 18px;"));
+        assert!(html.contains("line-height: 1.85;"));
+        assert!(html.contains("font-size: 15px;"));
+        assert!(html.contains("font-variant-ligatures: none;"));
+        assert!(html.contains("font-variant-numeric: tabular-nums;"));
     }
 }

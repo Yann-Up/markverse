@@ -204,22 +204,22 @@ impl Element for Surface {
                 let image_visual =
                     image_index.is_some() && !(sel_head >= start && sel_head <= start + line.len());
                 let font_size = if source_mode {
-                    px(view.code_size.clamp(12., 18.))
+                    px(view.code_size.clamp(
+                        f32::from(crate::typography::CODE_SIZE_MIN),
+                        f32::from(crate::typography::CODE_SIZE_MAX),
+                    ))
                 } else {
                     px(view.prose_size
                         * if code || table_index.is_some() {
-                            0.88
+                            crate::typography::INLINE_CODE_SCALE
+                        } else if heading > 0 {
+                            crate::typography::heading_metrics(heading).scale
                         } else {
-                            match heading {
-                                1 => 2.0,
-                                2 => 1.48,
-                                3 => 1.24,
-                                _ => 1.,
-                            }
+                            1.
                         })
                 };
                 let line_height = if source_mode {
-                    font_size * 1.62
+                    font_size * crate::typography::CODE_BLOCK_LINE_HEIGHT
                 } else if let (Some(ti), true) = (table_index, table_visual) {
                     let t = &projection.syntax.tables[ti];
                     if t.head.start <= src_start && src_start < t.head.end {
@@ -266,14 +266,21 @@ impl Element for Surface {
                         cx,
                     )
                 });
-                font.fallbacks = crate::desktop::theme::prose_font_fallbacks(
-                    if use_code_font {
-                        crate::preferences::ProseFont::Mono
-                    } else {
-                        effective_prose_font
-                    },
-                    cx,
-                );
+                font.fallbacks = if use_code_font {
+                    crate::desktop::theme::prose_font_fallbacks(
+                        crate::preferences::ProseFont::Mono,
+                        cx,
+                    )
+                } else {
+                    crate::desktop::theme::prose_font_fallbacks_for(
+                        effective_prose_font,
+                        &view.prose_font_family,
+                        cx,
+                    )
+                };
+                if use_code_font {
+                    font.features = crate::desktop::theme::code_font_features(view.code_ligatures);
+                }
                 if heading > 0 {
                     font.weight = FontWeight::SEMIBOLD;
                 }

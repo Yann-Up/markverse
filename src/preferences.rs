@@ -1167,6 +1167,8 @@ pub struct Preferences {
     pub line_height_x100: u16,
     /// Code block font size in DIP (`12..=18`).
     pub code_size: u8,
+    /// Enable OpenType programming ligatures (`=>`, `!=`, `->`) in code blocks & source mode.
+    pub code_ligatures: bool,
     /// Reading column width in DIP (`640` | `720` | `840` | `960`).
     pub column: u16,
     /// Whether Markdown tables auto-fit column widths by cell content (`true`) or use equal widths (`false`).
@@ -1237,15 +1239,16 @@ impl Default for Preferences {
             appearance: AppearanceMode::Light,
             system: false,
             language: UiLanguage::ZhCn,
-            ui_scale: 13,
+            ui_scale: crate::typography::UI_SCALE_DEFAULT,
             ui_font: String::new(),
             prose_font: ProseFont::System,
             prose_font_family: String::new(),
             code_font_family: String::new(),
             serif: false,
-            prose: 16,
-            line_height_x100: 168,
-            code_size: 14,
+            prose: crate::typography::PROSE_SIZE_DEFAULT,
+            line_height_x100: crate::typography::LINE_HEIGHT_DEFAULT_X100,
+            code_size: crate::typography::CODE_SIZE_DEFAULT,
+            code_ligatures: true,
             column: 720,
             table_auto_width: true,
             sidebar_width: SIDEBAR_WIDTH_DEFAULT,
@@ -1419,6 +1422,9 @@ impl Preferences {
                     if !(12..=18).contains(&result.code_size) {
                         return Err(io::Error::other("代码字号超出范围"));
                     }
+                }
+                "code_ligatures" => {
+                    result.code_ligatures = value.parse().map_err(io::Error::other)?;
                 }
                 "column" => {
                     result.column = value.parse().map_err(io::Error::other)?;
@@ -1722,6 +1728,7 @@ serif={}\n\
 prose={}\n\
 line_height={}\n\
 code_size={}\n\
+code_ligatures={}\n\
 column={}\n\
 table_auto_width={}\n\
 sidebar_width={}\n\
@@ -1787,6 +1794,7 @@ update_auto_check={}\n",
             self.prose,
             self.line_height_x100,
             self.code_size,
+            self.code_ligatures,
             self.column,
             self.table_auto_width,
             self.sidebar_width
@@ -2212,6 +2220,7 @@ mod tests {
             prose: 16,
             line_height_x100: 185,
             code_size: 14,
+            code_ligatures: false,
             column: 960,
             table_auto_width: false,
             sidebar_width: 320,

@@ -1357,12 +1357,24 @@ impl Workbench {
                                     format!("{} px", self.prefs.code_size),
                                     t.set_dec_code_size,
                                     t.set_inc_code_size,
-                                    self.prefs.code_size > 12,
-                                    self.prefs.code_size < 18,
+                                    self.prefs.code_size > crate::typography::CODE_SIZE_MIN,
+                                    self.prefs.code_size < crate::typography::CODE_SIZE_MAX,
                                     fp,
                                 )
                                 .on_dec(cx.listener(|s, _, _, c| s.resize_code(-1, c)))
                                 .on_inc(cx.listener(|s, _, _, c| s.resize_code(1, c))),
+                            ))
+                            .child(setting_row(
+                                t.set_code_ligatures,
+                                t.set_code_ligatures_desc,
+                                fp,
+                                UiSwitch::new(
+                                    "pref-code-ligatures",
+                                    self.prefs.code_ligatures,
+                                    t.set_code_ligatures,
+                                    fp,
+                                )
+                                .on_click(cx.listener(|s, _, _, c| s.toggle_code_ligatures(c))),
                             ))
                             .child(setting_row(
                                 t.set_column_width,
@@ -3938,61 +3950,43 @@ impl Workbench {
                 .into_any_element()
         };
 
-        // Release notes scrollable box
-        let notes_lines: Vec<AnyElement> = match primary_release.as_ref() {
-            Some(rel) if !rel.body.trim().is_empty() => rel
-                .body
-                .lines()
-                .take(80)
-                .map(|raw| {
-                    let trimmed = raw.trim();
-                    if trimmed.is_empty() {
-                        div().h(px(6.)).into_any_element()
-                    } else if let Some(heading) = trimmed
-                        .strip_prefix("### ")
-                        .or_else(|| trimmed.strip_prefix("## "))
-                        .or_else(|| trimmed.strip_prefix("# "))
+        // Release notes scrollable box — rendered natively via MarkVerse's own
+        // detached Markdown AST previewer (cached by body hash to avoid per-frame reparsing).
+        let notes_content: AnyElement = match primary_release.as_ref() {
+            Some(rel) if !rel.body.trim().is_empty() => {
+                use std::{
+                    cell::RefCell,
+                    hash::{Hash, Hasher},
+                };
+                thread_local! {
+                    static RELEASE_NOTES_AST: RefCell<Option<(u64, usize, crate::rich_editor::model::Node)>> =
+                        const { RefCell::new(None) };
+                }
+                let body = rel.body.trim();
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                body.hash(&mut h);
+                let key = (h.finish(), body.len());
+                let doc = RELEASE_NOTES_AST.with(|cell| {
+                    let mut cache = cell.borrow_mut();
+                    if let Some((kh, kl, node)) = cache.as_ref()
+                        && *kh == key.0
+                        && *kl == key.1
                     {
-                        div()
-                            .pt(px(4.))
-                            .pb(px(2.))
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(fp.ink))
-                            .child(heading.to_owned())
-                            .into_any_element()
-                    } else if let Some(item) = trimmed
-                        .strip_prefix("- ")
-                        .or_else(|| trimmed.strip_prefix("* "))
-                    {
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap(px(6.))
-                            .pl(px(4.))
-                            .text_size(px(12.5))
-                            .line_height(px(19.))
-                            .text_color(rgb(fp.ink))
-                            .child(div().text_color(rgb(fp.muted)).child("•"))
-                            .child(div().flex_1().min_w_0().child(item.to_owned()))
-                            .into_any_element()
-                    } else {
-                        div()
-                            .text_size(px(12.5))
-                            .line_height(px(19.))
-                            .text_color(rgb(fp.ink))
-                            .child(trimmed.to_owned())
-                            .into_any_element()
+                        return node.clone();
                     }
-                })
-                .collect(),
-            _ => vec![
-                div()
-                    .text_size(px(12.5))
-                    .text_color(rgb(fp.muted))
-                    .child(t.upd_no_notes)
-                    .into_any_element(),
-            ],
+                    let parsed = crate::prose_engine::ProseEngine::from_markdown(body)
+                        .doc()
+                        .clone();
+                    *cache = Some((key.0, key.1, parsed.clone()));
+                    parsed
+                });
+                crate::desktop::prose_view::render_markdown_preview_blocks(&doc, fp, 12.5, 1.58, cx)
+            }
+            _ => div()
+                .text_size(px(12.5))
+                .text_color(rgb(fp.muted))
+                .child(t.upd_no_notes)
+                .into_any_element(),
         };
 
         let notes_box = div()
@@ -4011,8 +4005,7 @@ impl Workbench {
             })
             .flex()
             .flex_col()
-            .gap(px(3.))
-            .children(notes_lines);
+            .child(notes_content);
 
         // Collapsible "Previous Versions" section
         let history_section = if !history_releases.is_empty() {

@@ -22,6 +22,7 @@ pub mod secrets;
 pub mod session;
 pub(crate) mod sort;
 pub mod storage;
+pub mod typography;
 pub mod updater;
 
 #[cfg(feature = "desktop")]

@@ -139,6 +139,7 @@ pub(super) struct TextBlockElement {
     pub(super) line_height: Pixels,
     pub(super) base_weight: FontWeight,
     pub(super) is_code: bool,
+    pub(super) tabular_numerals: bool,
     pub(super) soft_wrap: bool,
     pub(super) gutter_width: Pixels,
     pub(super) dimmed: bool,
@@ -190,6 +191,7 @@ impl Element for TextBlockElement {
         let line_height = self.line_height;
         let base_weight = self.base_weight;
         let is_code = self.is_code;
+        let tabular_numerals = self.tabular_numerals;
         let soft_wrap = self.soft_wrap;
         let gutter_width = self.gutter_width;
         let dimmed = self.dimmed;
@@ -209,10 +211,16 @@ impl Element for TextBlockElement {
             &view.code_font_family,
             cx,
         );
-        let prose_fallbacks = crate::desktop::theme::prose_font_fallbacks(effective_prose_font, cx);
+        let prose_fallbacks = crate::desktop::theme::prose_font_fallbacks_for(
+            effective_prose_font,
+            &view.prose_font_family,
+            cx,
+        );
         let code_fallbacks =
             crate::desktop::theme::prose_font_fallbacks(crate::preferences::ProseFont::Mono, cx);
         let mono_font = crate::desktop::theme::resolve_code_font(&view.code_font_family, cx);
+        let code_features = crate::desktop::theme::code_font_features(view.code_ligatures);
+        let tnum_features = crate::desktop::theme::tabular_numerals_features();
 
         let mut style = Style::default();
         if is_code && !soft_wrap {
@@ -253,6 +261,11 @@ impl Element for TextBlockElement {
             } else {
                 prose_fallbacks.clone()
             };
+            if is_code {
+                base_font.features = code_features.clone();
+            } else if tabular_numerals {
+                base_font.features = tnum_features.clone();
+            }
 
             let mut segments = Vec::new();
             let mut top = px(0.);
@@ -314,6 +327,7 @@ impl Element for TextBlockElement {
                         let mut r_font = if sp.code {
                             let mut cf = font(mono_font.clone());
                             cf.fallbacks = code_fallbacks.clone();
+                            cf.features = code_features.clone();
                             cf
                         } else {
                             base_font.clone()
@@ -564,20 +578,19 @@ impl Element for TextBlockElement {
 
         // 1. Paint subtle, feather-light inline code / highlight pills BEFORE selection & text
         let pill_h = (self.font_size * 1.24).min(self.line_height - px(2.));
-        let pill_vpad = (self.line_height - pill_h) / 2.;
         for seg in segs.iter() {
             if seg.pills.is_empty() {
                 continue;
             }
             for (byte_r, kind) in &seg.pills {
-                let a = seg
-                    .shape
-                    .position_for_index(byte_r.start, self.line_height)
-                    .unwrap_or_default();
-                let b = seg
-                    .shape
-                    .position_for_index(byte_r.end, self.line_height)
-                    .unwrap_or_default();
+                if byte_r.is_empty() {
+                    continue;
+                }
+                // Use downstream affinity for the pill start so a span that wraps cleanly
+                // onto the next visual line starts at x = 0 on that line instead of leaving
+                // a phantom empty pill at the trailing edge of the previous line.
+                let a = caret_position_for_index(&seg.shape, byte_r.start, self.line_height, true);
+                let b = caret_position_for_index(&seg.shape, byte_r.end, self.line_height, false);
                 let bg = match kind {
                     PillKind::Code => p.code_bg(self.dimmed),
                     PillKind::Highlight => p.highlight_bg(self.dimmed),
@@ -599,27 +612,57 @@ impl Element for TextBlockElement {
                         ..rgb(*hex).into()
                     },
                 };
-                let mut y = a.y;
-                while y <= b.y {
-                    let x = if y == a.y { a.x } else { px(0.) };
-                    let right = if y == b.y {
+                let lh_f32 = f32::from(self.line_height).max(1.0);
+                let start_line = (f32::from(a.y) / lh_f32).round().max(0.0) as usize;
+                let end_line = (f32::from(b.y) / lh_f32).round().max(0.0) as usize;
+                for line_idx in start_line..=end_line {
+                    let y = self.line_height * line_idx as f32;
+                    let x = if line_idx == start_line { a.x } else { px(0.) };
+                    let right = if line_idx == end_line {
                         b.x
+                    } else if let Some(boundary) = seg.shape.wrap_boundaries.get(line_idx)
+                        && let Some(run) = seg.shape.unwrapped_layout.runs.get(boundary.run_ix)
+                        && let Some(glyph) = run.glyphs.get(boundary.glyph_ix)
+                    {
+                        caret_position_for_index(&seg.shape, glyph.index, self.line_height, false).x
                     } else {
                         seg.shape.width().max(px(6.))
                     };
+                    if right <= x + px(0.5) {
+                        continue;
+                    }
+                    let is_code_pill = matches!(kind, PillKind::Code);
+                    let this_pill_h = if is_code_pill {
+                        (self.font_size * 1.18).min(self.line_height - px(2.))
+                    } else {
+                        pill_h
+                    };
+                    let this_vpad = (self.line_height - this_pill_h) / 2.;
                     let rect = Bounds::new(
-                        seg.origin + point(x - px(2.5), y + pill_vpad),
-                        size((right - x + px(5.)).max(px(6.)), pill_h),
+                        seg.origin + point(x - px(2.5), y + this_vpad),
+                        size((right - x + px(5.)).max(px(6.)), this_pill_h),
                     );
+                    let (border_widths, border_color) = if is_code_pill {
+                        let mut bc: Hsla = rgb(p.edge).into();
+                        bc.a = if self.dimmed {
+                            0.18
+                        } else if p.dark {
+                            0.55
+                        } else {
+                            0.72
+                        };
+                        (Edges::all(px(0.75)), bc)
+                    } else {
+                        (Edges::default(), transparent_black())
+                    };
                     window.paint_quad(quad(
                         rect,
-                        Corners::all(px(3.5)),
+                        Corners::all(px(4.)),
                         bg,
-                        Edges::default(),
-                        transparent_black(),
+                        border_widths,
+                        border_color,
                         BorderStyle::Solid,
                     ));
-                    y += self.line_height;
                 }
             }
         }

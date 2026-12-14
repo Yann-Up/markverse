@@ -643,6 +643,7 @@ pub(super) fn render_math_editor_card(
                     line_height,
                     base_weight: FontWeight::NORMAL,
                     is_code: true,
+                    tabular_numerals: true,
                     soft_wrap: true,
                     gutter_width: px(0.),
                     dimmed,

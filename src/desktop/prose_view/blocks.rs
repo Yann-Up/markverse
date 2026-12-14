@@ -59,27 +59,15 @@ pub(super) fn render_block_node(
                 .get("level")
                 .and_then(Value::as_u64)
                 .unwrap_or(1) as u8;
-            let scale = match level {
-                1 => 1.85,
-                2 => 1.44,
-                3 => 1.22,
-                4 => 1.08,
-                _ => 0.98,
-            };
-            let font_size = px(prose_size * scale);
-            let line_height = font_size
-                * match level {
-                    1 => 1.28,
-                    2 => 1.32,
-                    3 => 1.36,
-                    _ => 1.42,
-                };
-            let weight = if level <= 2 {
+            let hm = crate::typography::heading_metrics(level);
+            let font_size = px(prose_size * hm.scale);
+            let line_height = font_size * hm.line_height;
+            let weight = if hm.bold {
                 FontWeight::BOLD
             } else {
                 FontWeight::SEMIBOLD
             };
-            let heading_color: Hsla = if level >= 5 {
+            let heading_color: Hsla = if hm.muted {
                 rgb(p.muted).into()
             } else {
                 rgb(p.heading_ink()).into()
@@ -136,6 +124,7 @@ pub(super) fn render_block_node(
                     line_height,
                     base_weight: weight,
                     is_code: false,
+                    tabular_numerals: false,
                     soft_wrap: true,
                     gutter_width: px(0.),
                     dimmed,
@@ -146,24 +135,19 @@ pub(super) fn render_block_node(
             };
             div()
                 .w_full()
-                .mb(px(match level {
-                    1 => 6.,
-                    2 => 4.,
-                    3 => 2.,
-                    _ => 0.,
-                }))
+                .mb(px(hm.margin_bottom))
                 .child(heading_body)
                 .into_any_element()
         }
         "paragraph" => {
             let font_size = px(if bctx.in_table {
-                prose_size * 0.89
+                prose_size * crate::typography::TABLE_CELL_SCALE
             } else {
                 prose_size
             });
             let line_height = font_size
                 * if bctx.in_table {
-                    1.46
+                    crate::typography::TABLE_CELL_LINE_HEIGHT
                 } else {
                     writer.line_height_ratio
                 };
@@ -274,6 +258,7 @@ pub(super) fn render_block_node(
                     line_height,
                     base_weight,
                     is_code: false,
+                    tabular_numerals: bctx.in_table,
                     soft_wrap: true,
                     gutter_width: px(0.),
                     dimmed,
@@ -792,8 +777,11 @@ pub(super) fn render_block_node(
             let runs_spec = collect_code_spans(writer, block_id, &lang, &text);
             let content_start = node_pos + 1;
             let content_end = content_start + node.content().size();
-            let font_size = px(writer.code_size.clamp(12., 18.));
-            let line_height = font_size * 1.62;
+            let font_size = px(writer.code_size.clamp(
+                f32::from(crate::typography::CODE_SIZE_MIN),
+                f32::from(crate::typography::CODE_SIZE_MAX),
+            ));
+            let line_height = font_size * crate::typography::CODE_BLOCK_LINE_HEIGHT;
             let label = if lang.is_empty() {
                 crate::i18n::current().code_plain_text.to_owned()
             } else {
@@ -813,7 +801,7 @@ pub(super) fn render_block_node(
                 .flex_col()
                 .items_end()
                 .font_family(cx.theme().mono_font_family.clone())
-                .text_size(px(prose_size * 0.76))
+                .text_size(px(prose_size * crate::typography::CODE_LINE_NUMBER_SCALE))
                 .text_color(Hsla {
                     a: if dimmed { 0.14 } else { 0.36 },
                     ..rgb(p.muted).into()
@@ -982,6 +970,7 @@ pub(super) fn render_block_node(
                                     line_height,
                                     base_weight: FontWeight::NORMAL,
                                     is_code: true,
+                                    tabular_numerals: true,
                                     soft_wrap: true,
                                     gutter_width: px(0.),
                                     dimmed,
@@ -1004,6 +993,7 @@ pub(super) fn render_block_node(
                                     line_height,
                                     base_weight: FontWeight::NORMAL,
                                     is_code: true,
+                                    tabular_numerals: true,
                                     soft_wrap: false,
                                     gutter_width: px(0.),
                                     dimmed,

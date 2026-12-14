@@ -341,8 +341,15 @@ impl ProseEngine {
         let head_byte = pm_offset_to_text_byte(parent, rpos.parent_offset).min(text.len());
         let line_start_byte = text[..head_byte].rfind('\n').map_or(0, |i| i + 1);
         let line_rest = &text[line_start_byte..];
-        let remove_chars = if line_rest.starts_with('\t') {
+        let remove_bytes: usize = if line_rest.starts_with('\t') {
             1
+        } else if line_rest.starts_with('\u{3000}') {
+            line_rest
+                .chars()
+                .take(2)
+                .take_while(|&c| c == '\u{3000}')
+                .map(char::len_utf8)
+                .sum()
         } else {
             line_rest
                 .chars()
@@ -350,11 +357,11 @@ impl ProseEngine {
                 .take_while(|&c| c == ' ')
                 .count()
         };
-        if remove_chars == 0 {
+        if remove_bytes == 0 {
             return false;
         }
         let from = block_start + text_byte_to_pm_offset(parent, line_start_byte);
-        let to = block_start + text_byte_to_pm_offset(parent, line_start_byte + remove_chars);
+        let to = block_start + text_byte_to_pm_offset(parent, line_start_byte + remove_bytes);
         let mut tr = self.state.tr();
         tr.set_origin(TransactionOrigin::Input);
         if tr.delete(from, to).is_ok() {

@@ -1,9 +1,46 @@
 use gpui_kit::{
-    App, FontFallbacks, Hsla, SharedString, Window,
+    App, FontFallbacks, FontFeatures, Hsla, SharedString, Window,
     component::{Theme, ThemeMode},
     px, rgb, transparent_black,
 };
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+
+/// OpenType tabular numerals (`tnum`) so status counters, line numbers, and
+/// numeric table columns stay horizontally aligned without jitter.
+pub fn tabular_numerals_features() -> FontFeatures {
+    static TNUM: OnceLock<FontFeatures> = OnceLock::new();
+    TNUM.get_or_init(|| FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)])))
+        .clone()
+}
+
+/// OpenType features for code blocks, inline code, and Markdown source mode:
+/// always enables tabular digits (`tnum`), and toggles programming ligatures
+/// (`calt`, `liga`) according to user preference.
+pub fn code_font_features(ligatures: bool) -> FontFeatures {
+    static LIG_ON: OnceLock<FontFeatures> = OnceLock::new();
+    static LIG_OFF: OnceLock<FontFeatures> = OnceLock::new();
+    if ligatures {
+        LIG_ON
+            .get_or_init(|| {
+                FontFeatures(Arc::new(vec![
+                    ("tnum".to_owned(), 1),
+                    ("calt".to_owned(), 1),
+                    ("liga".to_owned(), 1),
+                ]))
+            })
+            .clone()
+    } else {
+        LIG_OFF
+            .get_or_init(|| {
+                FontFeatures(Arc::new(vec![
+                    ("tnum".to_owned(), 1),
+                    ("calt".to_owned(), 0),
+                    ("liga".to_owned(), 0),
+                ]))
+            })
+            .clone()
+    }
+}
 
 /// Cached, deduplicated list of horizontal font families installed on this machine.
 /// Filtering out Windows `@...` vertical CJK variants keeps the picker clean.
@@ -52,37 +89,50 @@ pub fn default_ui_font(cx: &App) -> SharedString {
 }
 
 /// Editorial sans-serif primary font for long-form prose reading & writing.
-/// On Windows, avoids the horizontally cramped `Microsoft YaHei UI` control font by
-/// pairing an open humanist Latin face (`Inter` / `Segoe UI`) with a clean non-UI CJK
-/// fallback chain (`PingFang SC` / `HarmonyOS Sans SC` / `MiSans` / `Source Han Sans SC`
-/// / `Noto Sans CJK SC` / standard `Microsoft YaHei`).
+/// Prefers the bundled SIL OFL `Inter` Variable font across all platforms so
+/// Latin, punctuation, and numerals are crisp everywhere, paired with a clean
+/// platform CJK fallback chain (`PingFang SC` / `HarmonyOS Sans SC` / `MiSans`
+/// / `Source Han Sans SC` / `Noto Sans CJK SC` / standard `Microsoft YaHei`).
 pub fn default_prose_font(cx: &App) -> SharedString {
     if cfg!(target_os = "windows") {
         first_installed_font(
-            &["Inter", "Segoe UI", "Segoe UI Variable", "Microsoft YaHei"],
+            &[
+                crate::typography::BUNDLED_SANS_FAMILY,
+                "Segoe UI",
+                "Segoe UI Variable",
+                "Microsoft YaHei",
+            ],
             ".SystemUIFont",
             cx,
         )
     } else if cfg!(target_os = "macos") {
-        ".SystemUIFont".into()
+        first_installed_font(
+            &[crate::typography::BUNDLED_SANS_FAMILY],
+            ".SystemUIFont",
+            cx,
+        )
     } else {
         first_installed_font(
-            &["Inter", "Noto Sans", "Ubuntu", "DejaVu Sans"],
+            &[
+                crate::typography::BUNDLED_SANS_FAMILY,
+                "Noto Sans",
+                "Ubuntu",
+                "DejaVu Sans",
+            ],
             ".SystemUIFont",
             cx,
         )
     }
 }
 
-/// Cached editorial CJK fallback chain so Latin primary faces (`Segoe UI`, `Inter`,
-/// `Georgia`, or monospace code fonts) never fall back to cramped UI glyphs or `SimSun`.
+/// Cached editorial CJK fallback chain so Latin primary faces (`Inter`,
+/// `Source Serif 4`, `JetBrains Mono`, `Georgia`, `Segoe UI`) always pair with
+/// matching-style CJK glyphs (Sans ↔ Sans, Serif ↔ Serif) and never fall back
+/// to cramped UI glyphs or `SimSun`.
 pub fn prose_font_fallbacks(
     preset: crate::preferences::ProseFont,
     cx: &App,
 ) -> Option<FontFallbacks> {
-    if cfg!(target_os = "macos") {
-        return None;
-    }
     static SANS_FALLBACKS: OnceLock<Option<FontFallbacks>> = OnceLock::new();
     static SERIF_FALLBACKS: OnceLock<Option<FontFallbacks>> = OnceLock::new();
     let slot = match preset {
@@ -90,34 +140,55 @@ pub fn prose_font_fallbacks(
         _ => &SANS_FALLBACKS,
     };
     slot.get_or_init(|| {
-        let candidates: &[&str] = match (cfg!(target_os = "windows"), preset) {
-            (true, crate::preferences::ProseFont::Serif) => &[
-                "Source Han Serif SC",
-                "Noto Serif CJK SC",
-                "STZhongsong",
-                "STSong",
-                "FangSong",
-                "SimSun",
-                "Microsoft YaHei",
-            ],
-            (true, _) => &[
-                "PingFang SC",
-                "HarmonyOS Sans SC",
-                "MiSans",
-                "Source Han Sans SC",
-                "Noto Sans CJK SC",
-                "Microsoft YaHei",
-            ],
-            (false, crate::preferences::ProseFont::Serif) => &[
-                "Noto Serif CJK SC",
-                "Source Han Serif SC",
-                "Noto Sans CJK SC",
-            ],
-            (false, _) => &[
-                "Noto Sans CJK SC",
-                "Source Han Sans SC",
-                "WenQuanYi Micro Hei",
-            ],
+        let candidates: &[&str] = if cfg!(target_os = "macos") {
+            match preset {
+                crate::preferences::ProseFont::Serif => &[
+                    "Songti SC",
+                    "STSong",
+                    "Source Han Serif SC",
+                    "Noto Serif CJK SC",
+                    "PingFang SC",
+                ],
+                _ => &[
+                    "PingFang SC",
+                    "Hiragino Sans GB",
+                    "Source Han Sans SC",
+                    "Noto Sans CJK SC",
+                ],
+            }
+        } else if cfg!(target_os = "windows") {
+            match preset {
+                crate::preferences::ProseFont::Serif => &[
+                    "Source Han Serif SC",
+                    "Noto Serif CJK SC",
+                    "STZhongsong",
+                    "STSong",
+                    "FangSong",
+                    "SimSun",
+                    "Microsoft YaHei",
+                ],
+                _ => &[
+                    "PingFang SC",
+                    "HarmonyOS Sans SC",
+                    "MiSans",
+                    "Source Han Sans SC",
+                    "Noto Sans CJK SC",
+                    "Microsoft YaHei",
+                ],
+            }
+        } else {
+            match preset {
+                crate::preferences::ProseFont::Serif => &[
+                    "Noto Serif CJK SC",
+                    "Source Han Serif SC",
+                    "Noto Sans CJK SC",
+                ],
+                _ => &[
+                    "Noto Sans CJK SC",
+                    "Source Han Sans SC",
+                    "WenQuanYi Micro Hei",
+                ],
+            }
         };
         let installed = installed_fonts(cx);
         let list: Vec<String> = candidates
@@ -134,12 +205,25 @@ pub fn prose_font_fallbacks(
     .clone()
 }
 
+/// Style-aware CJK fallback resolution: when the user explicitly selects a font
+/// family (e.g. `"Source Serif 4"`, `"Georgia"`, or `"LXGW WenKai"`), infers
+/// whether it is Serif, Mono, or Sans so the CJK fallback chain matches its
+/// visual style rather than forcing a Sans fallback onto a Serif primary font.
+pub fn prose_font_fallbacks_for(
+    preset: crate::preferences::ProseFont,
+    explicit_family: &str,
+    cx: &App,
+) -> Option<FontFallbacks> {
+    let style = crate::typography::infer_font_style(explicit_family, preset);
+    prose_font_fallbacks(style, cx)
+}
+
 pub fn default_mono_font(cx: &App) -> SharedString {
     if cfg!(target_os = "macos") {
         first_installed_font(
             &[
+                crate::typography::BUNDLED_MONO_FAMILY,
                 "SF Mono",
-                "JetBrains Mono",
                 "Menlo",
                 "Monaco",
                 "Courier New",
@@ -150,9 +234,9 @@ pub fn default_mono_font(cx: &App) -> SharedString {
     } else if cfg!(target_os = "windows") {
         first_installed_font(
             &[
+                crate::typography::BUNDLED_MONO_FAMILY,
                 "Cascadia Mono",
                 "Cascadia Code",
-                "JetBrains Mono",
                 "Fira Code",
                 "Consolas",
                 "Courier New",
@@ -163,7 +247,7 @@ pub fn default_mono_font(cx: &App) -> SharedString {
     } else {
         first_installed_font(
             &[
-                "JetBrains Mono",
+                crate::typography::BUNDLED_MONO_FAMILY,
                 "Fira Code",
                 "Noto Sans Mono",
                 "DejaVu Sans Mono",
@@ -180,13 +264,20 @@ pub fn default_serif_font(cx: &App) -> SharedString {
     let fallback = default_prose_font(cx);
     if cfg!(target_os = "macos") {
         first_installed_font(
-            &["Songti SC", "STSong", "New York", "Georgia"],
+            &[
+                crate::typography::BUNDLED_SERIF_FAMILY,
+                "Songti SC",
+                "STSong",
+                "New York",
+                "Georgia",
+            ],
             fallback.as_ref(),
             cx,
         )
     } else if cfg!(target_os = "windows") {
         first_installed_font(
             &[
+                crate::typography::BUNDLED_SERIF_FAMILY,
                 "Georgia",
                 "Palatino Linotype",
                 "Source Han Serif SC",
@@ -202,6 +293,7 @@ pub fn default_serif_font(cx: &App) -> SharedString {
     } else {
         first_installed_font(
             &[
+                crate::typography::BUNDLED_SERIF_FAMILY,
                 "Noto Serif CJK SC",
                 "Source Han Serif SC",
                 "Noto Serif",
@@ -323,9 +415,10 @@ pub fn curated_ui_fonts(cx: &App) -> Vec<&'static str> {
 /// Popular reading & writing fonts available on this machine (sans + editorial serif + CJK).
 pub fn curated_prose_fonts(cx: &App) -> Vec<&'static str> {
     const CANDIDATES: &[&str] = &[
+        "Inter",
+        "Source Serif 4",
         "Segoe UI",
         "Segoe UI Variable",
-        "Inter",
         "Microsoft YaHei",
         "PingFang SC",
         "HarmonyOS Sans SC",
@@ -359,9 +452,9 @@ pub fn curated_prose_fonts(cx: &App) -> Vec<&'static str> {
 /// Popular coding / monospace fonts available on this machine.
 pub fn curated_code_fonts(cx: &App) -> Vec<&'static str> {
     const CANDIDATES: &[&str] = &[
+        "JetBrains Mono",
         "Cascadia Mono",
         "Cascadia Code",
-        "JetBrains Mono",
         "Fira Code",
         "Source Code Pro",
         "SF Mono",
@@ -1160,7 +1253,7 @@ impl Palette {
             t.font_size = px(ui_scale.clamp(12., 14.));
             t.font_family = ui_font;
             t.mono_font_family = mono_font;
-            t.mono_font_size = px((ui_scale - 0.5).clamp(11., 14.));
+            t.mono_font_size = px(crate::typography::ui_mono_size(ui_scale));
             t.radius = px(8.);
             t.radius_lg = px(16.);
             t.window_radius = px(0.);

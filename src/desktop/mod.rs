@@ -162,14 +162,29 @@ pub fn sample_document() -> String {
 }
 
 static STIX_TWO_MATH_OTF: &[u8] = include_bytes!("../../assets/fonts/STIXTwoMath-Regular.otf");
+static INTER_VAR_TTF: &[u8] = include_bytes!("../../assets/fonts/Inter-Variable.ttf");
+static INTER_ITALIC_VAR_TTF: &[u8] = include_bytes!("../../assets/fonts/Inter-Italic-Variable.ttf");
+static SOURCE_SERIF_4_VAR_TTF: &[u8] =
+    include_bytes!("../../assets/fonts/SourceSerif4-Variable.ttf");
+static SOURCE_SERIF_4_ITALIC_VAR_TTF: &[u8] =
+    include_bytes!("../../assets/fonts/SourceSerif4-Italic-Variable.ttf");
+static JETBRAINS_MONO_VAR_TTF: &[u8] =
+    include_bytes!("../../assets/fonts/JetBrainsMono-Variable.ttf");
+static JETBRAINS_MONO_ITALIC_VAR_TTF: &[u8] =
+    include_bytes!("../../assets/fonts/JetBrainsMono-Italic-Variable.ttf");
 
 pub fn init(cx: &mut App) {
     gpui_kit::init(cx);
-    if let Err(err) = cx
-        .text_system()
-        .add_fonts(vec![std::borrow::Cow::Borrowed(STIX_TWO_MATH_OTF)])
-    {
-        log::warn!("failed to register bundled STIX Two Math font: {err}");
+    if let Err(err) = cx.text_system().add_fonts(vec![
+        std::borrow::Cow::Borrowed(STIX_TWO_MATH_OTF),
+        std::borrow::Cow::Borrowed(INTER_VAR_TTF),
+        std::borrow::Cow::Borrowed(INTER_ITALIC_VAR_TTF),
+        std::borrow::Cow::Borrowed(SOURCE_SERIF_4_VAR_TTF),
+        std::borrow::Cow::Borrowed(SOURCE_SERIF_4_ITALIC_VAR_TTF),
+        std::borrow::Cow::Borrowed(JETBRAINS_MONO_VAR_TTF),
+        std::borrow::Cow::Borrowed(JETBRAINS_MONO_ITALIC_VAR_TTF),
+    ]) {
+        log::warn!("failed to register bundled editorial fonts: {err}");
     }
     THEME_FAMILIES[0].light.apply(None, cx);
     writer::bind(cx);

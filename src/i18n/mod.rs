@@ -735,6 +735,8 @@ define_strings!(
     set_code_size_desc,
     set_dec_code_size,
     set_inc_code_size,
+    set_code_ligatures,
+    set_code_ligatures_desc,
     set_column_width,
     set_column_width_desc,
     set_col_narrow,

@@ -366,8 +366,13 @@ impl Render for Writer {
                             s.prose.indent_code_block_selection(s.tab_size as usize)
                                 || s.prose.insert_text(spaces)
                         } else {
+                            // Lists & tables handle Tab structurally first; ordinary paragraphs
+                            // insert two full-width ideographic spaces (`　　`) so Chinese two-char
+                            // first-line indentation is preserved cleanly in CommonMark without
+                            // ever being stripped or turned into an indented code block.
                             s.prose.handle_key("Tab")
-                                || (s.prose.selection().empty() && s.prose.insert_text(spaces))
+                                || (s.prose.selection().empty()
+                                    && s.prose.insert_text("\u{3000}\u{3000}"))
                         };
                         if handled {
                             s.after_prose_edit(w, c);

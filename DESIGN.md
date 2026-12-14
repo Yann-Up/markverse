@@ -78,11 +78,11 @@ Interface typography and document typography have separate roles. Appearance pre
 | Menu and button labels | 12.5–13 DIP, 400 | Crisp desktop density (30–32 DIP slash/context rows, 36 DIP utility menu rows), Regular weight for clean CJK rendering |
 | Supporting metadata | 11–12 DIP, 400 | Secondary by color and position; never make essential status illegible |
 | Brand label | 15 DIP, about 600 | Support recognition without becoming a heading above the document |
-| Prose | 15 DIP, 400, 1.68 line height | Preserve the user's 14–24 DIP preference; inspect Chinese and mixed-language paragraphs |
-| H1 / H2 / H3 | 1.65 / 1.34 / 1.15 times prose, 600–700 | Calm editorial hierarchy, not oversized marketing display typography; verify spacing and wrapped headings |
-| Code | About 87% of prose size, system monospace | Literal spacing stays meaningful; code controls remain in the interface scale |
+| Prose | 16 DIP, 400, 1.68 line height | Preserve the user's 14–24 DIP preference; inspect Chinese and mixed-language paragraphs |
+| H1 / H2 / H3 / H4 | 1.85 / 1.44 / 1.22 / 1.08 times prose, 600–700 | Shared via `src/typography.rs` across canvas, preview and export; calm editorial hierarchy |
+| Code | 14 DIP default (12–18 DIP) for blocks/source, 0.88em for inline export | Bundled `JetBrains Mono` (SIL OFL) with optional OpenType ligatures and `tnum` numerals; code controls remain in the interface scale |
 
-Use the platform system sans for interface text. Offer system or serif document text without importing a brand font. Check actual Chinese fallback, punctuation, Latin text, digits and emoji on supported platforms. Do not apply negative tracking to Chinese prose or blindly reuse a website's display-font tracking.
+Use the platform system sans for interface text so chrome stays native. Bundle open-source SIL OFL editorial base fonts (`Inter` Variable, `Source Serif 4` Variable, `JetBrains Mono` Variable, and `STIX Two Math`) for consistent Latin/numeric/code/math rendering across platforms, paired with style-matched system CJK fallback chains (`PingFang SC` / `HarmonyOS Sans SC` / `MiSans` / `Source Han` / `Noto CJK` / standard `Microsoft YaHei` / `Songti SC`) while allowing full user override. Check actual Chinese fallback, punctuation, Latin text, digits and emoji on supported platforms. Do not apply negative tracking to Chinese prose or blindly reuse a website's display-font tracking.
 
 Headings belong more closely to the following paragraph than to the preceding one. Lists use hanging indents; continuation lines align with their text. Quotes use a quiet rule. Code uses a restrained surface. Neither headings nor normal paragraphs need their own cards.
 
