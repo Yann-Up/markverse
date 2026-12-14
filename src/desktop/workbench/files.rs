@@ -1062,18 +1062,12 @@ accent = "#88c0d0"
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
-        let del_key = crate::desktop::recent_path_key(&path.to_string_lossy());
-        let sep = std::path::MAIN_SEPARATOR;
-        let del_prefix = format!("{}{sep}", del_key.trim_end_matches(sep));
-        let matches_target = |tab_path: &PathBuf| {
-            let k = crate::desktop::recent_path_key(&tab_path.to_string_lossy());
-            k == del_key || k.starts_with(&del_prefix)
-        };
-        if self
-            .tabs
-            .iter()
-            .any(|t| t.saving && t.path.as_ref().is_some_and(&matches_target))
-        {
+        if self.tabs.iter().any(|t| {
+            t.saving
+                && t.path
+                    .as_deref()
+                    .is_some_and(|p| path_matches_target(p, &path))
+        }) {
             self.notice = Some(
                 crate::i18n::t(self.prefs.language)
                     .notice_saving_wait_close
@@ -1090,28 +1084,23 @@ accent = "#88c0d0"
             let result = worker.await;
             let _ = this.update_in(c, |s, w, c| match result {
                 Ok(()) => {
-                    let del_key = crate::desktop::recent_path_key(&path.to_string_lossy());
-                    let sep = std::path::MAIN_SEPARATOR;
-                    let del_prefix = format!("{}{sep}", del_key.trim_end_matches(sep));
                     let mut clean_to_close = Vec::new();
                     let mut kept_dirty_draft = false;
                     for (idx, tab) in s.tabs.iter_mut().enumerate() {
-                        let affected = tab.path.as_ref().is_some_and(|p| {
-                            let k = crate::desktop::recent_path_key(&p.to_string_lossy());
-                            k == del_key || k.starts_with(&del_prefix)
-                        });
-                        if !affected {
-                            continue;
-                        }
-                        if tab.dirty(c) {
-                            // Never discard unsaved user edits when trashing the backing file/folder:
-                            // detach the tab as a conflict draft so the user can still Save As.
-                            tab.file = None;
-                            tab.path = None;
-                            tab.conflict = true;
-                            kept_dirty_draft = true;
-                        } else {
-                            clean_to_close.push(idx);
+                        match classify_delete_disposition(tab.path.as_deref(), &path, tab.dirty(c))
+                        {
+                            DeleteTabDisposition::Keep => {}
+                            DeleteTabDisposition::DetachToConflictDraft => {
+                                // Never discard unsaved user edits when trashing the backing file/folder:
+                                // detach the tab as a conflict draft so the user can still Save As.
+                                tab.file = None;
+                                tab.path = None;
+                                tab.conflict = true;
+                                kept_dirty_draft = true;
+                            }
+                            DeleteTabDisposition::Close => {
+                                clean_to_close.push(idx);
+                            }
                         }
                     }
                     for idx in clean_to_close.into_iter().rev() {
@@ -1566,5 +1555,100 @@ fn write_os_file_clipboard(path: &std::path::Path) -> Result<(), String> {
         try_tool("wl-copy", &["--type", "text/uri-list"])
             .or_else(|_| try_tool("xclip", &["-selection", "clipboard", "-t", "text/uri-list"]))
             .map_err(|_| "Install wl-copy (Wayland) or xclip (X11) to copy files".to_owned())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeleteTabDisposition {
+    Keep,
+    Close,
+    DetachToConflictDraft,
+}
+
+/// Returns `true` when `tab_path` is the exact `target_path` or a descendant
+/// inside `target_path` (normalized with platform separators and case rules).
+pub(in crate::desktop) fn path_matches_target(
+    tab_path: &std::path::Path,
+    target_path: &std::path::Path,
+) -> bool {
+    let target_key = crate::desktop::recent_path_key(&target_path.to_string_lossy());
+    if target_key.is_empty() {
+        return false;
+    }
+    let sep = std::path::MAIN_SEPARATOR;
+    let target_prefix = format!("{}{sep}", target_key.trim_end_matches(sep));
+    let tab_key = crate::desktop::recent_path_key(&tab_path.to_string_lossy());
+    tab_key == target_key || tab_key.starts_with(&target_prefix)
+}
+
+fn classify_delete_disposition(
+    tab_path: Option<&std::path::Path>,
+    target_path: &std::path::Path,
+    dirty: bool,
+) -> DeleteTabDisposition {
+    let Some(path) = tab_path else {
+        return DeleteTabDisposition::Keep;
+    };
+    if !path_matches_target(path, target_path) {
+        return DeleteTabDisposition::Keep;
+    }
+    if dirty {
+        DeleteTabDisposition::DetachToConflictDraft
+    } else {
+        DeleteTabDisposition::Close
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DeleteTabDisposition, classify_delete_disposition, path_matches_target};
+    use std::path::Path;
+
+    #[test]
+    fn delete_protection_preserves_dirty_tabs_and_matches_folder_subpaths_safely() {
+        let target_file = Path::new("/vault/notes/todo.md");
+        assert_eq!(
+            classify_delete_disposition(Some(target_file), target_file, false),
+            DeleteTabDisposition::Close
+        );
+        assert_eq!(
+            classify_delete_disposition(Some(target_file), target_file, true),
+            DeleteTabDisposition::DetachToConflictDraft
+        );
+        assert_eq!(
+            classify_delete_disposition(None, target_file, true),
+            DeleteTabDisposition::Keep
+        );
+
+        let target_dir = Path::new("/vault/notes");
+        assert_eq!(
+            classify_delete_disposition(Some(Path::new("/vault/notes/sub/a.md")), target_dir, true),
+            DeleteTabDisposition::DetachToConflictDraft
+        );
+        assert_eq!(
+            classify_delete_disposition(
+                Some(Path::new("/vault/notes/sub/b.md")),
+                target_dir,
+                false
+            ),
+            DeleteTabDisposition::Close
+        );
+        // Sibling directory sharing a string prefix must NOT be matched.
+        assert_eq!(
+            classify_delete_disposition(Some(Path::new("/vault/notes2/a.md")), target_dir, false),
+            DeleteTabDisposition::Keep
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            assert!(path_matches_target(
+                Path::new(r"C:\Vault\Notes\Sub\Doc.md"),
+                Path::new("c:/vault/notes")
+            ));
+            assert!(!path_matches_target(
+                Path::new(r"C:\Vault\Notes2\Doc.md"),
+                Path::new(r"C:\Vault\Notes")
+            ));
+        }
     }
 }

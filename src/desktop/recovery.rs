@@ -428,14 +428,8 @@ impl Workbench {
                         0.
                     };
                     let dirty = tab.dirty(c);
-                    let (draft_source, draft_original) = if !dirty && !path.is_empty() {
-                        // Clean file-backed tabs reload directly from disk in `session::restore`;
-                        // omitting their full text prevents large open files from exhausting the
-                        // 64 MiB recovery journal budget.
-                        (String::new(), String::new())
-                    } else {
-                        (source, tab.saved.to_string())
-                    };
+                    let (draft_source, draft_original) =
+                        checkpoint_draft_sources(!path.is_empty(), dirty, &source, &tab.saved);
                     Draft {
                         id: tab.id.to_string(),
                         name,
@@ -743,5 +737,46 @@ impl Workbench {
                 super::ai_history::flush_pending_ai_history_ops(root, ai_history_ops);
             }
         })
+    }
+}
+
+/// Choose what `source` and `original` strings to persist in `session.json`.
+/// Clean file-backed tabs reload directly from disk in `session::restore`, so
+/// omitting their full text prevents large open files from exhausting the
+/// 64 MiB recovery journal budget.
+fn checkpoint_draft_sources(
+    has_path: bool,
+    dirty: bool,
+    source: &str,
+    saved: &str,
+) -> (String, String) {
+    if has_path && !dirty {
+        (String::new(), String::new())
+    } else {
+        (source.to_owned(), saved.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::checkpoint_draft_sources;
+
+    #[test]
+    fn clean_file_backed_tabs_omit_full_text_from_recovery_checkpoint() {
+        let big = "a".repeat(1024);
+        assert_eq!(
+            checkpoint_draft_sources(true, false, &big, &big),
+            (String::new(), String::new())
+        );
+        // Dirty file-backed tabs preserve both current edits and original baseline.
+        assert_eq!(
+            checkpoint_draft_sources(true, true, "edited", "saved"),
+            ("edited".into(), "saved".into())
+        );
+        // Untitled tabs (no path) always preserve their full content even when clean.
+        assert_eq!(
+            checkpoint_draft_sources(false, false, "scratch", ""),
+            ("scratch".into(), String::new())
+        );
     }
 }

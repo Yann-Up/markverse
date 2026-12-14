@@ -526,11 +526,16 @@ impl Workbench {
             .tabs
             .iter()
             .filter(|t| {
-                if t.file.is_none() || t.saving || t.conflict || t.recovered || !t.dirty(c) {
-                    return false;
-                }
                 let rev = t.writer.read(c).editor.document.revision();
-                t.autosave_failed_rev != Some(rev)
+                should_autosave_tab(
+                    t.file.is_some(),
+                    t.saving,
+                    t.conflict,
+                    t.recovered,
+                    t.dirty(c),
+                    rev,
+                    t.autosave_failed_rev,
+                )
             })
             .map(|t| t.id)
             .collect();
@@ -559,5 +564,68 @@ impl Workbench {
         }
         c.notify();
         self.persist_preferences(c);
+    }
+}
+
+/// Pure eligibility check for idle autosave: skips untitled, saving, conflicted,
+/// recovered, or clean tabs, and backs off after a failed autosave until the
+/// document revision advances.
+fn should_autosave_tab(
+    has_file: bool,
+    saving: bool,
+    conflict: bool,
+    recovered: bool,
+    dirty: bool,
+    current_rev: u64,
+    failed_rev: Option<u64>,
+) -> bool {
+    has_file && !saving && !conflict && !recovered && dirty && failed_rev != Some(current_rev)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_autosave_tab;
+
+    #[test]
+    fn autosave_backs_off_on_failed_revision_until_next_edit() {
+        assert!(should_autosave_tab(
+            true, false, false, false, true, 5, None
+        ));
+        // Same revision after failure must not retry in a 250ms loop.
+        assert!(!should_autosave_tab(
+            true,
+            false,
+            false,
+            false,
+            true,
+            5,
+            Some(5)
+        ));
+        // Editing to a new revision re-enables autosave.
+        assert!(should_autosave_tab(
+            true,
+            false,
+            false,
+            false,
+            true,
+            6,
+            Some(5)
+        ));
+        // Guard flags always suppress autosave.
+        assert!(!should_autosave_tab(
+            false, false, false, false, true, 6, None
+        ));
+        assert!(!should_autosave_tab(
+            true, true, false, false, true, 6, None
+        ));
+        assert!(!should_autosave_tab(
+            true, false, true, false, true, 6, None
+        ));
+        assert!(!should_autosave_tab(
+            true, false, false, true, true, 6, None
+        ));
+        assert!(!should_autosave_tab(
+            true, false, false, false, false, 6, None
+        ));
     }
 }
