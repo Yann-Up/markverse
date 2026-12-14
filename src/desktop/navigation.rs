@@ -77,6 +77,7 @@ impl Workbench {
                     Ok(file) => {
                         s.tabs[index].writer.update(c, |writer, c| {
                             writer.cancel_composition(w, c);
+                            let saved_scroll = writer.scroll.offset();
                             let selection = writer.editor.document.selection();
                             let len = writer.editor.document.source().len();
                             let _ = writer.editor.document.replace(0..len, &file.source);
@@ -94,6 +95,9 @@ impl Workbench {
                             writer.editor.reproject();
                             writer.replace_prose_from_source();
                             writer.mode(writer.editor.source_mode(), writer.read_only, w, c);
+                            writer.reveal = false;
+                            writer.scroll_anim = None;
+                            writer.scroll.set_offset(saved_scroll);
                         });
                         s.tabs[index].saved = file.source.clone();
                         s.tabs[index].file = Some(file);

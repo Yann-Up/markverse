@@ -760,3 +760,19 @@ fn preedit_does_not_bump_committed_revision_and_preserves_prior_committed_edits(
     assert!(eng.committed_revision() > rev1);
     assert_eq!(eng.to_markdown(), "Hello world中文\n");
 }
+
+#[test]
+fn replace_markdown_keeps_selection_near_previous_position_instead_of_eof() {
+    let mut eng =
+        ProseEngine::from_markdown("First paragraph.\n\nSecond paragraph.\n\nThird paragraph.\n");
+    assert!(eng.set_text_selection(3, 3));
+    assert!(eng.replace_markdown(
+        "First paragraph.\n\nSecond paragraph edited.\n\nThird paragraph.\n\nFourth paragraph.\n"
+    ));
+    let head = eng.selection().head();
+    let doc_end = eng.doc().content().size();
+    assert!(
+        head < doc_end / 2,
+        "selection should stay near top, got {head} / {doc_end}"
+    );
+}

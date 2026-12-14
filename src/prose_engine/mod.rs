@@ -30,7 +30,9 @@ use crate::rich_editor::{
     extensions::{ExtensionManager, kit, redo, undo},
     formats::{DocFormat, MarkdownFormat, MarkdownNames},
     model::{Fragment, Node, Schema},
-    state::{EditorState, EditorStateConfig, Selection, Transaction, TransactionOrigin},
+    state::{
+        EditorState, EditorStateConfig, Selection, TextSelection, Transaction, TransactionOrigin,
+    },
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -367,6 +369,9 @@ impl ProseEngine {
                 }
             }
         };
+        let prev_sel = self.state.selection();
+        let prev_anchor = prev_sel.anchor();
+        let prev_head = prev_sel.head();
         let doc_size = self.state.doc().content().size();
         self.close_history();
         let mut tr = self.state.tr();
@@ -378,6 +383,13 @@ impl ProseEngine {
             self.load(source);
             return false;
         }
+        let new_max = tr.doc().content().size();
+        let sel = TextSelection::create(
+            tr.doc(),
+            prev_anchor.min(new_max),
+            Some(prev_head.min(new_max)),
+        );
+        tr.set_selection(sel);
         let applied = self.apply(tr);
         if applied {
             self.close_history();

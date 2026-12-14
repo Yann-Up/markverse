@@ -1438,6 +1438,7 @@ accent = "#88c0d0"
                             let name = s.tabs[idx].name.clone();
                             s.tabs[idx].writer.update(c, |writer, c| {
                                 writer.cancel_composition(w, c);
+                                let saved_scroll = writer.scroll.offset();
                                 let (start, old_end, new_end) = crate::document::changed_span(
                                     writer.editor.document.source(),
                                     &fresh.source,
@@ -1449,6 +1450,9 @@ accent = "#88c0d0"
                                 writer.editor.reproject();
                                 writer.replace_prose_from_source();
                                 writer.changed(w, c);
+                                writer.reveal = false;
+                                writer.scroll_anim = None;
+                                writer.scroll.set_offset(saved_scroll);
                             });
                             s.tabs[idx].saved = fresh.source.clone();
                             s.tabs[idx].file = Some(fresh);
