@@ -124,6 +124,16 @@ impl HttpAiProvider {
                 "接口地址需以 https:// 或 http:// 开头".into(),
             ));
         }
+        if url.starts_with("http://") {
+            let is_local = crate::media::picgo::extract_host_port(url)
+                .is_some_and(|(h, _)| crate::media::picgo::is_loopback_host(&h) || h == "0.0.0.0");
+            if !is_local {
+                return Err(AiError::Config(
+                    "远程 AI 接口必须使用 https:// 以防 API Key 明文泄露（http:// 仅限本地回环地址）"
+                        .into(),
+                ));
+            }
+        }
         let has_key = self
             .api_key
             .as_deref()
@@ -1451,5 +1461,32 @@ mod tests {
         let (local_proxy, allow_fallback) = resolve_ai_proxy("http://127.0.0.1:3425/v1/models");
         assert!(local_proxy.is_none());
         assert!(!allow_fallback);
+    }
+
+    #[test]
+    fn validate_connection_blocks_remote_plaintext_http_but_allows_loopback() {
+        let remote_http = HttpAiProvider {
+            protocol: AiProtocol::OpenAiCompat,
+            base_url: "http://api.example.com/v1".into(),
+            api_key: Some("sk-test".into()),
+            requires_api_key: true,
+        };
+        assert!(remote_http.validate_connection().is_err());
+
+        let local_http = HttpAiProvider {
+            protocol: AiProtocol::OpenAiCompat,
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            api_key: None,
+            requires_api_key: false,
+        };
+        assert!(local_http.validate_connection().is_ok());
+
+        let remote_https = HttpAiProvider {
+            protocol: AiProtocol::OpenAiCompat,
+            base_url: "https://api.example.com/v1".into(),
+            api_key: Some("sk-test".into()),
+            requires_api_key: true,
+        };
+        assert!(remote_https.validate_connection().is_ok());
     }
 }

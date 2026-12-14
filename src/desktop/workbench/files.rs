@@ -820,17 +820,34 @@ impl Workbench {
             self.dismiss(w, c);
             return;
         }
+        let old_key = crate::desktop::recent_path_key(&old_path.to_string_lossy());
+        let sep = std::path::MAIN_SEPARATOR;
+        let old_prefix = format!("{}{sep}", old_key.trim_end_matches(sep));
+        if self.tabs.iter().any(|tab| {
+            tab.saving
+                && tab.path.as_ref().is_some_and(|p| {
+                    let k = crate::desktop::recent_path_key(&p.to_string_lossy());
+                    k == old_key || k.starts_with(&old_prefix)
+                })
+        }) {
+            self.entry_error = Some(t.notice_saving_wait_close.into());
+            c.notify();
+            return;
+        }
+        let is_case_only_rename = old_path
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&new_path.to_string_lossy());
         let old_c = old_path.clone();
         let new_c = new_path.clone();
         let err_exists = t.err_target_exists;
         let worker = c.background_executor().spawn(async move {
-            if new_c.try_exists()? {
+            if !is_case_only_rename && new_c.try_exists()? {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::AlreadyExists,
                     err_exists,
                 ));
             }
-            if old_c.is_file() {
+            if !is_case_only_rename && old_c.is_file() {
                 match std::fs::hard_link(&old_c, &new_c) {
                     Ok(()) => return std::fs::remove_file(&old_c),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -857,11 +874,14 @@ impl Workbench {
             let _ = this.update_in(c, |s, w, c| match result {
                 Ok(()) => {
                     let old_key = crate::desktop::recent_path_key(&old_path.to_string_lossy());
+                    let old_prefix = format!("{}/", old_key.trim_end_matches('/'));
                     let mut renamed_tab_id = None;
                     for tab in &mut s.tabs {
-                        if tab.path.as_ref().is_some_and(|p| {
-                            crate::desktop::recent_path_key(&p.to_string_lossy()) == old_key
-                        }) {
+                        let Some(cur_path) = tab.path.clone() else {
+                            continue;
+                        };
+                        let cur_key = crate::desktop::recent_path_key(&cur_path.to_string_lossy());
+                        if cur_key == old_key {
                             renamed_tab_id = Some(tab.id);
                             tab.path = Some(new_path.clone());
                             tab.name = final_name.clone();
@@ -869,6 +889,24 @@ impl Workbench {
                                 f.path = new_path.clone();
                             }
                             let base = new_path.parent().map(PathBuf::from);
+                            tab.writer.update(c, |wr, _| wr.base_dir = base);
+                        } else if cur_key.starts_with(&old_prefix) {
+                            let updated = if let Ok(rel) = cur_path.strip_prefix(&old_path) {
+                                new_path.join(rel)
+                            } else {
+                                let clean_cur = crate::desktop::normalize_recent_path(
+                                    &cur_path.to_string_lossy(),
+                                );
+                                let rel = clean_cur
+                                    .get(old_prefix.len()..)
+                                    .unwrap_or(&cur_key[old_prefix.len()..]);
+                                new_path.join(rel)
+                            };
+                            tab.path = Some(updated.clone());
+                            if let Some(f) = &mut tab.file {
+                                f.path = updated.clone();
+                            }
+                            let base = updated.parent().map(PathBuf::from);
                             tab.writer.update(c, |wr, _| wr.base_dir = base);
                         }
                     }
@@ -1023,7 +1061,8 @@ accent = "#88c0d0"
         c: &mut Context<Self>,
     ) {
         let del_key = crate::desktop::recent_path_key(&path.to_string_lossy());
-        let del_prefix = format!("{}/", del_key.trim_end_matches('/'));
+        let sep = std::path::MAIN_SEPARATOR;
+        let del_prefix = format!("{}{sep}", del_key.trim_end_matches(sep));
         let matches_target = |tab_path: &PathBuf| {
             let k = crate::desktop::recent_path_key(&tab_path.to_string_lossy());
             k == del_key || k.starts_with(&del_prefix)
@@ -1050,7 +1089,8 @@ accent = "#88c0d0"
             let _ = this.update_in(c, |s, w, c| match result {
                 Ok(()) => {
                     let del_key = crate::desktop::recent_path_key(&path.to_string_lossy());
-                    let del_prefix = format!("{}/", del_key.trim_end_matches('/'));
+                    let sep = std::path::MAIN_SEPARATOR;
+                    let del_prefix = format!("{}{sep}", del_key.trim_end_matches(sep));
                     let mut clean_to_close = Vec::new();
                     let mut kept_dirty_draft = false;
                     for (idx, tab) in s.tabs.iter_mut().enumerate() {

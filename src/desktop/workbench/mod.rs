@@ -443,7 +443,11 @@ impl Workbench {
         let generation = self.preferences_generation;
         let mut prefs = self.prefs.clone();
         let families = all_theme_families();
-        prefs.theme = families.get(self.palette).unwrap_or(&families[0]).id.into();
+        let known_theme =
+            !prefs.theme.trim().is_empty() && families.iter().any(|f| f.id == prefs.theme);
+        if prefs.theme.trim().is_empty() || known_theme {
+            prefs.theme = families.get(self.palette).unwrap_or(&families[0]).id.into();
+        }
         prefs.prose = self.prose as u8;
         prefs.column = self.column as u16;
         prefs.sidebar_width = self.sidebar_width.round().clamp(
@@ -541,7 +545,11 @@ impl Workbench {
         }
         let mut prefs = self.prefs.clone();
         let families = all_theme_families();
-        prefs.theme = families.get(self.palette).unwrap_or(&families[0]).id.into();
+        let known_theme =
+            !prefs.theme.trim().is_empty() && families.iter().any(|f| f.id == prefs.theme);
+        if prefs.theme.trim().is_empty() || known_theme {
+            prefs.theme = families.get(self.palette).unwrap_or(&families[0]).id.into();
+        }
         prefs.prose = self.prose as u8;
         prefs.column = self.column as u16;
         prefs.sidebar_width = self.sidebar_width.round().clamp(

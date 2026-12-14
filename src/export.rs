@@ -1269,6 +1269,7 @@ pub fn sanitize_mermaid_svg(svg: &str) -> String {
                 | "femergenode"
                 | "feflood"
                 | "fecomposite"
+                | "image"
                 | "style"
                 | "a"
         )
@@ -1277,6 +1278,14 @@ pub fn sanitize_mermaid_svg(svg: &str) -> String {
     fn is_safe_svg_href(val: &str) -> bool {
         let norm = normalized_url_scheme(val.trim());
         norm.starts_with("https://") || norm.starts_with("http://") || norm.starts_with('#')
+    }
+
+    fn is_safe_svg_image_href(val: &str) -> bool {
+        let norm = normalized_url_scheme(val.trim());
+        norm.starts_with("data:image/png;base64,")
+            || norm.starts_with("data:image/jpeg;base64,")
+            || norm.starts_with("data:image/gif;base64,")
+            || norm.starts_with("data:image/webp;base64,")
     }
 
     fn is_safe_svg_style_attr(val: &str) -> bool {
@@ -1303,25 +1312,50 @@ pub fn sanitize_mermaid_svg(svg: &str) -> String {
         true
     }
 
-    fn sanitize_style_text(css: &str) -> String {
-        let mut out = css.replace("</", "<\\/");
-        let lower = out.to_ascii_lowercase();
-        if lower.contains("javascript:")
-            || lower.contains("expression(")
-            || lower.contains("@import")
-        {
-            out = out
-                .lines()
-                .filter(|line| {
-                    let l = line.to_ascii_lowercase();
-                    !l.contains("javascript:")
-                        && !l.contains("expression(")
-                        && !l.contains("@import")
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
+    fn strip_external_css_urls(css: &str) -> String {
+        let mut out = String::with_capacity(css.len());
+        let mut rest = css;
+        loop {
+            let lower = rest.to_ascii_lowercase();
+            let Some(idx) = lower.find("url(") else {
+                out.push_str(rest);
+                break;
+            };
+            out.push_str(&rest[..idx]);
+            let after_open = &rest[idx + 4..];
+            let Some(close_rel) = after_open.find(')') else {
+                // Unterminated url( — drop the remainder safely.
+                out.push_str("none");
+                break;
+            };
+            let inner = after_open[..close_rel].trim();
+            let unquoted = inner
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| inner.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(inner)
+                .trim();
+            if unquoted.starts_with('#') {
+                out.push_str(&rest[idx..idx + 4 + close_rel + 1]);
+            } else {
+                out.push_str("none");
+            }
+            rest = &after_open[close_rel + 1..];
         }
         out
+    }
+
+    fn sanitize_style_text(css: &str) -> String {
+        let filtered = css
+            .lines()
+            .filter(|line| {
+                let l = line.to_ascii_lowercase();
+                !l.contains("javascript:") && !l.contains("expression(") && !l.contains("@import")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let no_ext_urls = strip_external_css_urls(&filtered);
+        escape_html(&no_ext_urls)
     }
 
     fn serialize_svg_node(handle: &Handle, out: &mut String, in_style: bool) {
@@ -1361,7 +1395,12 @@ pub fn sanitize_mermaid_svg(svg: &str) -> String {
                         || attr_lower == "action"
                         || attr_lower == "formaction"
                     {
-                        if !is_safe_svg_href(val) {
+                        let allowed = if lower == "image" {
+                            is_safe_svg_image_href(val)
+                        } else {
+                            is_safe_svg_href(val)
+                        };
+                        if !allowed {
                             continue;
                         }
                     } else if attr_lower == "style" && !is_safe_svg_style_attr(val) {
@@ -1976,6 +2015,44 @@ mod tests {
         let img_breakout = sanitize_mermaid_svg("<svg><img/src=x/onerror=alert(23)></svg>");
         assert!(!img_breakout.to_ascii_lowercase().contains("<img"));
         assert!(!img_breakout.to_ascii_lowercase().contains("onerror"));
+
+        // N1: entity-encoded tags inside <style> must stay escaped, and external url(...) must be stripped.
+        let style_xss = sanitize_mermaid_svg(
+            "<svg><style>.a{fill:red;background:url(https://evil.example/t.png);mask:url(#m1)} &lt;img src=x onerror=alert(1)&gt;</style></svg>",
+        );
+        assert!(
+            !style_xss.contains("<img"),
+            "decoded <img> must not appear raw in <style>: {style_xss}"
+        );
+        assert!(
+            !style_xss.contains("https://evil.example"),
+            "external CSS url() must be stripped: {style_xss}"
+        );
+        assert!(
+            style_xss.contains("url(#m1)"),
+            "internal fragment url(#m1) should be preserved: {style_xss}"
+        );
+
+        // N2: C4 Person raster <image> data URIs are preserved while svg+xml and remote URLs are stripped.
+        let c4_svg = sanitize_mermaid_svg(concat!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\">",
+            "<image xlink:href=\"data:image/png;base64,iVBORw0KGgo=\" width=\"24\" height=\"24\"/>",
+            "<image href=\"data:image/svg+xml;base64,PHN2Zz4=\" width=\"24\" height=\"24\"/>",
+            "<image href=\"https://evil.example/track.png\" width=\"24\" height=\"24\"/>",
+            "</svg>"
+        ));
+        assert!(
+            c4_svg.contains("xlink:href=\"data:image/png;base64,iVBORw0KGgo=\""),
+            "C4 PNG image must be preserved: {c4_svg}"
+        );
+        assert!(
+            !c4_svg.contains("image/svg+xml"),
+            "SVG data URI in <image> must be stripped: {c4_svg}"
+        );
+        assert!(
+            !c4_svg.contains("https://evil.example"),
+            "remote href in <image> must be stripped: {c4_svg}"
+        );
 
         let html = to_html("xss.md", "# Test\n", ExportTheme::default());
         assert!(html.contains("Content-Security-Policy"));

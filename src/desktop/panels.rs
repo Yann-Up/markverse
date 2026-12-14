@@ -3310,7 +3310,8 @@ impl Workbench {
                     .to_string_lossy()
                     .into_owned();
                 let del_key = recent_path_key(&path.to_string_lossy());
-                let del_prefix = format!("{}/", del_key.trim_end_matches('/'));
+                let sep = std::path::MAIN_SEPARATOR;
+                let del_prefix = format!("{}{sep}", del_key.trim_end_matches(sep));
                 let has_unsaved_tab = self.tabs.iter().any(|t| {
                     t.dirty(cx)
                         && t.path.as_ref().is_some_and(|p| {
