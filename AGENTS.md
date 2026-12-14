@@ -1,6 +1,6 @@
 # MarkVerse
 
-MarkVerse is a local-first Markdown editor written entirely in Rust with GPUI Kit. The root Cargo package is the only client. No WebView, JavaScript UI or second runtime. Core writing takes priority; AI is deferred.
+MarkVerse is a local-first Markdown editor written entirely in Rust with GPUI Kit. The root Cargo package is the only client. No WebView, JavaScript UI or second runtime. Core writing takes priority; optional BYOK AI is disabled by default.
 
 ## Engineering boundaries
 
@@ -8,8 +8,12 @@ MarkVerse is a local-first Markdown editor written entirely in Rust with GPUI Ki
 - `markdown`, `projection`, `editing` discover parser-confirmed ranges and turn source-mode editing into source transactions; `prose_engine` / `rich_editor` drive visual editing with block-level source splicing so untouched blocks stay byte-identical and edited blocks preserve marker spelling, info suffixes and line endings.
 - `desktop/` owns GPUI views, native input, workbench, navigation and recovery coordination. Confirm APIs against pinned dependency source.
 - `storage` owns bounded reads and guarded file writes. Run I/O on workers; reject stale reloads. Save-as never overwrites an existing destination.
-- `session` owns bounded, versioned, ordered checkpoints. Recovery never writes user documents; unknown journals and changed originals must remain intact.
+- `session` owns bounded, versioned, ordered checkpoints. Recovery never writes user documents; unknown journals and changed originals must remain intact. Clean file-backed tabs omit full text from the journal and reload from disk.
 - `preferences` owns bounded settings; retain persisted theme IDs and serialize writes.
+- `ai` owns optional BYOK writing assistance (disabled by default), local conversation history, and read-only workspace tools (allowlisted text extensions only; hidden/dotfile paths blocked except `.markverse/`; disk tools active only when a folder is explicitly opened; HTTP redirects disabled).
+- `export` and `mermaid_layout` own pure-Rust HTML5/MathML/Mermaid SVG rendering shared with `crates/macos-quicklook`. Inline Mermaid SVGs are sanitized and exported HTML enforces CSP.
+- `media` and `secrets` own Local, S3 (SigV4), and PicGo/PicList HTTP image backends with OS Keyring secret storage loaded lazily on demand (never at app startup; `MemorySecretStore` in `--preview`/tests).
+- `updater` owns GitHub/CNB release checks and SHA-256 verified downloads from allowlisted hosts.
 - Preserve existing workspace changes. Do not discard user work, create empty stubs or commit credentials, machine paths, binaries or unknown-origin assets.
 - Keep docs current. Public guides describe user behavior; development acceptance belongs in testing/release documents.
 
