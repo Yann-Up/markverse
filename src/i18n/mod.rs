@@ -351,6 +351,7 @@ define_strings!(
     dlg_new_folder_confirm,
     dlg_delete_title,
     dlg_delete_confirm,
+    dlg_delete_unsaved_hint,
     dlg_new_file_title,
     dlg_new_file_body,
     dlg_new_file_label,

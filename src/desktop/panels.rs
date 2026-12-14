@@ -1,6 +1,6 @@
 use super::ui::{
-    ButtonScale, ButtonTone, DialogTone, UiButton, UiDialog, UiKbd, UiLoading, UiMenu, UiMenuLabel,
-    UiMenuRow, UiTextField,
+    ButtonScale, ButtonTone, DialogTone, FeedbackTone, UiButton, UiDialog, UiInlineNotice, UiKbd,
+    UiLoading, UiMenu, UiMenuLabel, UiMenuRow, UiTextField,
 };
 use super::views::button;
 use super::workbench::Panel;
@@ -3309,9 +3309,19 @@ impl Workbench {
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into_owned();
+                let del_key = recent_path_key(&path.to_string_lossy());
+                let del_prefix = format!("{}/", del_key.trim_end_matches('/'));
+                let has_unsaved_tab = self.tabs.iter().any(|t| {
+                    t.dirty(cx)
+                        && t.path.as_ref().is_some_and(|p| {
+                            let k = recent_path_key(&p.to_string_lossy());
+                            k == del_key || k.starts_with(&del_prefix)
+                        })
+                });
                 let del_path = path.clone();
+                let t = crate::i18n::t(self.prefs.language);
                 UiDialog::new(
-                    crate::i18n::t(self.prefs.language).dlg_delete_title,
+                    t.dlg_delete_title,
                     p,
                     self.panel_focus.clone(),
                     progress,
@@ -3322,10 +3332,25 @@ impl Workbench {
                 .width(420.0)
                 .body_child(
                     div()
-                        .text_size(px(13.5))
-                        .line_height(px(21.))
-                        .text_color(rgb(p.ink))
-                        .child(crate::i18n::t(self.prefs.language).delete_confirm_body(&name)),
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .line_height(px(21.))
+                                .text_color(rgb(p.ink))
+                                .child(t.delete_confirm_body(&name)),
+                        )
+                        .when(has_unsaved_tab, |d| {
+                            d.child(UiInlineNotice::new(
+                                "del-unsaved-notice",
+                                FeedbackTone::Warning,
+                                t.dlg_delete_unsaved_hint,
+                                p,
+                            ))
+                        }),
                 )
                 .footer_right(
                     UiButton::new("del-cancel", crate::i18n::t(self.prefs.language).cancel, p)
