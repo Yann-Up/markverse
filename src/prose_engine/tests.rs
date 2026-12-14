@@ -726,3 +726,37 @@ fn code_block_multiline_tab_indent_and_outdent_preserves_lines_and_undoes() {
         "  let a = 1;\n  let b = 2;\nlet c = 3;"
     );
 }
+
+#[test]
+fn preedit_does_not_bump_committed_revision_and_preserves_prior_committed_edits() {
+    let mut eng = ProseEngine::from_markdown("Hello\n");
+    let rev0 = eng.committed_revision();
+    let vis0 = eng.revision();
+
+    // Starting and updating preedit on a clean document must NOT advance committed_revision.
+    eng.set_text_selection(6, 6);
+    eng.set_preedit("ni");
+    assert!(eng.revision() > vis0);
+    assert_eq!(eng.committed_revision(), rev0);
+    assert_eq!(eng.to_markdown(), "Hello\n");
+
+    eng.set_preedit("nihao");
+    assert_eq!(eng.committed_revision(), rev0);
+    assert_eq!(eng.to_markdown(), "Hello\n");
+
+    eng.cancel_preedit();
+    assert_eq!(eng.committed_revision(), rev0);
+
+    // Committed edit followed by preedit keeps committed_revision ahead and serializes committed text.
+    assert!(eng.insert_text(" world"));
+    let rev1 = eng.committed_revision();
+    assert!(rev1 > rev0);
+    eng.set_preedit("zhong");
+    assert_eq!(eng.committed_revision(), rev1);
+    assert_eq!(eng.to_markdown(), "Hello world\n");
+
+    // Committing preedit advances committed_revision and writes the committed text.
+    assert!(eng.commit_preedit("中文"));
+    assert!(eng.committed_revision() > rev1);
+    assert_eq!(eng.to_markdown(), "Hello world中文\n");
+}

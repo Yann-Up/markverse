@@ -290,7 +290,7 @@ impl Writer {
         let initial = source.into();
         let start_empty = initial.is_empty();
         let prose = crate::prose_engine::ProseEngine::from_markdown(&initial);
-        let synced_prose_revision = prose.revision();
+        let synced_prose_revision = prose.committed_revision();
         let blink = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -472,7 +472,7 @@ impl Writer {
     }
     pub fn sync_from_source(&mut self) {
         self.prose.set_markdown(self.editor.document.source());
-        self.synced_prose_revision = self.prose.revision();
+        self.synced_prose_revision = self.prose.committed_revision();
         self.synced_doc_revision = self.editor.document.revision();
         if self.prose.load_error().is_some() {
             self.editor.set_source_mode(true);
@@ -481,7 +481,7 @@ impl Writer {
     }
     pub fn replace_prose_from_source(&mut self) {
         self.prose.replace_markdown(self.editor.document.source());
-        self.synced_prose_revision = self.prose.revision();
+        self.synced_prose_revision = self.prose.committed_revision();
         self.synced_doc_revision = self.editor.document.revision();
         if self.prose.load_error().is_some() {
             self.editor.set_source_mode(true);
@@ -494,7 +494,8 @@ impl Writer {
         self.synced_doc_revision = self.editor.document.revision();
     }
     pub(in crate::desktop) fn has_unsynced_prose(&self) -> bool {
-        self.prose.load_error().is_none() && self.prose.revision() != self.synced_prose_revision
+        self.prose.load_error().is_none()
+            && self.prose.committed_revision() != self.synced_prose_revision
     }
     pub(in crate::desktop) fn flush_prose_to_editor(&mut self) {
         self.prose_sync_task = None;
@@ -502,12 +503,11 @@ impl Writer {
     }
     fn sync_prose_to_editor(&mut self) {
         if self.prose.load_error().is_some()
-            || self.prose.preedit().is_some()
-            || self.prose.revision() == self.synced_prose_revision
+            || self.prose.committed_revision() == self.synced_prose_revision
         {
             return;
         }
-        self.synced_prose_revision = self.prose.revision();
+        self.synced_prose_revision = self.prose.committed_revision();
         let md = self.prose.to_markdown();
         if md != self.editor.document.source() {
             let (start, old_end, new_end) =

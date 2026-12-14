@@ -4,19 +4,26 @@
 //! with `{"list": ["/abs/path/to/image.png"]}` -> `{"success": true, "result": ["https://..."]}`),
 //! unlocking all PicGo/PicList uploaders and plugins with zero extra runtime dependencies.
 
-use super::{ImagePayload, MediaStore, ProbeResult, StoreContext, StoredImage, generate_filename};
+#[cfg(feature = "desktop")]
+use super::generate_filename;
+use super::{ImagePayload, MediaStore, ProbeResult, StoreContext, StoredImage};
 use crate::preferences::{DEFAULT_PICGO_SERVER_URL, ImageNamingRule};
 use std::{
     net::{TcpStream, ToSocketAddrs},
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
+#[cfg(feature = "desktop")]
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
+#[cfg(feature = "desktop")]
 static PICGO_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub struct PicGoMediaStore {
     server_url: String,
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     naming: ImageNamingRule,
 }
 
@@ -41,6 +48,15 @@ pub fn normalize_picgo_url(raw: &str) -> Result<String, String> {
     }
     if !effective.starts_with("http://") && !effective.starts_with("https://") {
         return Err("PicGo 上传地址必须以 http:// 或 https:// 开头".into());
+    }
+    let Some((host, _port)) = extract_host_port(effective) else {
+        return Err("无法解析 PicGo 服务主机与端口".into());
+    };
+    if !is_loopback_host(&host) {
+        return Err(
+            "PicGo Server 协议需读取本机临时文件，仅支持本地回环地址（127.0.0.1 / localhost / [::1]）"
+                .into(),
+        );
     }
     Ok(effective.to_owned())
 }
@@ -110,12 +126,12 @@ pub fn parse_picgo_response(body: &str) -> Result<String, String> {
 }
 
 #[cfg(feature = "desktop")]
-struct TempFileGuard(PathBuf);
+struct TempDirGuard(PathBuf);
 
 #[cfg(feature = "desktop")]
-impl Drop for TempFileGuard {
+impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -147,10 +163,10 @@ impl MediaStore for PicGoMediaStore {
                 std::env::temp_dir().join(format!("markverse-picgo-{}-{seq}", std::process::id()));
             std::fs::create_dir_all(&temp_dir)
                 .map_err(|e| format!("无法创建 PicGo 临时目录：{e}"))?;
+            let _dir_guard = TempDirGuard(temp_dir.clone());
             let temp_path = temp_dir.join(&filename);
             std::fs::write(&temp_path, &payload.bytes)
                 .map_err(|e| format!("无法写入 PicGo 临时图片：{e}"))?;
-            let _file_guard = TempFileGuard(temp_path.clone());
 
             let path_str = temp_path.to_string_lossy().into_owned();
             let req_body = serde_json::json!({ "list": [path_str] }).to_string();
@@ -167,7 +183,6 @@ impl MediaStore for PicGoMediaStore {
                 .header("Content-Type", "application/json")
                 .send(req_body)
                 .map_err(|e| {
-                    let _ = std::fs::remove_dir_all(&temp_dir);
                     format!(
                         "无法连接到 PicGo 服务（{url}）：{e}。请确认 PicGo / PicList 已启动并开启 Server"
                     )
@@ -175,7 +190,6 @@ impl MediaStore for PicGoMediaStore {
 
             let status = resp.status().as_u16();
             let body = resp.body_mut().read_to_string().unwrap_or_default();
-            let _ = std::fs::remove_dir_all(&temp_dir);
 
             if !(200..300).contains(&status) {
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body)
@@ -246,6 +260,8 @@ mod tests {
             "http://127.0.0.1:36677/upload"
         );
         assert!(normalize_picgo_url("ftp://127.0.0.1:36677/upload").is_err());
+        assert!(normalize_picgo_url("http://example.com:36677/upload").is_err());
+        assert!(normalize_picgo_url("http://[::1]:36677/upload").is_ok());
         assert_eq!(
             extract_host_port("http://127.0.0.1:36677/upload"),
             Some(("127.0.0.1".into(), 36677))

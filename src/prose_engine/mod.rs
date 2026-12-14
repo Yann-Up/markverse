@@ -41,6 +41,7 @@ pub struct ProseEngine {
     markdown: MarkdownFormat,
     state: EditorState,
     revision: u64,
+    committed_revision: u64,
     cached_markdown: Option<(u64, String)>,
     preedit: Option<Preedit>,
     preedit_saved: Option<PreeditSaved>,
@@ -75,6 +76,7 @@ impl ProseEngine {
             markdown,
             state,
             revision: 1,
+            committed_revision: 1,
             cached_markdown: None,
             preedit: None,
             preedit_saved: None,
@@ -85,6 +87,7 @@ impl ProseEngine {
         };
         engine.load(source);
         engine.revision = 1;
+        engine.committed_revision = 1;
         engine
     }
 
@@ -128,6 +131,7 @@ impl ProseEngine {
         self.crlf = crlf;
         self.load_error = load_error;
         self.revision += 1;
+        self.committed_revision += 1;
         self.cached_markdown = None;
     }
 
@@ -151,6 +155,12 @@ impl ProseEngine {
         self.revision
     }
 
+    /// Monotonic revision that advances only on committed document changes
+    /// (never on temporary IME preedit staging/cancellation).
+    pub fn committed_revision(&self) -> u64 {
+        self.committed_revision
+    }
+
     pub fn selection(&self) -> &Selection {
         self.state.selection()
     }
@@ -161,18 +171,18 @@ impl ProseEngine {
 
     pub fn to_markdown(&mut self) -> String {
         if let Some((rev, ref text)) = self.cached_markdown
-            && rev == self.revision
+            && rev == self.committed_revision
         {
             return text.clone();
         }
         let text = self.write_markdown();
-        self.cached_markdown = Some((self.revision, text.clone()));
+        self.cached_markdown = Some((self.committed_revision, text.clone()));
         text
     }
 
     pub fn snapshot_markdown(&self) -> String {
         if let Some((rev, ref text)) = self.cached_markdown
-            && rev == self.revision
+            && rev == self.committed_revision
         {
             return text.clone();
         }
@@ -388,13 +398,25 @@ impl ProseEngine {
 
     /// Apply a ProseMirror transaction through all active plugins (history, table fix, etc.).
     pub fn apply(&mut self, tr: Transaction) -> bool {
+        self.apply_internal(tr, true)
+    }
+
+    /// Apply a temporary IME preedit transaction without advancing `committed_revision`.
+    pub(super) fn apply_preedit(&mut self, tr: Transaction) -> bool {
+        self.apply_internal(tr, false)
+    }
+
+    fn apply_internal(&mut self, tr: Transaction, is_committed: bool) -> bool {
         let doc_changed = tr.doc_changed();
         match self.state.apply(tr) {
             Ok(next) => {
                 self.state = next;
                 if doc_changed {
                     self.revision += 1;
-                    self.cached_markdown = None;
+                    if is_committed {
+                        self.committed_revision += 1;
+                        self.cached_markdown = None;
+                    }
                 }
                 true
             }

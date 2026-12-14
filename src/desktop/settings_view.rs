@@ -1843,7 +1843,7 @@ impl Workbench {
                                 .child(
                                     UiButton::new(
                                         "picgo-probe-btn",
-                                        if self.s3_probe_busy {
+                                        if self.picgo_probe_busy {
                                             t.set_s3_testing
                                         } else {
                                             t.set_picgo_test_btn
@@ -1853,12 +1853,12 @@ impl Workbench {
                                     .tone(ButtonTone::Primary)
                                     .scale(ButtonScale::Md)
                                     .icon("refresh")
-                                    .loading(self.s3_probe_busy)
+                                    .loading(self.picgo_probe_busy)
                                     .on_click(
                                         cx.listener(|s, _, w, c| s.probe_picgo_connection(w, c)),
                                     ),
                                 )
-                                .when_some(self.s3_probe_status.clone(), |d, (ok, msg)| {
+                                .when_some(self.picgo_probe_status.clone(), |d, (ok, msg)| {
                                     d.child(
                                         div().flex_1().min_w_0().child(
                                             UiInlineNotice::new(
@@ -1872,7 +1872,7 @@ impl Workbench {
                                                 fp,
                                             )
                                             .on_dismiss(cx.listener(|s, _, _, c| {
-                                                s.s3_probe_status = None;
+                                                s.picgo_probe_status = None;
                                                 c.notify();
                                             })),
                                         ),

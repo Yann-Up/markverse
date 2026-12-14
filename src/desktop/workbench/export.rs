@@ -56,14 +56,16 @@ impl Workbench {
             let tag = format!("<head>\n<base href=\"{base_url}\">");
             html.replace_range(pos..pos + 6, &tag);
         }
+        const PRINT_SCRIPT_BODY: &str = "window.addEventListener('load',function(){setTimeout(function(){window.print();},120);});";
+        let script_hash = crate::export::csp_script_sha256(PRINT_SCRIPT_BODY);
         html = html.replacen(
             "default-src 'none';",
-            "default-src 'none'; script-src 'unsafe-inline';",
+            &format!("default-src 'none'; script-src {script_hash};"),
             1,
         );
-        let print_script = "<script>window.addEventListener('load',function(){setTimeout(function(){window.print();},120);});</script></body>";
+        let print_script = format!("<script>{PRINT_SCRIPT_BODY}</script></body>");
         if let Some(pos) = html.rfind("</body>") {
-            html.replace_range(pos..pos + 7, print_script);
+            html.replace_range(pos..pos + 7, &print_script);
         }
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

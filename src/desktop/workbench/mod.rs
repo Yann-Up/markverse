@@ -301,6 +301,8 @@ pub struct Workbench {
     pub(in crate::desktop) s3_secret_loaded: bool,
     pub(in crate::desktop) s3_probe_busy: bool,
     pub(in crate::desktop) s3_probe_status: Option<(bool, String)>,
+    pub(in crate::desktop) picgo_probe_busy: bool,
+    pub(in crate::desktop) picgo_probe_status: Option<(bool, String)>,
     pub(in crate::desktop) media_custom_dir: Entity<InputState>,
     pub(in crate::desktop) s3_endpoint: Entity<InputState>,
     pub(in crate::desktop) picgo_server_url: Entity<InputState>,
@@ -740,7 +742,7 @@ impl Workbench {
                     let val = state.read(c).value().trim().to_owned();
                     if s.prefs.media.picgo_server_url != val {
                         s.prefs.media.picgo_server_url = val;
-                        s.s3_probe_status = None;
+                        s.picgo_probe_status = None;
                         s.persist_preferences(c);
                     }
                 }
@@ -992,6 +994,8 @@ impl Workbench {
             s3_secret_loaded: preview,
             s3_probe_busy: false,
             s3_probe_status: None,
+            picgo_probe_busy: false,
+            picgo_probe_status: None,
             media_custom_dir,
             s3_endpoint,
             picgo_server_url,

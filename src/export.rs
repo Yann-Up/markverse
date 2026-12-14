@@ -64,6 +64,7 @@ pub type MermaidRenderHook<'a> = &'a dyn Fn(&str) -> Option<String>;
 pub struct ExportRenderHooks<'a> {
     pub base_dir: Option<&'a Path>,
     pub inline_local_images: bool,
+    pub ql_placeholders: bool,
     pub highlight_code: Option<CodeHighlightHook<'a>>,
     pub render_mermaid: Option<MermaidRenderHook<'a>>,
     pub pdf: Option<PdfExportConfig>,
@@ -335,7 +336,7 @@ pub fn to_html_with_options(
                     } else {
                         alt_buf.as_str()
                     };
-                    if hooks.inline_local_images && !src.starts_with("data:image/") {
+                    if hooks.ql_placeholders && !src.starts_with("data:image/") {
                         let label = if !alt.trim().is_empty() {
                             alt.trim()
                         } else {
@@ -737,7 +738,7 @@ pub fn to_html_with_options(
 <html lang="{html_lang}">
 <head>
 <meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: file: https:; style-src 'unsafe-inline'; font-src data: file:;" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: file: http: https:; style-src 'unsafe-inline'; font-src data: file:;" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>{title_clean}</title>
 <style>
@@ -1213,47 +1214,214 @@ pub fn path_to_file_url(path: &Path) -> String {
     out
 }
 
-/// Sanitize an inline Mermaid SVG before embedding into exported/preview HTML:
-/// strips `<script>` and `<foreignObject>` elements, inline `on*` event handlers,
-/// and non-allowlisted `href` / `xlink:href` URLs (such as `javascript:`).
+/// Compute a Content-Security-Policy `'sha256-...'` source expression for an
+/// exact inline `<script>` body so trusted internal scripts can run without
+/// enabling `'unsafe-inline'`.
+pub fn csp_script_sha256(script: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(script.as_bytes());
+    format!("'sha256-{}'", encode_base64(&digest))
+}
+
+/// Sanitize an inline Mermaid SVG before embedding into exported/preview HTML
+/// by parsing it with `html5ever` and re-serializing only allowlisted SVG
+/// elements and safe attributes (stripping `<script>`, `<foreignObject>`,
+/// `<animate>`/`<set>`, `on*` event handlers, and non-allowlisted `href` URLs).
 pub fn sanitize_mermaid_svg(svg: &str) -> String {
-    use regex::Regex;
-    use std::sync::LazyLock;
+    use html5ever::{ParseOpts, parse_document, tendril::TendrilSink};
+    use markup5ever_rcdom::{Handle, NodeData, RcDom};
 
-    static RE_SCRIPT: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?is)<script\b[^>]*>.*?</script>|<script\b[^>]*/>").unwrap());
-    static RE_FOREIGN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?is)<foreignObject\b[^>]*>.*?</foreignObject>|<foreignObject\b[^>]*/>")
-            .unwrap()
-    });
-    static RE_EVENT_ATTR: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#).unwrap()
-    });
-    static RE_HREF_ATTR: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\s+(?:xlink:)?href\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap()
-    });
+    fn is_allowed_svg_tag(lower: &str) -> bool {
+        matches!(
+            lower,
+            "svg"
+                | "g"
+                | "defs"
+                | "symbol"
+                | "use"
+                | "title"
+                | "desc"
+                | "metadata"
+                | "path"
+                | "rect"
+                | "circle"
+                | "ellipse"
+                | "line"
+                | "polyline"
+                | "polygon"
+                | "text"
+                | "tspan"
+                | "textpath"
+                | "marker"
+                | "clippath"
+                | "mask"
+                | "pattern"
+                | "lineargradient"
+                | "radialgradient"
+                | "stop"
+                | "filter"
+                | "fegaussianblur"
+                | "fedropshadow"
+                | "feoffset"
+                | "feblend"
+                | "fecolormatrix"
+                | "femerge"
+                | "femergenode"
+                | "feflood"
+                | "fecomposite"
+                | "style"
+                | "a"
+        )
+    }
 
-    let no_scripts = RE_SCRIPT.replace_all(svg, "");
-    let no_foreign = RE_FOREIGN.replace_all(&no_scripts, "");
-    let no_events = RE_EVENT_ATTR.replace_all(&no_foreign, "");
-    RE_HREF_ATTR
-        .replace_all(&no_events, |caps: &regex::Captures<'_>| {
-            let val = caps
-                .get(1)
-                .or_else(|| caps.get(2))
-                .map(|m| m.as_str().trim())
-                .unwrap_or("");
-            let lower = val.to_ascii_lowercase();
-            if lower.starts_with("https://")
-                || lower.starts_with("http://")
-                || lower.starts_with('#')
-            {
-                caps[0].to_owned()
-            } else {
-                String::new()
+    fn is_safe_svg_href(val: &str) -> bool {
+        let norm = normalized_url_scheme(val.trim());
+        norm.starts_with("https://") || norm.starts_with("http://") || norm.starts_with('#')
+    }
+
+    fn is_safe_svg_style_attr(val: &str) -> bool {
+        let lower = val.to_ascii_lowercase();
+        if lower.contains("javascript:")
+            || lower.contains("expression(")
+            || lower.contains("@import")
+        {
+            return false;
+        }
+        // Only allow internal fragment references `url(#...)` in inline style attributes.
+        let mut rest = lower.as_str();
+        while let Some(idx) = rest.find("url(") {
+            let after = rest[idx + 4..].trim_start();
+            let unquoted = after
+                .strip_prefix('"')
+                .or_else(|| after.strip_prefix('\''))
+                .unwrap_or(after);
+            if !unquoted.starts_with('#') {
+                return false;
             }
-        })
-        .into_owned()
+            rest = &rest[idx + 4..];
+        }
+        true
+    }
+
+    fn sanitize_style_text(css: &str) -> String {
+        let mut out = css.replace("</", "<\\/");
+        let lower = out.to_ascii_lowercase();
+        if lower.contains("javascript:")
+            || lower.contains("expression(")
+            || lower.contains("@import")
+        {
+            out = out
+                .lines()
+                .filter(|line| {
+                    let l = line.to_ascii_lowercase();
+                    !l.contains("javascript:")
+                        && !l.contains("expression(")
+                        && !l.contains("@import")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        out
+    }
+
+    fn serialize_svg_node(handle: &Handle, out: &mut String, in_style: bool) {
+        match &handle.data {
+            NodeData::Text { contents } => {
+                let text = contents.borrow();
+                if in_style {
+                    out.push_str(&sanitize_style_text(&text));
+                } else {
+                    out.push_str(&escape_html(&text));
+                }
+            }
+            NodeData::Element { name, attrs, .. } => {
+                let tag = name.local.as_ref();
+                let lower = tag.to_ascii_lowercase();
+                if !is_allowed_svg_tag(&lower) {
+                    return;
+                }
+                out.push('<');
+                out.push_str(tag);
+                for attr in attrs.borrow().iter() {
+                    let attr_local = attr.name.local.as_ref();
+                    let attr_lower = attr_local.to_ascii_lowercase();
+                    if attr_lower.starts_with("on") {
+                        continue;
+                    }
+                    let val = attr.value.as_ref();
+                    let is_xlink_href = attr_lower == "href"
+                        && attr
+                            .name
+                            .prefix
+                            .as_ref()
+                            .is_some_and(|p| p.as_ref().eq_ignore_ascii_case("xlink"));
+                    if attr_lower == "href"
+                        || attr_lower == "xlink:href"
+                        || attr_lower == "src"
+                        || attr_lower == "action"
+                        || attr_lower == "formaction"
+                    {
+                        if !is_safe_svg_href(val) {
+                            continue;
+                        }
+                    } else if attr_lower == "style" && !is_safe_svg_style_attr(val) {
+                        continue;
+                    }
+                    out.push(' ');
+                    if is_xlink_href {
+                        out.push_str("xlink:href");
+                    } else if let Some(prefix) = &attr.name.prefix
+                        && !prefix.is_empty()
+                    {
+                        out.push_str(prefix.as_ref());
+                        out.push(':');
+                        out.push_str(attr_local);
+                    } else {
+                        out.push_str(attr_local);
+                    }
+                    out.push_str("=\"");
+                    out.push_str(&escape_html(val));
+                    out.push('"');
+                }
+                let children = handle.children.borrow();
+                if children.is_empty() {
+                    out.push_str("/>");
+                } else {
+                    out.push('>');
+                    let child_in_style = lower == "style";
+                    for child in children.iter() {
+                        serialize_svg_node(child, out, child_in_style);
+                    }
+                    out.push_str("</");
+                    out.push_str(tag);
+                    out.push('>');
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_svgs(handle: &Handle, out: &mut String) {
+        if let NodeData::Element { name, .. } = &handle.data
+            && name.local.as_ref().eq_ignore_ascii_case("svg")
+        {
+            serialize_svg_node(handle, out, false);
+            return;
+        }
+        for child in handle.children.borrow().iter() {
+            collect_svgs(child, out);
+        }
+    }
+
+    let dom = parse_document(RcDom::default(), ParseOpts::default())
+        .from_utf8()
+        .read_from(&mut svg.as_bytes());
+    let Ok(dom) = dom else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(svg.len());
+    collect_svgs(&dom.document, &mut out);
+    out
 }
 
 /// Lightweight, zero-JS LaTeX-to-MathML converter for offline HTML/PDF vector math rendering.
@@ -1614,6 +1782,7 @@ mod tests {
             ExportRenderHooks {
                 base_dir: None,
                 inline_local_images: false,
+                ql_placeholders: false,
                 highlight_code: None,
                 render_mermaid: Some(&|_| Some("<svg><rect/></svg>".into())),
                 pdf: Some(PdfExportConfig {
@@ -1688,6 +1857,7 @@ mod tests {
             },
             ExportRenderHooks {
                 inline_local_images: true,
+                ql_placeholders: true,
                 ..ExportRenderHooks::default()
             },
         );
@@ -1703,10 +1873,31 @@ mod tests {
             },
             ExportRenderHooks {
                 inline_local_images: true,
+                ql_placeholders: true,
                 ..ExportRenderHooks::default()
             },
         );
         assert!(zh_html.contains("空格预览"));
+    }
+
+    #[test]
+    fn pdf_export_retains_remote_https_images_without_quicklook_placeholders() {
+        let md =
+            "![Remote](https://example.com/photo.png)\n\n![Http](http://example.com/old.png)\n";
+        let html = to_html_with_options(
+            "demo.md",
+            md,
+            ExportTheme::default(),
+            ExportRenderHooks {
+                inline_local_images: true,
+                ql_placeholders: false,
+                ..ExportRenderHooks::default()
+            },
+        );
+        assert!(html.contains("<img src=\"https://example.com/photo.png\" alt=\"Remote\" />"));
+        assert!(html.contains("<img src=\"http://example.com/old.png\" alt=\"Http\" />"));
+        assert!(!html.contains("ql-img-placeholder"));
+        assert!(html.contains("img-src data: file: http: https:;"));
     }
 
     #[test]
@@ -1748,24 +1939,47 @@ mod tests {
     #[test]
     fn sanitizes_mermaid_svg_scripts_handlers_and_javascript_hrefs() {
         let dirty = concat!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"alert(1)\">",
+            "<svg/onload=alert(0) xmlns=\"http://www.w3.org/2000/svg\" onload=\"alert(1)\">",
             "<script>alert(2)</script>",
+            "<animate attributeName=\"href\" values=\"javascript:alert(24)\"/>",
             "<foreignObject><body><img src=x onerror=alert(3)></body></foreignObject>",
+            "<a href=javascript:alert(44)><text>unquoted</text></a>",
             "<a href=\"javascript:alert(4)\" xlink:href='JaVaScRiPt:alert(5)'><text>bad</text></a>",
             "<a href=\"https://markverse.cc\"><text>ok</text></a>",
             "<use href=\"#arrow\"/>",
             "</svg>"
         );
         let clean = sanitize_mermaid_svg(dirty);
-        assert!(!clean.to_ascii_lowercase().contains("<script"));
-        assert!(!clean.to_ascii_lowercase().contains("<foreignobject"));
-        assert!(!clean.to_ascii_lowercase().contains("onload="));
-        assert!(!clean.to_ascii_lowercase().contains("javascript:"));
-        assert!(clean.contains("href=\"https://markverse.cc\""));
-        assert!(clean.contains("href=\"#arrow\""));
+        let lower = clean.to_ascii_lowercase();
+        assert!(
+            clean.contains("xmlns=\"http://www.w3.org/2000/svg\""),
+            "clean SVG was: {clean}"
+        );
+        assert!(!clean.contains(":xmlns"), "clean SVG was: {clean}");
+        assert!(!lower.contains("<script"));
+        assert!(!lower.contains("<foreignobject"));
+        assert!(!lower.contains("<animate"));
+        assert!(!lower.contains("onload="));
+        assert!(!lower.contains("onerror="));
+        assert!(!lower.contains("javascript:"));
+        assert!(
+            clean.contains("href=\"https://markverse.cc\""),
+            "clean SVG was: {clean}"
+        );
+        assert!(clean.contains("href=\"#arrow\""), "clean SVG was: {clean}");
+
+        let nested_script =
+            sanitize_mermaid_svg("<svg><scr<script></script>ipt>alert(22)</script></svg>");
+        assert!(!nested_script.to_ascii_lowercase().contains("<script"));
+        assert!(!nested_script.to_ascii_lowercase().contains("alert(22)"));
+
+        let img_breakout = sanitize_mermaid_svg("<svg><img/src=x/onerror=alert(23)></svg>");
+        assert!(!img_breakout.to_ascii_lowercase().contains("<img"));
+        assert!(!img_breakout.to_ascii_lowercase().contains("onerror"));
 
         let html = to_html("xss.md", "# Test\n", ExportTheme::default());
         assert!(html.contains("Content-Security-Policy"));
         assert!(html.contains("default-src 'none'"));
+        assert!(csp_script_sha256("window.print();").starts_with("'sha256-"));
     }
 }

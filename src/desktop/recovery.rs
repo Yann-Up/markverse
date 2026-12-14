@@ -218,6 +218,12 @@ impl Workbench {
                     .iter()
                     .cloned()
                     .map(session::restore)
+                    .filter(|r| {
+                        !(r.file.is_none()
+                            && !r.draft.dirty
+                            && !r.draft.path.is_empty()
+                            && r.draft.source.is_empty())
+                    })
                     .collect::<Vec<_>>();
                 (journal, state, restored)
             })

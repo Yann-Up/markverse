@@ -65,6 +65,7 @@ pub(super) fn build_export_html(
         ExportRenderHooks {
             base_dir,
             inline_local_images: true,
+            ql_placeholders: false,
             highlight_code: Some(&hl),
             render_mermaid: Some(&mermaid),
             pdf,
@@ -87,10 +88,23 @@ pub(super) fn build_long_image_html(
     base_dir: Option<&Path>,
 ) -> String {
     let mut html = build_export_html(title, source, theme, palette, base_dir, None);
-    // Allow only our internal height-measurement script on this ephemeral temp file.
+    const MEASURE_SCRIPT: &str = "\n\
+        (function(){\n\
+          function report(){\n\
+            var card = document.querySelector('.page');\n\
+            var h = card ? Math.ceil(card.getBoundingClientRect().height + 56) : Math.ceil(document.documentElement.scrollHeight);\n\
+            document.title = 'MVH:' + Math.max(h, 320);\n\
+          }\n\
+          document.addEventListener('DOMContentLoaded', report);\n\
+          window.addEventListener('load', report);\n\
+          report();\n\
+        })();\n\
+        ";
+    let script_hash = crate::export::csp_script_sha256(MEASURE_SCRIPT);
+    // Allow only our exact internal height-measurement script via SHA-256 CSP hash.
     html = html.replacen(
         "default-src 'none';",
-        "default-src 'none'; script-src 'unsafe-inline';",
+        &format!("default-src 'none'; script-src {script_hash};"),
         1,
     );
     let shadow = if palette.dark {
@@ -116,18 +130,7 @@ pub(super) fn build_long_image_html(
         .mermaid-card svg {{ max-width: 100%; height: auto; }}\n\
         .table-wrap, .code-card pre, .math-block {{ overflow: hidden; }}\n\
         </style>\n\
-        <script>\n\
-        (function(){{\n\
-          function report(){{\n\
-            var card = document.querySelector('.page');\n\
-            var h = card ? Math.ceil(card.getBoundingClientRect().height + 56) : Math.ceil(document.documentElement.scrollHeight);\n\
-            document.title = 'MVH:' + Math.max(h, 320);\n\
-          }}\n\
-          document.addEventListener('DOMContentLoaded', report);\n\
-          window.addEventListener('load', report);\n\
-          report();\n\
-        }})();\n\
-        </script>\n"
+        <script>{MEASURE_SCRIPT}</script>\n"
     );
     if let Some(idx) = html.rfind("</head>") {
         html.insert_str(idx, &card_css);

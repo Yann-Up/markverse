@@ -203,6 +203,7 @@ pub fn render_quicklook_html_with_lang(
         ExportRenderHooks {
             base_dir,
             inline_local_images: true,
+            ql_placeholders: true,
             highlight_code: Some(&hl),
             render_mermaid: Some(&mermaid),
             pdf: None,

@@ -381,4 +381,58 @@ mod tests {
         assert_eq!(en.recent_relative_time(1_000, 1_900), "15m");
         assert_eq!(en.recent_relative_time(1_000, 11_800), "3h");
     }
+
+    #[test]
+    fn restore_reloads_clean_file_and_preserves_dirty_missing_file() {
+        let dir =
+            std::env::temp_dir().join(format!("markverse-session-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let existing = dir.join("note.md");
+        std::fs::write(&existing, "# From Disk\n").unwrap();
+
+        let make_draft =
+            |id: &str, name: &str, path: &Path, dirty: bool, source: &str, orig: &str| Draft {
+                id: id.into(),
+                name: name.into(),
+                path: path.to_string_lossy().into_owned(),
+                dirty,
+                source: source.into(),
+                original: orig.into(),
+                revision: 1,
+                anchor: 0,
+                head: 0,
+                scroll: 0.0,
+                source_mode: false,
+                reading: false,
+            };
+
+        let clean_draft = make_draft("1", "note.md", &existing, false, "", "");
+        let restored = restore(clean_draft);
+        assert!(!restored.conflict);
+        assert!(restored.file.is_some());
+        assert_eq!(restored.draft.source, "# From Disk\n");
+
+        let missing = dir.join("deleted.md");
+        let _ = std::fs::remove_file(&missing);
+        let clean_missing = make_draft("2", "deleted.md", &missing, false, "", "");
+        let restored_clean_missing = restore(clean_missing);
+        assert!(restored_clean_missing.file.is_none());
+        assert!(!restored_clean_missing.draft.dirty);
+        assert!(restored_clean_missing.draft.source.is_empty());
+
+        let dirty_missing = make_draft(
+            "3",
+            "deleted.md",
+            &missing,
+            true,
+            "# Unsaved work\n",
+            "# Old\n",
+        );
+        let restored_dirty = restore(dirty_missing);
+        assert!(restored_dirty.conflict);
+        assert!(restored_dirty.file.is_none());
+        assert_eq!(restored_dirty.draft.source, "# Unsaved work\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

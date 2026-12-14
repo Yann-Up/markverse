@@ -38,7 +38,7 @@ impl ProseEngine {
             let new_to = (from + utf16_len(text)).min(tr.doc().content().size());
             let sel = TextSelection::create(tr.doc(), new_to, Some(new_to));
             tr.set_selection(sel);
-            if self.apply(tr) {
+            if self.apply_preedit(tr) {
                 self.preedit = Some(Preedit {
                     from,
                     to: new_to,
@@ -66,7 +66,7 @@ impl ProseEngine {
         tr.insert_text(text, None, None);
         let new_to = tr.selection().to();
         let from = new_to.saturating_sub(utf16_len(text));
-        if self.apply(tr) {
+        if self.apply_preedit(tr) {
             self.preedit = Some(Preedit {
                 from,
                 to: new_to,
@@ -128,6 +128,6 @@ impl ProseEngine {
         } else if from < to {
             let _ = tr.delete(from, to);
         }
-        let _ = self.apply(tr);
+        let _ = self.apply_preedit(tr);
     }
 }

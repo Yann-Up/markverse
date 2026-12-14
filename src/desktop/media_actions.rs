@@ -250,11 +250,11 @@ impl Workbench {
 
     /// Test PicGo / PicList local HTTP server reachability with zero side effects.
     pub(super) fn probe_picgo_connection(&mut self, w: &mut Window, c: &mut Context<Self>) {
-        if self.s3_probe_busy {
+        if self.picgo_probe_busy {
             return;
         }
-        self.s3_probe_busy = true;
-        self.s3_probe_status = None;
+        self.picgo_probe_busy = true;
+        self.picgo_probe_status = None;
         self.font_picker = None;
         c.notify();
 
@@ -265,8 +265,8 @@ impl Workbench {
         c.spawn_in(w, async move |this, c| {
             let result = worker.await;
             let _ = this.update(c, |s, c| {
-                s.s3_probe_busy = false;
-                s.s3_probe_status = Some(match result {
+                s.picgo_probe_busy = false;
+                s.picgo_probe_status = Some(match result {
                     Ok(probe) => (true, probe.message),
                     Err(err) => (false, err),
                 });
