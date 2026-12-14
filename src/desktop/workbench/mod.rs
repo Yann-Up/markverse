@@ -302,6 +302,7 @@ pub struct Workbench {
     pub(in crate::desktop) s3_probe_status: Option<(bool, String)>,
     pub(in crate::desktop) media_custom_dir: Entity<InputState>,
     pub(in crate::desktop) s3_endpoint: Entity<InputState>,
+    pub(in crate::desktop) picgo_server_url: Entity<InputState>,
     pub(in crate::desktop) s3_region: Entity<InputState>,
     pub(in crate::desktop) s3_bucket: Entity<InputState>,
     pub(in crate::desktop) s3_prefix: Entity<InputState>,
@@ -588,6 +589,9 @@ impl Workbench {
         let s3_endpoint = cx.new(|c| {
             InputState::new(window, c).placeholder("https://<account>.r2.cloudflarestorage.com")
         });
+        let picgo_server_url = cx.new(|c| {
+            InputState::new(window, c).placeholder(crate::preferences::DEFAULT_PICGO_SERVER_URL)
+        });
         let s3_region = cx.new(|c| InputState::new(window, c).placeholder("auto"));
         let s3_bucket = cx.new(|c| InputState::new(window, c).placeholder(t.ph_s3_bucket));
         let s3_prefix =
@@ -725,6 +729,16 @@ impl Workbench {
                     let val = state.read(c).value().trim().to_owned();
                     if s.prefs.media.s3.endpoint != val {
                         s.prefs.media.s3.endpoint = val;
+                        s.s3_probe_status = None;
+                        s.persist_preferences(c);
+                    }
+                }
+            }),
+            cx.subscribe(&picgo_server_url, |s, state, event: &InputEvent, c| {
+                if matches!(event, InputEvent::Change | InputEvent::Blur) {
+                    let val = state.read(c).value().trim().to_owned();
+                    if s.prefs.media.picgo_server_url != val {
+                        s.prefs.media.picgo_server_url = val;
                         s.s3_probe_status = None;
                         s.persist_preferences(c);
                     }
@@ -979,6 +993,7 @@ impl Workbench {
             s3_probe_status: None,
             media_custom_dir,
             s3_endpoint,
+            picgo_server_url,
             s3_region,
             s3_bucket,
             s3_prefix,

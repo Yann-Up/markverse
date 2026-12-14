@@ -950,3 +950,8 @@ err_image_timeout: "이미지 내보내기 시간이 초과되었습니다(30초
 err_image_failed: "PNG 이미지 렌더링에 실패했습니다. 다시 시도해 주세요."
 notice_exporting_image: "고해상도 이미지 생성 중..."
 notice_copied_long_image: "고해상도 이미지를 클립보드에 복사했습니다"
+set_storage_picgo: "PicGo"
+set_picgo_sec: "PicGo / PicList 서버"
+set_picgo_url: "업로드 엔드포인트 URL"
+set_picgo_url_hint: "기본값: http://127.0.0.1:36677/upload (PicGo / PicList 설정에서 Server를 활성화하세요)"
+set_picgo_test_btn: "연결 테스트"

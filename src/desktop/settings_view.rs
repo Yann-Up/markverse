@@ -1572,6 +1572,7 @@ impl Workbench {
                             &[
                                 (t.set_storage_local, ImageStorageMode::Local),
                                 (t.set_storage_s3, ImageStorageMode::S3),
+                                (t.set_storage_picgo, ImageStorageMode::PicGo),
                             ],
                             media.storage,
                             fp,
@@ -1801,6 +1802,82 @@ impl Workbench {
                                         .text_color(rgb(fp.ink))
                                         .child(preview_snippet),
                                 ),
+                        );
+                } else if media.storage == ImageStorageMode::PicGo {
+                    body = body
+                        .child(section_heading(t.set_picgo_sec, fp))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .pb(px(10.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(fp.ink))
+                                        .child(t.set_picgo_url),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(fp.muted))
+                                        .child(t.set_picgo_url_hint),
+                                )
+                                .child(UiTextField::new(
+                                    "picgo-server-url-field",
+                                    &self.picgo_server_url,
+                                    fp,
+                                )),
+                        )
+                        .child(section_heading(t.set_naming_rule, fp))
+                        .child(make_naming_pills(cx))
+                        .child(
+                            div()
+                                .pt(px(8.))
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .pb(px(6.))
+                                .child(
+                                    UiButton::new(
+                                        "picgo-probe-btn",
+                                        if self.s3_probe_busy {
+                                            t.set_s3_testing
+                                        } else {
+                                            t.set_picgo_test_btn
+                                        },
+                                        fp,
+                                    )
+                                    .tone(ButtonTone::Primary)
+                                    .scale(ButtonScale::Md)
+                                    .icon("refresh")
+                                    .loading(self.s3_probe_busy)
+                                    .on_click(
+                                        cx.listener(|s, _, w, c| s.probe_picgo_connection(w, c)),
+                                    ),
+                                )
+                                .when_some(self.s3_probe_status.clone(), |d, (ok, msg)| {
+                                    d.child(
+                                        div().flex_1().min_w_0().child(
+                                            UiInlineNotice::new(
+                                                "picgo-probe-notice",
+                                                if ok {
+                                                    FeedbackTone::Success
+                                                } else {
+                                                    FeedbackTone::Error
+                                                },
+                                                msg,
+                                                fp,
+                                            )
+                                            .on_dismiss(cx.listener(|s, _, _, c| {
+                                                s.s3_probe_status = None;
+                                                c.notify();
+                                            })),
+                                        ),
+                                    )
+                                }),
                         );
                 } else {
                     // ── S3 Provider Preset Dropdown ──────────────────────────

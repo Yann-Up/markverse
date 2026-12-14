@@ -950,3 +950,8 @@ err_image_timeout: "Image export timed out after 30 seconds. Try reducing very l
 err_image_failed: "Failed to render PNG image. Please try again."
 notice_exporting_image: "Rendering high-DPI image..."
 notice_copied_long_image: "Copied high-DPI image to clipboard"
+set_storage_picgo: "PicGo"
+set_picgo_sec: "PicGo / PicList Server"
+set_picgo_url: "Upload Endpoint URL"
+set_picgo_url_hint: "Default: http://127.0.0.1:36677/upload (enable Server in PicGo / PicList settings)"
+set_picgo_test_btn: "Test Connection"

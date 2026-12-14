@@ -950,3 +950,8 @@ err_image_timeout: "长图导出超时（超过 30 秒），请尝试减少超�
 err_image_failed: "长图渲染失败，请重试。"
 notice_exporting_image: "正在渲染高清长图..."
 notice_copied_long_image: "已复制高清长图到剪贴板"
+set_storage_picgo: "PicGo"
+set_picgo_sec: "PicGo / PicList 本地服务"
+set_picgo_url: "上传接口地址"
+set_picgo_url_hint: "默认 http://127.0.0.1:36677/upload（需在 PicGo / PicList 设置中开启 Server）"
+set_picgo_test_btn: "测试连接"

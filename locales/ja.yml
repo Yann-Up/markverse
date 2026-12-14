@@ -950,3 +950,8 @@ err_image_timeout: "画像の書き出しがタイムアウトしました（30�
 err_image_failed: "PNG 画像のレンダリングに失敗しました。もう一度お試しください。"
 notice_exporting_image: "高解像度画像を生成中..."
 notice_copied_long_image: "高解像度画像をクリップボードにコピーしました"
+set_storage_picgo: "PicGo"
+set_picgo_sec: "PicGo / PicList サーバー"
+set_picgo_url: "アップロード URL"
+set_picgo_url_hint: "デフォルト: http://127.0.0.1:36677/upload（PicGo / PicList の設定で Server を有効にしてください）"
+set_picgo_test_btn: "接続テスト"

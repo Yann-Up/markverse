@@ -1397,6 +1397,7 @@ impl Workbench {
         index: usize,
         cur_vis_pos: Option<usize>,
         has_subfolders: bool,
+        show_guides: bool,
         base_pl: f32,
         depth_step: f32,
         active_path_key: Option<&str>,
@@ -1508,7 +1509,7 @@ impl Workbench {
                                             )),
                                     )
                                 } else {
-                                    d.child(div().w(px(14.)).flex_shrink_0())
+                                    d.child(div().w(px(4.)).flex_shrink_0())
                                 }
                             })
                             .child(
@@ -1575,21 +1576,33 @@ impl Workbench {
                         }
                     })),
             );
-        // Continuous vertical tree guide rails for nested depth levels
-        for level in 0..depth {
-            let guide_x = base_pl + (level as f32) * depth_step + 6.5;
+        // Continuous vertical tree guide rails for nested folders (omitted on flat
+        // folders and flat search-filter lists so no orphan lines appear).
+        if show_guides {
+            const TREE_ROOT_GUIDE_X: f32 = 14.5;
+            const TREE_CHEVRON_CENTER_OFFSET: f32 = 6.5;
+            let guide_color = p.tree_guide();
             row_wrap = row_wrap.child(
                 div()
                     .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(px(guide_x))
+                    .top(px(-1.))
+                    .bottom(px(-1.))
+                    .left(px(TREE_ROOT_GUIDE_X))
                     .w(px(1.))
-                    .bg(Hsla {
-                        a: 0.42,
-                        ..rgb(p.edge).into()
-                    }),
+                    .bg(guide_color),
             );
+            for level in 0..depth {
+                let guide_x = base_pl + (level as f32) * depth_step + TREE_CHEVRON_CENTER_OFFSET;
+                row_wrap = row_wrap.child(
+                    div()
+                        .absolute()
+                        .top(px(-1.))
+                        .bottom(px(-1.))
+                        .left(px(guide_x))
+                        .w(px(1.))
+                        .bg(guide_color),
+                );
+            }
         }
         row_wrap
     }
@@ -1623,6 +1636,7 @@ impl Workbench {
                 idx,
                 cur_vis_pos,
                 has_subfolders,
+                self.folder.is_some() && has_subfolders,
                 base_pl,
                 depth_step,
                 active_path_key,
@@ -2041,9 +2055,16 @@ impl Workbench {
                     }),
             );
         }
+        const TREE_NESTED_BASE_PL: f32 = 22.0;
+        const TREE_FLAT_BASE_PL: f32 = 27.0;
+        const TREE_DEPTH_STEP: f32 = 16.0;
         let has_subfolders = self.files.iter().any(|f| f.directory);
-        let base_pl = if has_subfolders { 8.0_f32 } else { 27.0_f32 };
-        let depth_step = 16.0_f32;
+        let base_pl = if has_subfolders {
+            TREE_NESTED_BASE_PL
+        } else {
+            TREE_FLAT_BASE_PL
+        };
+        let depth_step = TREE_DEPTH_STEP;
         let mut visible_pos = 0usize;
         let tree_children = if query.is_empty() {
             self.build_folder_tree_nodes(
@@ -2077,6 +2098,7 @@ impl Workbench {
                         index,
                         Some(cur_vis_pos),
                         has_subfolders,
+                        false,
                         base_pl,
                         depth_step,
                         active_path_key.as_deref(),

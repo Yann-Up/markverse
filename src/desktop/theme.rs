@@ -968,6 +968,14 @@ impl Palette {
         }
     }
 
+    /// Subtle vertical tree guide rail hairline for nested sidebar folders.
+    pub fn tree_guide(self) -> Hsla {
+        Hsla {
+            a: if self.dark { 0.42 } else { 0.62 },
+            ..rgb(self.edge).into()
+        }
+    }
+
     /// Elevated surface color for popovers, menus, tooltips, floating TOC cards,
     /// and bubble toolbars. Light themes lift to crisp white; dark themes lift
     /// one clear step above `rail` so floating layers sit cleanly above both

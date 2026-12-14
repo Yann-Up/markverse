@@ -6,6 +6,7 @@
 
 pub mod cache;
 pub mod local;
+pub mod picgo;
 pub mod s3;
 
 use crate::{
@@ -26,6 +27,7 @@ use std::{
 
 pub use cache::{RemoteImageCache, RemoteImageState};
 pub use local::{LocalMediaStore, default_local_media_dir};
+pub use picgo::PicGoMediaStore;
 pub use s3::{S3_PRESETS, S3MediaStore, S3Preset, s3_preset};
 
 /// Maximum accepted image payload size (20 MiB) to keep memory and disk bounded.
@@ -429,6 +431,10 @@ impl MediaManager {
                     prefs.naming,
                 )))
             }
+            ImageStorageMode::PicGo => Ok(Box::new(PicGoMediaStore::new(
+                prefs.picgo_server_url.clone(),
+                prefs.naming,
+            ))),
         }
     }
 
@@ -464,6 +470,12 @@ impl MediaManager {
             .trim()
             .to_owned();
         let store = S3MediaStore::new(prefs.s3.clone(), secret_key, prefs.naming);
+        store.probe()
+    }
+
+    /// Probe the currently configured PicGo / PicList HTTP Server with zero side effects.
+    pub fn probe_picgo(prefs: &MediaPreferences) -> Result<ProbeResult, String> {
+        let store = PicGoMediaStore::new(prefs.picgo_server_url.clone(), prefs.naming);
         store.probe()
     }
 }

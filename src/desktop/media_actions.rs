@@ -109,6 +109,8 @@ impl Workbench {
             .update(c, |i, c| i.set_value(media.s3.public_domain, w, c));
         self.s3_access_key
             .update(c, |i, c| i.set_value(media.s3.access_key_id, w, c));
+        self.picgo_server_url
+            .update(c, |i, c| i.set_value(media.picgo_server_url, w, c));
     }
 
     pub(super) fn set_image_storage_mode(&mut self, mode: ImageStorageMode, c: &mut Context<Self>) {
@@ -246,6 +248,34 @@ impl Workbench {
         .detach();
     }
 
+    /// Test PicGo / PicList local HTTP server reachability with zero side effects.
+    pub(super) fn probe_picgo_connection(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        if self.s3_probe_busy {
+            return;
+        }
+        self.s3_probe_busy = true;
+        self.s3_probe_status = None;
+        self.font_picker = None;
+        c.notify();
+
+        let prefs = self.prefs.media.clone();
+        let worker = c
+            .background_executor()
+            .spawn(async move { MediaManager::probe_picgo(&prefs) });
+        c.spawn_in(w, async move |this, c| {
+            let result = worker.await;
+            let _ = this.update(c, |s, c| {
+                s.s3_probe_busy = false;
+                s.s3_probe_status = Some(match result {
+                    Ok(probe) => (true, probe.message),
+                    Err(err) => (false, err),
+                });
+                c.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Open native file picker to insert one or more local images through the active storage backend.
     pub(super) fn prompt_insert_image(&mut self, w: &mut Window, c: &mut Context<Self>) {
         let t = crate::i18n::t(self.prefs.language);
@@ -322,14 +352,14 @@ impl Workbench {
 
         let t = crate::i18n::t(self.prefs.language);
         self.media_uploading = true;
-        self.notice = Some(if prefs.storage == ImageStorageMode::S3 {
-            t.img_uploading_to(t.s3_preset_label(prefs.s3.preset))
-        } else {
-            t.notice_img_importing.into()
+        self.notice = Some(match prefs.storage {
+            ImageStorageMode::S3 => t.img_uploading_to(t.s3_preset_label(prefs.s3.preset)),
+            ImageStorageMode::PicGo => t.img_uploading_to("PicGo"),
+            ImageStorageMode::Local => t.notice_img_importing.into(),
         });
         c.notify();
 
-        let is_s3 = prefs.storage == ImageStorageMode::S3;
+        let is_remote = prefs.storage != ImageStorageMode::Local;
         let worker = c.background_executor().spawn(async move {
             let payload = match ImagePayload::from_file(&path) {
                 Ok(p) => p,
@@ -339,7 +369,7 @@ impl Workbench {
             let keep = res.is_err().then_some(payload);
             (res, keep)
         });
-        self.finish_image_store_task(tab_id, is_s3, worker, w, c);
+        self.finish_image_store_task(tab_id, is_remote, worker, w, c);
     }
 
     /// Store an in-memory [`ImagePayload`] (e.g. pasted screenshot) on a background worker and insert it.
@@ -366,20 +396,20 @@ impl Workbench {
 
         let t = crate::i18n::t(self.prefs.language);
         self.media_uploading = true;
-        self.notice = Some(if prefs.storage == ImageStorageMode::S3 {
-            t.img_uploading_to(t.s3_preset_label(prefs.s3.preset))
-        } else {
-            t.notice_img_saving_pasted.into()
+        self.notice = Some(match prefs.storage {
+            ImageStorageMode::S3 => t.img_uploading_to(t.s3_preset_label(prefs.s3.preset)),
+            ImageStorageMode::PicGo => t.img_uploading_to("PicGo"),
+            ImageStorageMode::Local => t.notice_img_saving_pasted.into(),
         });
         c.notify();
 
-        let is_s3 = prefs.storage == ImageStorageMode::S3;
+        let is_remote = prefs.storage != ImageStorageMode::Local;
         let worker = c.background_executor().spawn(async move {
             let res = MediaManager::store_image(&prefs, &secrets, &payload, &ctx);
             let keep = res.is_err().then_some(payload);
             (res, keep)
         });
-        self.finish_image_store_task(tab_id, is_s3, worker, w, c);
+        self.finish_image_store_task(tab_id, is_remote, worker, w, c);
     }
 
     /// Switch image storage mode to Local (persisted) and save the previously failed image locally.

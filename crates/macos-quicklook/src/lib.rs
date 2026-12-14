@@ -144,6 +144,7 @@ fn export_theme_for_appearance(dark: bool, language: UiLanguage) -> ExportTheme 
             serif: false,
             column: 760,
             language,
+            ..ExportTheme::default()
         }
     } else {
         ExportTheme {
@@ -157,6 +158,7 @@ fn export_theme_for_appearance(dark: bool, language: UiLanguage) -> ExportTheme 
             serif: false,
             column: 760,
             language,
+            ..ExportTheme::default()
         }
     }
 }

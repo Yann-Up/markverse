@@ -422,10 +422,13 @@ impl LineEndingPref {
     }
 }
 
+pub const DEFAULT_PICGO_SERVER_URL: &str = "http://127.0.0.1:36677/upload";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageStorageMode {
     Local,
     S3,
+    PicGo,
 }
 
 impl ImageStorageMode {
@@ -433,12 +436,14 @@ impl ImageStorageMode {
         match self {
             Self::Local => "local",
             Self::S3 => "s3",
+            Self::PicGo => "picgo",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "local" => Some(Self::Local),
             "s3" => Some(Self::S3),
+            "picgo" => Some(Self::PicGo),
             _ => None,
         }
     }
@@ -584,6 +589,8 @@ pub struct MediaPreferences {
     /// Load HTTPS remote images in prose automatically (with local LRU disk cache).
     pub load_remote_images: bool,
     pub s3: S3Config,
+    /// PicGo / PicList local HTTP server upload endpoint (default `http://127.0.0.1:36677/upload`).
+    pub picgo_server_url: String,
 }
 
 impl Default for MediaPreferences {
@@ -595,6 +602,7 @@ impl Default for MediaPreferences {
             naming: ImageNamingRule::DateHash,
             load_remote_images: false,
             s3: S3Config::default(),
+            picgo_server_url: DEFAULT_PICGO_SERVER_URL.to_owned(),
         }
     }
 }
@@ -1544,6 +1552,16 @@ impl Preferences {
                     }
                     result.media.s3.access_key_id = value.to_owned();
                 }
+                "media_picgo_url" => {
+                    if !valid_setting_str(value) {
+                        return Err(io::Error::other("PicGo 上传地址配置无效"));
+                    }
+                    result.media.picgo_server_url = if value.trim().is_empty() {
+                        DEFAULT_PICGO_SERVER_URL.to_owned()
+                    } else {
+                        value.to_owned()
+                    };
+                }
                 "media_s3_path_style" => {
                     result.media.s3.force_path_style = value.parse().map_err(io::Error::other)?;
                 }
@@ -1761,6 +1779,7 @@ media_s3_public_domain={}\n\
 media_s3_access_key_id={}\n\
 media_s3_path_style={}\n\
 media_s3_fallback_local={}\n\
+media_picgo_url={}\n\
 ai_enabled={}\n\
 ai_channels={}\n\
 ai_primary_channel={}\n\
@@ -1828,6 +1847,7 @@ update_auto_check={}\n",
             sanitize_setting_str(&self.media.s3.access_key_id),
             self.media.s3.force_path_style,
             self.media.s3.fallback_to_local,
+            sanitize_setting_str(&self.media.picgo_server_url),
             self.ai.enabled,
             encode_ai_channels(&self.ai.channels),
             sanitize_channel_id(&self.ai.primary_channel_id),
@@ -2257,6 +2277,7 @@ mod tests {
                     force_path_style: false,
                     fallback_to_local: true,
                 },
+                picgo_server_url: DEFAULT_PICGO_SERVER_URL.into(),
             },
             ai: AiPreferences {
                 enabled: true,
