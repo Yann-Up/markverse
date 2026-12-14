@@ -1615,6 +1615,22 @@ impl I18n {
         }
     }
 
+    pub fn deleted_file_kept_draft(self, name: &str) -> String {
+        match self.0 {
+            UiLanguage::ZhCn => format!("已将 {name} 移至回收站（未保存修改已保留为草稿）"),
+            UiLanguage::ZhTw => format!("已將 {name} 移至垃圾桶（未儲存修改已保留為草稿）"),
+            UiLanguage::En => format!("Moved {name} to Trash (unsaved edits kept as draft)"),
+            UiLanguage::Ja => {
+                format!("{name} をゴミ箱へ移動しました（未保存の変更は下書きとして保持）")
+            }
+            UiLanguage::Ko => {
+                format!(
+                    "{name}을(를) 휴지통으로 이동했습니다(저장되지 않은 변경 사항은 초안으로 유지)"
+                )
+            }
+        }
+    }
+
     pub fn delete_file_failed(self, err: &str) -> String {
         match self.0 {
             UiLanguage::ZhCn => format!("删除文件失败：{err}"),

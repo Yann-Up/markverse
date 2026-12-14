@@ -1052,6 +1052,7 @@ accent = "#88c0d0"
                     let del_key = crate::desktop::recent_path_key(&path.to_string_lossy());
                     let del_prefix = format!("{}/", del_key.trim_end_matches('/'));
                     let mut clean_to_close = Vec::new();
+                    let mut kept_dirty_draft = false;
                     for (idx, tab) in s.tabs.iter_mut().enumerate() {
                         let affected = tab.path.as_ref().is_some_and(|p| {
                             let k = crate::desktop::recent_path_key(&p.to_string_lossy());
@@ -1066,6 +1067,7 @@ accent = "#88c0d0"
                             tab.file = None;
                             tab.path = None;
                             tab.conflict = true;
+                            kept_dirty_draft = true;
                         } else {
                             clean_to_close.push(idx);
                         }
@@ -1076,7 +1078,12 @@ accent = "#88c0d0"
                     s.forget_recent(&path, c);
                     s.panel = None;
                     let fname = path.file_name().unwrap_or_default().to_string_lossy();
-                    s.notice = Some(crate::i18n::t(s.prefs.language).deleted_file(&fname));
+                    let t = crate::i18n::t(s.prefs.language);
+                    s.notice = Some(if kept_dirty_draft {
+                        t.deleted_file_kept_draft(&fname)
+                    } else {
+                        t.deleted_file(&fname)
+                    });
                     if let Some(dir) = s.folder.clone() {
                         s.load_folder_quiet(dir, w, c);
                     }
