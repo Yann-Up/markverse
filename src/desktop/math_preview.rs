@@ -1599,7 +1599,8 @@ fn render_node(node: &MathNode, ctx: &MathRenderCtx) -> AnyElement {
                         div()
                             .flex_shrink_0()
                             .ml(px(0.5))
-                            .mt(px(-ctx.size * 0.30))
+                            .relative()
+                            .top(px(-ctx.size * 0.28))
                             .child(render_node(sup_n, &sc_ctx)),
                     );
                 }
@@ -1608,7 +1609,8 @@ fn render_node(node: &MathNode, ctx: &MathRenderCtx) -> AnyElement {
                         div()
                             .flex_shrink_0()
                             .ml(px(0.5))
-                            .mt(px(ctx.size * 0.24))
+                            .relative()
+                            .top(px(ctx.size * 0.28))
                             .child(render_node(sub_n, &sc_ctx)),
                     );
                 }
@@ -1721,25 +1723,22 @@ fn render_node(node: &MathNode, ctx: &MathRenderCtx) -> AnyElement {
                 MatrixKind::Cases => ("{", ""),
                 MatrixKind::Plain | MatrixKind::Aligned => ("", ""),
             };
-            let mut grid = div()
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .items_start()
-                .gap(px(4.));
-            for r in rows {
-                let mut row_el = div().flex().flex_row().items_center().gap(px(
-                    if *kind == MatrixKind::Aligned {
-                        6.
-                    } else {
-                        14.
-                    },
-                ));
-                for cell in r {
-                    row_el = row_el.child(render_node(cell, &cell_ctx));
-                }
-                grid = grid.child(row_el);
+            let rendered_rows: Vec<Vec<AnyElement>> = rows
+                .iter()
+                .map(|r| r.iter().map(|cell| render_node(cell, &cell_ctx)).collect())
+                .collect();
+            let col_gap = if *kind == MatrixKind::Aligned {
+                px(4.)
+            } else {
+                px(14.)
+            };
+            let grid = MathGridElement {
+                rows: rendered_rows,
+                kind: *kind,
+                col_gap,
+                row_gap: px(6.),
             }
+            .into_any_element();
             let delim_size =
                 ctx.size * (1.2 + (rows.len().saturating_sub(1) as f32) * 0.55).min(3.2);
             let mut wrap = div()
@@ -1840,6 +1839,137 @@ fn has_unknown_cmd(node: &MathNode) -> bool {
         MathNode::Tag { label, .. } => has_unknown_cmd(label),
         MathNode::Matrix { rows, .. } => rows.iter().any(|r| r.iter().any(has_unknown_cmd)),
         _ => false,
+    }
+}
+
+/// True 2D math grid layout for `\begin{aligned}`, `\begin{cases}`, and matrices.
+///
+/// Measures each cell's intrinsic size independently so every row shares exact column
+/// widths:
+/// - `Aligned`: even columns right-aligned (`&` left), odd columns left-aligned (`&` right),
+///   matching standard LaTeX `aligned` / `align` alignment.
+/// - `Cases`: all columns left-aligned.
+/// - Matrices (`pmatrix`, `bmatrix`, etc.): columns horizontally centered.
+struct MathGridElement {
+    rows: Vec<Vec<AnyElement>>,
+    kind: MatrixKind,
+    col_gap: Pixels,
+    row_gap: Pixels,
+}
+
+struct MathGridLayoutState {
+    cell_sizes: Vec<Vec<Size<Pixels>>>,
+    col_widths: Vec<Pixels>,
+    row_heights: Vec<Pixels>,
+}
+
+impl Element for MathGridElement {
+    type RequestLayoutState = MathGridLayoutState;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let max_cols = self.rows.iter().map(Vec::len).max().unwrap_or(0);
+        let mut col_widths = vec![px(0.); max_cols];
+        let mut row_heights = vec![px(0.); self.rows.len()];
+        let mut cell_sizes = Vec::with_capacity(self.rows.len());
+        let avail = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
+
+        for (r_idx, row) in self.rows.iter_mut().enumerate() {
+            let mut r_sizes = Vec::with_capacity(row.len());
+            for (c_idx, cell) in row.iter_mut().enumerate() {
+                let sz = cell.layout_as_root(avail, window, cx);
+                col_widths[c_idx] = col_widths[c_idx].max(sz.width);
+                row_heights[r_idx] = row_heights[r_idx].max(sz.height);
+                r_sizes.push(sz);
+            }
+            cell_sizes.push(r_sizes);
+        }
+
+        let total_w: Pixels = col_widths.iter().copied().fold(px(0.), |a, b| a + b)
+            + self.col_gap * max_cols.saturating_sub(1) as f32;
+        let total_h: Pixels = row_heights.iter().copied().fold(px(0.), |a, b| a + b)
+            + self.row_gap * self.rows.len().saturating_sub(1) as f32;
+
+        let style = Style {
+            flex_shrink: 0.0,
+            size: size(total_w.into(), total_h.into()),
+            ..Default::default()
+        };
+        let layout_id = window.request_layout(style, [], cx);
+        (
+            layout_id,
+            MathGridLayoutState {
+                cell_sizes,
+                col_widths,
+                row_heights,
+            },
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mut y = bounds.origin.y;
+        for (r_idx, row) in self.rows.iter_mut().enumerate() {
+            let rh = state.row_heights[r_idx];
+            let mut x = bounds.origin.x;
+            for (c_idx, cell) in row.iter_mut().enumerate() {
+                let cw = state.col_widths[c_idx];
+                let sz = state.cell_sizes[r_idx][c_idx];
+                let x_off = match self.kind {
+                    MatrixKind::Aligned => {
+                        if c_idx % 2 == 0 {
+                            (cw - sz.width).max(px(0.))
+                        } else {
+                            px(0.)
+                        }
+                    }
+                    MatrixKind::Cases => px(0.),
+                    _ => ((cw - sz.width) / 2.).max(px(0.)),
+                };
+                let y_off = ((rh - sz.height) / 2.).max(px(0.));
+                cell.prepaint_at(point(x + x_off, y + y_off), window, cx);
+                x += cw + self.col_gap;
+            }
+            y += rh + self.row_gap;
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for row in &mut self.rows {
+            for cell in row {
+                cell.paint(window, cx);
+            }
+        }
     }
 }
 
