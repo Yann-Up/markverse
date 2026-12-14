@@ -2619,6 +2619,10 @@ impl Workbench {
                     crate::updater::format_bytes(source.len() as u64)
                 ),
             ));
+            meta_rows.push((
+                if is_zh { "文件编码" } else { "Encoding" }.to_owned(),
+                file.encoding.label().to_owned(),
+            ));
         }
 
         // Only surface status text when noteworthy (unsaved / saving / conflict / error / ephemeral).
